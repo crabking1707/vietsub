@@ -52,28 +52,35 @@ struct SavedMediaItem: Identifiable, Hashable {
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        }
-        return String(format: "%02d:%02d", m, s)
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 }
 
 enum ProcessingStage: String {
     case idle = "Sẵn sàng"
-    case preparing = "Đang phân tích & chia đoạn video..."
-    case transcribing = "Đang tách lời thoại gốc..."
-    case translating = "Đang dịch sang tiếng Việt..."
-    case dubbing = "Đang tạo giọng lồng tiếng AI..."
-    case rendering = "Đang làm mờ sub, chèn chữ & xuất GPU..."
-    case merging = "Đang ghép các đoạn thành video hoàn chỉnh..."
+    case preparing = "Đang phân tích video..."
+    case transcribing = "Bước 1/4: Tách lời thoại"
+    case translating = "Bước 2/4: Dịch tiếng Việt"
+    case dubbing = "Bước 3/4: Lồng tiếng AI"
+    case rendering = "Bước 4/4: Dựng video GPU"
+    case merging = "Đang ghép các đoạn video..."
     case completed = "Hoàn tất!"
     case failed = "Có lỗi xảy ra"
-    case cancelled = "Đã hủy"
+    case cancelled = "Đã dừng"
+
+    var stepIndex: Int {
+        switch self {
+        case .transcribing: return 1
+        case .translating: return 2
+        case .dubbing: return 3
+        case .rendering, .merging, .completed: return 4
+        default: return 0
+        }
+    }
 }
 
 enum ExportResolution: String, CaseIterable, Identifiable {
-    case hd720 = "720p (Nhanh - Khuyên dùng cho video 1-2 tiếng)"
+    case hd720 = "720p (Nhanh - Video dài)"
     case fullHD = "1080p (Nét cao)"
     var id: String { rawValue }
 }
@@ -86,7 +93,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("bgmVolume") var bgmVolume: Double = 0.16
     @AppStorage("blurTopRatio") var blurTopRatio: Double = 0.79
     @AppStorage("blurHeightRatio") var blurHeightRatio: Double = 0.145
-    @AppStorage("chunkMinutes") var chunkMinutes: Int = 10
+    @AppStorage("chunkMinutes") var chunkMinutes: Int = 8
     @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""

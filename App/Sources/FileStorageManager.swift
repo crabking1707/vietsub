@@ -40,10 +40,13 @@ final class FileStorageManager: ObservableObject {
 
     func refresh() {
         ensureFoldersExist()
+        let compURL = completedFolderURL
+        let subURL = subtitlesFolderURL
+        let tmpURL = tempFolderURL
         Task.detached(priority: .userInitiated) {
-            let videos = Self.scanFolder(self.completedFolderURL, folder: .completed)
-            let subs = Self.scanFolder(self.subtitlesFolderURL, folder: .subtitles)
-            let tempBytes = Self.folderSize(self.tempFolderURL)
+            let videos = Self.scanFolder(compURL, folder: .completed)
+            let subs = Self.scanFolder(subURL, folder: .subtitles)
+            let tempBytes = Self.folderSize(tmpURL)
             let totalBytes = videos.reduce(0) { $0 + $1.sizeBytes } + subs.reduce(0) { $0 + $1.sizeBytes } + tempBytes
 
             await MainActor.run {
@@ -104,9 +107,7 @@ final class FileStorageManager: ObservableObject {
 
     func deleteItems(_ items: [SavedMediaItem]) {
         let fm = FileManager.default
-        for item in items {
-            try? fm.removeItem(at: item.url)
-        }
+        for item in items { try? fm.removeItem(at: item.url) }
         refresh()
     }
 
@@ -133,7 +134,9 @@ final class FileStorageManager: ObservableObject {
     }
 
     func saveToPhotos(videoURL: URL) async throws {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        let status: PHAuthorizationStatus = await withCheckedContinuation { cont in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { st in cont.resume(returning: st) }
+        }
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "CuaVietsub", code: 403, userInfo: [NSLocalizedDescriptionKey: "Chưa cấp quyền lưu vào Thư viện Ảnh."])
         }

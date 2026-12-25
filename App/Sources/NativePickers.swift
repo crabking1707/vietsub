@@ -1,0 +1,94 @@
+import SwiftUI
+import PhotosUI
+import AVFoundation
+import UIKit
+
+struct VideoPhotoPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    var onError: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration(photoLibrary: .shared())
+        config.filter = .videos
+        config.selectionLimit = 1
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onPick: (URL) -> Void
+        let onError: (String) -> Void
+
+        init(onPick: @escaping (URL) -> Void, onError: @escaping (String) -> Void) {
+            self.onPick = onPick
+            self.onError = onError
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard let provider = results.first?.itemProvider else { return }
+            let typeId = UTType.movie.identifier
+            guard provider.hasItemConformingToTypeIdentifier(typeId) else {
+                DispatchQueue.main.async { self.onError("Tệp đã chọn không phải định dạng video hợp lệ.") }
+                return
+            }
+
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, error in
+                if let error {
+                    DispatchQueue.main.async { self.onError("Không thể tải video: \(error.localizedDescription)") }
+                    return
+                }
+                guard let url else { return }
+                let fm = FileManager.default
+                let tempDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    .appendingPathComponent("Tạm", isDirectory: true)
+                try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let dest = tempDir.appendingPathComponent("input_\(UUID().uuidString.prefix(6))_\(url.lastPathComponent)")
+                do {
+                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                    try fm.copyItem(at: url, to: dest)
+                    DispatchQueue.main.async { self.onPick(dest) }
+                } catch {
+                    DispatchQueue.main.async { self.onError("Lỗi sao chép video: \(error.localizedDescription)") }
+                }
+            }
+        }
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+enum ThumbnailHelper {
+    static func generateThumbnail(for url: URL) async -> UIImage? {
+        await Task.detached(priority: .utility) {
+            let asset = AVURLAsset(url: url)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 640, height: 360)
+            let time = CMTime(seconds: 1.0, preferredTimescale: 600)
+            if let cg = try? gen.copyCGImage(at: time, actualTime: nil) {
+                return UIImage(cgImage: cg)
+            }
+            if let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) {
+                return UIImage(cgImage: cg)
+            }
+            return nil
+        }.value
+    }
+}

@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>UIFileSharingEnabled</key>
@@ -40,10 +40,12 @@
     </array>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Cua Vietsub cần quyền nhận diện giọng nói để tự động tách lời thoại từ video.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Cua Vietsub cần quyền âm thanh để hỗ trợ bộ nhận diện giọng nói của iOS.</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>Cua Vietsub cần quyền truy cập Ảnh để chọn video gốc cần dịch và lồng tiếng.</string>
+    <string>Cua Vietsub cần quyền truy cập Thư viện Ảnh để chọn video gốc.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>Cua Vietsub cần quyền lưu video đã dịch và lồng tiếng vào Thư viện Ảnh của bạn.</string>
+    <string>Cua Vietsub cần quyền lưu video đã dịch và lồng tiếng vào Thư viện Ảnh.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

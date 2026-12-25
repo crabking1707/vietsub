@@ -9,6 +9,7 @@ struct LibraryView: View {
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
     @State private var playingItem: SavedMediaItem?
+    @State private var sharingItem: SavedMediaItem?
     @State private var showDeleteAllConfirm = false
     @State private var toastMessage: String?
 
@@ -19,19 +20,24 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             VStack(spacing: 0) {
-                // Storage Header Card
+                // Clean Storage Info Card
                 HStack(spacing: 12) {
-                    Image(systemName: "iphone")
-                        .font(.title2)
-                        .foregroundStyle(.cyan)
-                    VStack(alignment: .leading, spacing: 2) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color.cyan.opacity(0.18))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "folder.fill")
+                            .font(.title3)
+                            .foregroundColor(.cyan)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("Trên iPhone → Cua Vietsub")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Đang dùng: \(ByteCountFormatter.string(fromByteCount: storage.totalUsedBytes, countStyle: .file)) • File tạm: \(ByteCountFormatter.string(fromByteCount: storage.tempCacheBytes, countStyle: .file))")
+                            .font(.subheadline.weight(.bold))
+                        Text("Tổng: \(ByteCountFormatter.string(fromByteCount: storage.totalUsedBytes, countStyle: .file)) • Tạm: \(ByteCountFormatter.string(fromByteCount: storage.tempCacheBytes, countStyle: .file))")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                     Spacer()
                     if storage.tempCacheBytes > 0 {
@@ -40,27 +46,33 @@ struct LibraryView: View {
                             showToast("Đã dọn sạch bộ nhớ tạm!")
                         }
                         .font(.caption.weight(.bold))
-                        .buttonStyle(.bordered)
-                        .tint(.orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.2))
+                        .foregroundColor(.orange)
+                        .clipShape(Capsule())
                     }
                 }
-                .padding()
-                .background(Color(.secondarySystemBackground))
+                .padding(14)
+                .background(Color(UIColor.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
 
-                // Folder Picker
+                // Folder Switcher
                 Picker("Thư mục", selection: $selectedFolder) {
                     ForEach(LibraryFolder.allCases) { folder in
-                        Label(folder.rawValue, systemImage: folder.icon).tag(folder)
+                        Text(folder.rawValue).tag(folder)
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
                 .onChange(of: selectedFolder) { _ in
                     selectedIDs.removeAll()
                 }
 
-                // Multi-select Bulk Delete Bar
+                // Multi-select Delete Bar
                 if isSelecting {
                     HStack {
                         Button(selectedIDs.count == filteredItems.count ? "Bỏ chọn hết" : "Chọn tất cả") {
@@ -74,7 +86,7 @@ struct LibraryView: View {
 
                         Spacer()
 
-                        Button(role: .destructive) {
+                        Button {
                             let targets = filteredItems.filter { selectedIDs.contains($0.id) }
                             storage.deleteItems(targets)
                             selectedIDs.removeAll()
@@ -83,10 +95,15 @@ struct LibraryView: View {
                         } label: {
                             Label("Xoá (\(selectedIDs.count))", systemImage: "trash.fill")
                                 .font(.subheadline.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selectedIDs.isEmpty ? Color.gray.opacity(0.2) : Color.red.opacity(0.2))
+                                .foregroundColor(selectedIDs.isEmpty ? .secondary : .red)
+                                .clipShape(Capsule())
                         }
                         .disabled(selectedIDs.isEmpty)
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, 16)
                     .padding(.bottom, 8)
                 }
 
@@ -96,13 +113,13 @@ struct LibraryView: View {
                         Spacer()
                         Image(systemName: selectedFolder.icon)
                             .font(.system(size: 46))
-                            .foregroundStyle(.secondary.opacity(0.6))
+                            .foregroundColor(.secondary.opacity(0.5))
                         Text("Chưa có file trong \(selectedFolder.rawValue)")
                             .font(.headline)
-                            .foregroundStyle(.secondary)
-                        Text("Video sau khi xử lý sẽ tự lưu ở đây và hiện ngay trong app Tệp → Trên iPhone → Cua Vietsub.")
+                            .foregroundColor(.secondary)
+                        Text("Video đã xử lý tự động lưu tại đây và hiện ngay trong app Tệp trên iPhone.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 36)
                         Spacer()
@@ -110,83 +127,33 @@ struct LibraryView: View {
                 } else {
                     List {
                         ForEach(filteredItems) { item in
-                            HStack(spacing: 12) {
-                                if isSelecting {
-                                    Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundStyle(selectedIDs.contains(item.id) ? .red : .secondary)
-                                }
-
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(selectedFolder == .completed ? Color.cyan.opacity(0.16) : Color.purple.opacity(0.16))
-                                        .frame(width: 46, height: 46)
-                                    Image(systemName: selectedFolder == .completed ? "play.rectangle.fill" : "doc.text.fill")
-                                        .foregroundStyle(selectedFolder == .completed ? .cyan : .purple)
-                                }
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(2)
-                                    HStack(spacing: 8) {
-                                        Text(item.formattedSize)
-                                        if !item.formattedDuration.isEmpty {
-                                            Text("• \(item.formattedDuration)")
+                            MediaRowCard(
+                                item: item,
+                                isSelecting: isSelecting,
+                                isSelected: selectedIDs.contains(item.id),
+                                onPlay: { playingItem = item },
+                                onShare: { sharingItem = item },
+                                onSavePhotos: {
+                                    Task {
+                                        do {
+                                            try await storage.saveToPhotos(videoURL: item.url)
+                                            showToast("Đã lưu vào Thư viện Ảnh!")
+                                        } catch {
+                                            showToast(error.localizedDescription)
                                         }
                                     }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                },
+                                onDelete: {
+                                    storage.deleteItem(item)
+                                    showToast("Đã xoá!")
                                 }
-
-                                Spacer()
-
-                                if !isSelecting {
-                                    Menu {
-                                        if selectedFolder == .completed {
-                                            Button {
-                                                playingItem = item
-                                            } label: {
-                                                Label("Xem video", systemImage: "play.fill")
-                                            }
-                                            Button {
-                                                Task {
-                                                    do {
-                                                        try await storage.saveToPhotos(videoURL: item.url)
-                                                        showToast("Đã lưu vào Thư viện Ảnh!")
-                                                    } catch {
-                                                        showToast(error.localizedDescription)
-                                                    }
-                                                }
-                                            } label: {
-                                                Label("Lưu vào Ảnh", systemImage: "square.and.arrow.down")
-                                            }
-                                        }
-                                        ShareLink(item: item.url) {
-                                            Label("Chia sẻ / Gửi đi", systemImage: "square.and.arrow.up")
-                                        }
-                                        Button(role: .destructive) {
-                                            storage.deleteItem(item)
-                                            showToast("Đã xoá \(item.name)")
-                                        } label: {
-                                            Label("Xoá ngay", systemImage: "trash")
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis.circle")
-                                            .font(.title3)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
+                            )
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if isSelecting {
-                                    if selectedIDs.contains(item.id) {
-                                        selectedIDs.remove(item.id)
-                                    } else {
-                                        selectedIDs.insert(item.id)
-                                    }
-                                } else if selectedFolder == .completed {
+                                    if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) }
+                                    else { selectedIDs.insert(item.id) }
+                                } else if item.folder == .completed {
                                     playingItem = item
                                 }
                             }
@@ -203,10 +170,10 @@ struct LibraryView: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("Thư Viện iPhone")
+            .navigationTitle("Thư Viện")
             .searchable(text: $searchText, prompt: "Tìm video đã làm...")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     if !filteredItems.isEmpty {
                         Button(isSelecting ? "Xong" : "Chọn xoá") {
                             isSelecting.toggle()
@@ -214,13 +181,13 @@ struct LibraryView: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if !filteredItems.isEmpty && !isSelecting {
-                        Button(role: .destructive) {
+                        Button {
                             showDeleteAllConfirm = true
                         } label: {
                             Image(systemName: "trash")
-                                .foregroundStyle(.red)
+                                .foregroundColor(.red)
                         }
                     }
                 }
@@ -236,6 +203,9 @@ struct LibraryView: View {
                 VideoPlayer(player: AVPlayer(url: item.url))
                     .ignoresSafeArea()
             }
+            .sheet(item: $sharingItem) { item in
+                ShareSheet(items: [item.url])
+            }
             .overlay(alignment: .bottom) {
                 if let toast = toastMessage {
                     Text(toast)
@@ -249,12 +219,100 @@ struct LibraryView: View {
             }
             .onAppear { storage.refresh() }
         }
+        .navigationViewStyle(.stack)
     }
 
     private func showToast(_ msg: String) {
         toastMessage = msg
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
             if toastMessage == msg { toastMessage = nil }
+        }
+    }
+}
+
+struct MediaRowCard: View {
+    let item: SavedMediaItem
+    let isSelecting: Bool
+    let isSelected: Bool
+    let onPlay: () -> Void
+    let onShare: () -> Void
+    let onSavePhotos: () -> Void
+    let onDelete: () -> Void
+
+    @State private var thumb: UIImage?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if isSelecting {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .red : .secondary)
+            }
+
+            ZStack {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 68, height: 46)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(item.folder == .completed ? Color.cyan.opacity(0.16) : Color.purple.opacity(0.16))
+                        .frame(width: 68, height: 46)
+                    Image(systemName: item.folder == .completed ? "play.rectangle.fill" : "doc.text.fill")
+                        .foregroundColor(item.folder == .completed ? .cyan : .purple)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    Text(item.formattedSize)
+                    if !item.formattedDuration.isEmpty {
+                        Text("• \(item.formattedDuration)")
+                    }
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+            }
+
+            Spacer()
+
+            if !isSelecting {
+                HStack(spacing: 10) {
+                    Button(action: onShare) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.subheadline)
+                            .foregroundColor(.cyan)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onDelete) {
+                        Image(systemName: "trash")
+                            .font(.subheadline)
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .contextMenu {
+            if item.folder == .completed {
+                Button(action: onPlay) { Label("Xem video", systemImage: "play.fill") }
+                Button(action: onSavePhotos) { Label("Lưu vào Ảnh", systemImage: "square.and.arrow.down") }
+            }
+            Button(action: onShare) { Label("Chia sẻ", systemImage: "square.and.arrow.up") }
+            Button(role: .destructive, action: onDelete) { Label("Xoá ngay", systemImage: "trash") }
+        }
+        .task {
+            if item.folder == .completed && thumb == nil {
+                thumb = await ThumbnailHelper.generateThumbnail(for: item.url)
+            }
         }
     }
 }

@@ -15,14 +15,18 @@ final class VideoProcessingEngine: ObservableObject {
     @Published var errorMessage: String?
 
     private var currentTask: Task<Void, Never>?
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    // Keep strong reference to active synthesizer to prevent ARC deallocation crash!
+    private var activeSynthesizer: AVSpeechSynthesizer?
 
     func cancel() {
         currentTask?.cancel()
         currentTask = nil
+        activeSynthesizer?.stopSpeaking(at: .immediate)
+        activeSynthesizer = nil
         isProcessing = false
         stage = .cancelled
-        statusDetail = "Đã dừng xử lý và dọn file tạm."
+        statusDetail = "Đã dừng và dọn bộ nhớ tạm."
         FileStorageManager.shared.clearTempCache()
     }
 
@@ -42,8 +46,9 @@ final class VideoProcessingEngine: ObservableObject {
         let bgmVolume = Float(settings.bgmVolume)
         let blurTopRatio = settings.blurTopRatio
         let blurHeightRatio = settings.blurHeightRatio
-        let chunkMinutes = max(3, min(20, settings.chunkMinutes))
-        let useFullHD = settings.exportQuality == ExportResolution.fullHD.rawValue
+        let isLowRAM = ProcessInfo.processInfo.physicalMemory < 3_000_000_000
+        let chunkMinutes = isLowRAM ? min(5, settings.chunkMinutes) : max(3, min(15, settings.chunkMinutes))
+        let useFullHD = !isLowRAM && (settings.exportQuality == ExportResolution.fullHD.rawValue)
         let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceId = settings.voiceIdentifier
 
@@ -54,17 +59,17 @@ final class VideoProcessingEngine: ObservableObject {
 
             defer {
                 try? FileManager.default.removeItem(at: jobTempDir)
+                self.activeSynthesizer = nil
                 FileStorageManager.shared.refresh()
             }
 
             do {
                 let asset = AVURLAsset(url: videoURL)
                 let totalDuration = try await asset.load(.duration).seconds
-                guard totalDuration > 0.5 else {
+                guard totalDuration.isFinite && totalDuration > 0.5 else {
                     throw NSError(domain: "CuaVietsub", code: 1, userInfo: [NSLocalizedDescriptionKey: "Video không hợp lệ hoặc quá ngắn."])
                 }
 
-                // Chunk size: 10 minutes by default -> keeps RAM flat even on 2+ hour videos!
                 let chunkLen = Double(chunkMinutes * 60)
                 let totalChunks = max(1, Int(ceil(totalDuration / chunkLen)))
                 var exportedChunkURLs: [URL] = []
@@ -79,15 +84,15 @@ final class VideoProcessingEngine: ObservableObject {
                     let chunkWeight = 0.92 / Double(totalChunks)
 
                     currentChunkInfo = totalChunks > 1
-                        ? "Đoạn \(chunkIdx + 1)/\(totalChunks) (\(Self.formatClock(chunkStart)) - \(Self.formatClock(chunkEnd)))"
-                        : "Toàn bộ video (\(Self.formatClock(totalDuration)))"
+                        ? "Đoạn \(chunkIdx + 1)/\(totalChunks) (\(Self.formatClock(chunkStart)) – \(Self.formatClock(chunkEnd)))"
+                        : "Thời lượng: \(Self.formatClock(totalDuration))"
 
                     let chunkDir = jobTempDir.appendingPathComponent("chunk_\(chunkIdx)", isDirectory: true)
                     try FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
 
-                    // 1. Transcribe chunk in 55-second slices (Apple Speech limit safe)
+                    // 1. Transcribe chunk in 48s slices
                     stage = .transcribing
-                    statusDetail = "Đang tách lời thoại (\(currentChunkInfo))..."
+                    statusDetail = "Đang tách lời thoại gốc..."
                     let rawSegments = try await transcribeChunk(
                         asset: asset,
                         chunkStart: chunkStart,
@@ -102,9 +107,11 @@ final class VideoProcessingEngine: ObservableObject {
 
                     try Task.checkCancellation()
 
-                    // 2. Translate to natural Vietnamese
+                    // 2. Translate to Vietnamese
                     stage = .translating
-                    statusDetail = "Đang dịch \(rawSegments.count) câu thoại sang tiếng Việt..."
+                    statusDetail = rawSegments.isEmpty
+                        ? "Đoạn này không có lời thoại, giữ nguyên âm thanh gốc..."
+                        : "Đang dịch \(rawSegments.count) câu thoại sang tiếng Việt..."
                     var translated = try await translateSegments(rawSegments, geminiAPIKey: geminiKey) { frac in
                         Task { @MainActor in
                             self.progress = baseProgress * 0.92 + chunkWeight * (0.30 + frac * 0.15)
@@ -113,25 +120,24 @@ final class VideoProcessingEngine: ObservableObject {
 
                     try Task.checkCancellation()
 
-                    // 3. Synthesize Vietnamese AI voiceover offline via AVSpeechSynthesizer
+                    // 3. Offline Vietnamese AI Dubbing
                     stage = .dubbing
                     statusDetail = "Đang tạo giọng lồng tiếng Việt (\(translated.count) câu)..."
                     for i in 0..<translated.count {
                         try Task.checkCancellation()
-                        let wavURL = chunkDir.appendingPathComponent("tts_\(i).caf")
+                        let cafURL = chunkDir.appendingPathComponent("tts_\(i).caf")
                         let ok = await synthesizeSpeechToFile(
                             text: translated[i].vietnameseText,
-                            outputURL: wavURL,
+                            outputURL: cafURL,
                             rate: speechRate,
                             voiceIdentifier: voiceId
                         )
                         if ok {
-                            translated[i].audioFileName = wavURL.lastPathComponent
+                            translated[i].audioFileName = cafURL.lastPathComponent
                         }
                         self.progress = baseProgress * 0.92 + chunkWeight * (0.45 + (Double(i + 1) / Double(max(1, translated.count))) * 0.20)
                     }
 
-                    // Record global SRT timestamps
                     for seg in translated {
                         allGlobalSegments.append(SubtitleSegment(
                             start: seg.start + chunkStart,
@@ -143,9 +149,9 @@ final class VideoProcessingEngine: ObservableObject {
 
                     try Task.checkCancellation()
 
-                    // 4. GPU Render chunk (blur pill + "Cua vietsub" watermark + Vietsub + mixed audio)
+                    // 4. GPU Render chunk (Blur pill + Watermark + Vietsub + Audio mix)
                     stage = .rendering
-                    statusDetail = "Đang làm mờ sub gốc, chèn \(watermarkText) & xuất video GPU..."
+                    statusDetail = "Đang làm mờ sub, chèn \(watermarkText) & xuất video GPU..."
                     let chunkOutURL = jobTempDir.appendingPathComponent("rendered_\(chunkIdx).mp4")
                     try await renderChunk(
                         sourceAsset: asset,
@@ -166,15 +172,15 @@ final class VideoProcessingEngine: ObservableObject {
                     }
 
                     exportedChunkURLs.append(chunkOutURL)
-
-                    // Immediately free chunk temp audio files to keep iPhone storage & RAM super lean
                     try? FileManager.default.removeItem(at: chunkDir)
                 }
 
                 try Task.checkCancellation()
 
-                // 5. Merge chunks with passthrough (instant, zero quality loss)
-                let baseName = videoURL.deletingPathExtension().lastPathComponent + "_CuaVietsub"
+                // 5. Merge chunks with zero-reencode passthrough
+                let rawName = videoURL.deletingPathExtension().lastPathComponent
+                    .replacingOccurrences(of: #"^(input|picked)_[A-Za-z0-9]+_"#, with: "", options: .regularExpression)
+                let baseName = rawName + "_CuaVietsub"
                 let finalVideoURL = FileStorageManager.shared.uniqueOutputURL(baseName: baseName, ext: "mp4", in: .completed)
 
                 if exportedChunkURLs.count == 1 {
@@ -186,7 +192,6 @@ final class VideoProcessingEngine: ObservableObject {
                     try await mergeChunksPassthrough(chunkURLs: exportedChunkURLs, outputURL: finalVideoURL)
                 }
 
-                // 6. Save synced SRT file to "Phụ Đề SRT" folder
                 let srtURL = FileStorageManager.shared.uniqueOutputURL(baseName: baseName, ext: "srt", in: .subtitles)
                 try writeSRT(segments: allGlobalSegments, to: srtURL)
 
@@ -210,7 +215,7 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    // MARK: - Stage 1: Chunked Speech Recognition (55s slices -> safe for 2+ hour videos)
+    // MARK: - Stage 1: Chunked Speech Recognition (Thread-safe + iOS 15-18 safe)
     private func transcribeChunk(
         asset: AVURLAsset,
         chunkStart: Double,
@@ -219,19 +224,21 @@ final class VideoProcessingEngine: ObservableObject {
         workDir: URL,
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
-        let auth = await withCheckedContinuation { cont in
-            SFSpeechRecognizer.requestAuthorization { status in cont.resume(returning: status) }
+        let auth: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { cont in
+            SFSpeechRecognizer.requestAuthorization { status in
+                cont.resume(returning: status)
+            }
         }
         guard auth == .authorized else {
-            throw NSError(domain: "CuaVietsub", code: 401, userInfo: [NSLocalizedDescriptionKey: "Vui lòng cấp quyền Nhận diện Giọng nói trong Cài đặt iPhone."])
+            throw NSError(domain: "CuaVietsub", code: 401, userInfo: [NSLocalizedDescriptionKey: "Bạn chưa cấp quyền Nhận diện Giọng nói. Hãy vào Cài đặt iPhone → Cua Vietsub → bật Nhận diện giọng nói."])
         }
 
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLang))
         guard let recognizer, recognizer.isAvailable else {
-            throw NSError(domain: "CuaVietsub", code: 402, userInfo: [NSLocalizedDescriptionKey: "Bộ nhận diện ngôn ngữ \(sourceLang) chưa sẵn sàng."])
+            throw NSError(domain: "CuaVietsub", code: 402, userInfo: [NSLocalizedDescriptionKey: "Bộ nhận diện ngôn ngữ \(sourceLang) tạm thời không khả dụng. Hãy kiểm tra kết nối mạng."])
         }
 
-        let sliceLen = 50.0
+        let sliceLen = 48.0
         let sliceCount = max(1, Int(ceil(chunkDuration / sliceLen)))
         var segments: [SubtitleSegment] = []
 
@@ -255,7 +262,7 @@ final class VideoProcessingEngine: ObservableObject {
 
     private func exportAudioSlice(asset: AVURLAsset, start: Double, duration: Double, outputURL: URL) async throws {
         guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            throw NSError(domain: "CuaVietsub", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không thể tách âm thanh."])
+            throw NSError(domain: "CuaVietsub", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không thể tách âm thanh từ video."])
         }
         exporter.outputURL = outputURL
         exporter.outputFileType = .m4a
@@ -263,7 +270,9 @@ final class VideoProcessingEngine: ObservableObject {
             start: CMTime(seconds: start, preferredTimescale: 600),
             duration: CMTime(seconds: duration, preferredTimescale: 600)
         )
-        await exporter.export()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously { cont.resume() }
+        }
         if exporter.status != .completed {
             throw exporter.error ?? NSError(domain: "CuaVietsub", code: 11, userInfo: [NSLocalizedDescriptionKey: "Lỗi tách đoạn âm thanh."])
         }
@@ -274,20 +283,24 @@ final class VideoProcessingEngine: ObservableObject {
             let req = SFSpeechURLRecognitionRequest(url: audioURL)
             req.shouldReportPartialResults = false
             req.taskHint = .dictation
-            var finished = false
 
-            recognizer.recognitionTask(with: req) { result, error in
+            let lock = NSLock()
+            var finished = false
+            func finishOnce(_ result: [SubtitleSegment]) {
+                lock.lock()
+                defer { lock.unlock() }
                 guard !finished else { return }
-                if let error {
-                    _ = error
-                    finished = true
-                    cont.resume(returning: [])
+                finished = true
+                cont.resume(returning: result)
+            }
+
+            let task = recognizer.recognitionTask(with: req) { result, error in
+                if error != nil {
+                    finishOnce([])
                     return
                 }
                 guard let result, result.isFinal else { return }
-                finished = true
 
-                // Group words into natural 3-5 second subtitle lines
                 let words = result.bestTranscription.segments
                 var lines: [SubtitleSegment] = []
                 var currentText = ""
@@ -321,18 +334,23 @@ final class VideoProcessingEngine: ObservableObject {
                         vietnameseText: ""
                     ))
                 }
-                cont.resume(returning: lines)
+                finishOnce(lines)
+            }
+
+            // Safety timeout (35s per 48s slice) so Speech API can never hang forever
+            DispatchQueue.global().asyncAfter(deadline: .now() + 35) {
+                task.cancel()
+                finishOnce([])
             }
         }
     }
 
-    // MARK: - Stage 2: Fast Batch Translation (Gemini Pro Mode or Free Instant Mode)
+    // MARK: - Stage 2: Translation (Gemini Pro Mode or Free Instant Mode)
     private func translateSegments(_ segments: [SubtitleSegment], geminiAPIKey: String, onProgress: @escaping (Double) -> Void) async throws -> [SubtitleSegment] {
         guard !segments.isEmpty else { return [] }
         var output = segments
 
         if !geminiAPIKey.isEmpty {
-            // Batch 25 lines per Gemini call for ultra-natural comic-dubbing Vietnamese!
             let batchSize = 25
             let totalBatches = Int(ceil(Double(segments.count) / Double(batchSize)))
             for b in 0..<totalBatches {
@@ -340,7 +358,7 @@ final class VideoProcessingEngine: ObservableObject {
                 let lo = b * batchSize
                 let hi = min(segments.count, lo + batchSize)
                 let slice = Array(segments[lo..<hi])
-                let translatedLines = await translateBatchWithGemini(lines: slice.map(\.sourceText), apiKey: geminiAPIKey)
+                let translatedLines = await translateBatchWithGemini(lines: slice.map(\.sourceText), apiKey: geminiKeyOrEmpty(geminiAPIKey))
                 for i in 0..<slice.count {
                     output[lo + i].vietnameseText = i < translatedLines.count ? translatedLines[i] : slice[i].sourceText
                 }
@@ -349,27 +367,26 @@ final class VideoProcessingEngine: ObservableObject {
             return output
         }
 
-        // Free mode (zero API key needed): concurrent batches of 6
         for i in 0..<output.count {
             try Task.checkCancellation()
-            let vi = await translateSingleFree(text: output[i].sourceText)
-            output[i].vietnameseText = vi
+            output[i].vietnameseText = await translateSingleFree(text: output[i].sourceText)
             onProgress(Double(i + 1) / Double(output.count))
         }
         return output
     }
+
+    private func geminiKeyOrEmpty(_ s: String) -> String { s }
 
     private func translateBatchWithGemini(lines: [String], apiKey: String) async -> [String] {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
             return lines
         }
         let numbered = lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
-        let prompt = "Dịch các câu thoại hoạt hình/truyện Trung Quốc sau sang tiếng Việt tự nhiên, súc tích, đúng phong cách lồng tiếng review truyện (Vanh Vietsub / Cua vietsub). Giữ nguyên đúng số thứ tự và số dòng (\(lines.count) dòng), chỉ trả về bản dịch tiếng Việt, mỗi dòng 1 câu, không giải thích thêm:\n" + numbered
-        let body: [String: Any] = [
-            "contents": [["parts": [["text": prompt]]]]
-        ]
+        let prompt = "Dịch các câu thoại hoạt hình/truyện sau sang tiếng Việt tự nhiên, súc tích, đúng phong cách lồng tiếng review truyện (Cua vietsub). Giữ nguyên đúng số thứ tự và số dòng (\(lines.count) dòng), chỉ trả về bản dịch tiếng Việt, mỗi dòng 1 câu, không giải thích thêm:\n" + numbered
+        let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = 25
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -393,7 +410,6 @@ final class VideoProcessingEngine: ObservableObject {
             }
         } catch {}
 
-        // Fallback to free single translation if Gemini call fails
         var fallback: [String] = []
         for l in lines { fallback.append(await translateSingleFree(text: l)) }
         return fallback
@@ -408,21 +424,22 @@ final class VideoProcessingEngine: ObservableObject {
             let (data, _) = try await URLSession.shared.data(from: url)
             if let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
                let first = arr.first as? [Any] {
-                let parts = first.compactMap { ($0 as? [Any])?.first as? String }
-                let joined = parts.joined()
+                let joined = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
                 if !joined.isEmpty { return joined }
             }
         } catch {}
         return text
     }
 
-    // MARK: - Stage 3: Offline Native Vietnamese Speech Synthesis (AVSpeechSynthesizer.write)
+    // MARK: - Stage 3: Offline Native Vietnamese Speech Synthesis (ARC-safe & Lock-safe)
     private func synthesizeSpeechToFile(text: String, outputURL: URL, rate: Float, voiceIdentifier: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
+        let synth = AVSpeechSynthesizer()
+        self.activeSynthesizer = synth
+
         return await withCheckedContinuation { cont in
-            let synthesizer = AVSpeechSynthesizer()
             let utterance = AVSpeechUtterance(string: trimmed)
             if !voiceIdentifier.isEmpty, let v = AVSpeechSynthesisVoice(identifier: voiceIdentifier) {
                 utterance.voice = v
@@ -432,18 +449,28 @@ final class VideoProcessingEngine: ObservableObject {
             utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
             utterance.pitchMultiplier = 1.04
 
+            let lock = NSLock()
             var audioFile: AVAudioFile?
             var didResume = false
 
-            synthesizer.write(utterance) { buffer in
+            func finishOnce(_ ok: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !didResume else { return }
+                didResume = true
+                audioFile = nil
+                cont.resume(returning: ok)
+            }
+
+            synth.write(utterance) { buffer in
                 guard let pcmBuffer = buffer as? AVAudioPCMBuffer else { return }
                 if pcmBuffer.frameLength == 0 {
-                    if !didResume {
-                        didResume = true
-                        cont.resume(returning: audioFile != nil)
-                    }
+                    finishOnce(FileManager.default.fileExists(atPath: outputURL.path))
                     return
                 }
+                lock.lock()
+                defer { lock.unlock() }
+                guard !didResume else { return }
                 do {
                     if audioFile == nil {
                         audioFile = try AVAudioFile(
@@ -457,17 +484,13 @@ final class VideoProcessingEngine: ObservableObject {
                 } catch {}
             }
 
-            // Safety timeout per short sentence
-            DispatchQueue.global().asyncAfter(deadline: .now() + 12) {
-                if !didResume {
-                    didResume = true
-                    cont.resume(returning: FileManager.default.fileExists(atPath: outputURL.path))
-                }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+                finishOnce(FileManager.default.fileExists(atPath: outputURL.path))
             }
         }
     }
 
-    // MARK: - Stage 4: GPU CoreImage Compositing (Blur Pill + Watermark + Vietsub + Audio Mix)
+    // MARK: - Stage 4: GPU CoreImage Compositing + Hardware VideoToolbox Export (iOS 15-18)
     private func renderChunk(
         sourceAsset: AVURLAsset,
         chunkStart: Double,
@@ -498,20 +521,20 @@ final class VideoProcessingEngine: ObservableObject {
 
         var audioMixParams: [AVMutableAudioMixInputParameters] = []
 
-        // Original audio ducked to bgmVolume (keeps BGM + SFX)
         if let srcAudioTrack = try await sourceAsset.loadTracks(withMediaType: .audio).first,
            let compBGMTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
             try? compBGMTrack.insertTimeRange(timeRange, of: srcAudioTrack, at: .zero)
             let bgmParam = AVMutableAudioMixInputParameters(track: compBGMTrack)
-            bgmParam.setVolume(bgmVolume, at: .zero)
+            bgmParam.setVolume(segments.isEmpty ? 1.0 : bgmVolume, at: .zero)
             audioMixParams.append(bgmParam)
         }
 
-        // Vietnamese dubbing track (auto time-scaled so clips never overlap)
-        if let dubTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+        if !segments.isEmpty,
+           let dubTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
             for (idx, seg) in segments.enumerated() {
                 guard let fname = seg.audioFileName else { continue }
                 let clipURL = chunkDir.appendingPathComponent(fname)
+                guard FileManager.default.fileExists(atPath: clipURL.path) else { continue }
                 let clipAsset = AVURLAsset(url: clipURL)
                 guard let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first else { continue }
                 let clipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
@@ -538,16 +561,14 @@ final class VideoProcessingEngine: ObservableObject {
         let audioMix = AVMutableAudioMix()
         audioMix.inputParameters = audioMixParams
 
-        // Pre-render cached CoreImage overlays (GPU blazing fast!)
         let naturalSize = try await srcVideoTrack.load(.naturalSize)
         let transformed = naturalSize.applying(preferredTransform)
-        let renderSize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+        let renderSize = CGSize(width: max(320, abs(transformed.width)), height: max(240, abs(transformed.height)))
 
         let pillMaskCI = Self.makePillMaskCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio)
         let pillTintCI = Self.makePillTintCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio)
         let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText)
 
-        // Cache subtitle CIImages per segment index (drawn once per line, reused for 90-150 frames!)
         var subImageCache: [Int: CIImage] = [:]
         for (idx, seg) in segments.enumerated() {
             subImageCache[idx] = Self.makeSubtitleCIImage(
@@ -559,35 +580,33 @@ final class VideoProcessingEngine: ObservableObject {
         }
 
         let videoComp = AVMutableVideoComposition(asset: composition) { request in
-            let source = request.sourceImage.clampedToExtent()
-            let rect = request.sourceImage.extent
-            let t = request.compositionTime.seconds
+            autoreleasepool {
+                let source = request.sourceImage.clampedToExtent()
+                let rect = request.sourceImage.extent
+                let t = request.compositionTime.seconds
 
-            // 1. GPU Gaussian Blur inside rounded pill mask
-            let blurred = source
-                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 18.0])
-                .cropped(to: rect)
+                let blurred = source
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 18.0])
+                    .cropped(to: rect)
 
-            var output = blurred.applyingFilter("CIBlendWithMask", parameters: [
-                kCIInputBackgroundImageKey: request.sourceImage,
-                kCIInputMaskImageKey: pillMaskCI
-            ])
+                var output = blurred.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: request.sourceImage,
+                    kCIInputMaskImageKey: pillMaskCI
+                ])
 
-            // 2. Subtle dark frosted tint over the blur pill
-            output = pillTintCI.composited(over: output)
+                output = pillTintCI.composited(over: output)
 
-            // 3. Top-left "Cua vietsub" watermark
-            if let wm = watermarkCI {
-                output = wm.composited(over: output)
+                if let wm = watermarkCI {
+                    output = wm.composited(over: output)
+                }
+
+                if let activeIdx = segments.firstIndex(where: { t >= $0.start && t <= $0.end }),
+                   let subImg = subImageCache[activeIdx] {
+                    output = subImg.composited(over: output)
+                }
+
+                request.finish(with: output.cropped(to: rect), context: nil)
             }
-
-            // 4. Current Vietnamese subtitle line
-            if let activeIdx = segments.firstIndex(where: { t >= $0.start && t <= $0.end }),
-               let subImg = subImageCache[activeIdx] {
-                output = subImg.composited(over: output)
-            }
-
-            request.finish(with: output.cropped(to: rect), context: nil)
         }
 
         let preset = useFullHD ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720
@@ -600,14 +619,15 @@ final class VideoProcessingEngine: ObservableObject {
         exporter.videoComposition = videoComp
         exporter.audioMix = audioMix
 
-        // Poll hardware export progress
         let progressTask = Task {
             while !Task.isCancelled && exporter.status == .exporting {
                 onProgress(Double(exporter.progress))
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
-        await exporter.export()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously { cont.resume() }
+        }
         progressTask.cancel()
 
         if exporter.status != .completed {
@@ -643,13 +663,15 @@ final class VideoProcessingEngine: ObservableObject {
         exporter.outputURL = outputURL
         exporter.outputFileType = .mp4
         exporter.shouldOptimizeForNetworkUse = true
-        await exporter.export()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously { cont.resume() }
+        }
         if exporter.status != .completed {
             throw exporter.error ?? NSError(domain: "CuaVietsub", code: 32, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghép video cuối."])
         }
     }
 
-    // MARK: - Overlay Generators (UIKit -> CIImage)
+    // MARK: - Safe CoreImage Overlay Generators
     private static func makePillMaskCIImage(size: CGSize, topRatio: Double, heightRatio: Double) -> CIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -667,7 +689,8 @@ final class VideoProcessingEngine: ObservableObject {
             UIColor.white.setFill()
             path.fill()
         }
-        return CIImage(image: img)!
+        guard let ci = CIImage(image: img) else { return CIImage.empty() }
+        return ci
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 8.0])
             .cropped(to: CGRect(origin: .zero, size: size))
     }
@@ -687,7 +710,7 @@ final class VideoProcessingEngine: ObservableObject {
             UIColor(white: 0.06, alpha: 0.28).setFill()
             path.fill()
         }
-        return CIImage(image: img)!
+        return CIImage(image: img) ?? CIImage.empty()
     }
 
     private static func makeWatermarkCIImage(size: CGSize, text: String) -> CIImage {
@@ -711,7 +734,7 @@ final class VideoProcessingEngine: ObservableObject {
             let origin = CGPoint(x: size.width * 0.024, y: size.height * 0.028)
             NSString(string: text).draw(at: origin, withAttributes: attrs)
         }
-        return CIImage(image: img)!
+        return CIImage(image: img) ?? CIImage.empty()
     }
 
     private static func makeSubtitleCIImage(size: CGSize, text: String, topRatio: Double, heightRatio: Double) -> CIImage {
@@ -756,10 +779,9 @@ final class VideoProcessingEngine: ObservableObject {
             let drawY = boxY + max(0, (boxH - measured.height) / 2.0)
             nsStr.draw(in: CGRect(x: boxX, y: drawY, width: boxW, height: boxH), withAttributes: attrs)
         }
-        return CIImage(image: img)!
+        return CIImage(image: img) ?? CIImage.empty()
     }
 
-    // MARK: - Helpers
     private func writeSRT(segments: [SubtitleSegment], to url: URL) throws {
         var lines: [String] = []
         for (i, seg) in segments.enumerated() {

@@ -1,19 +1,6 @@
-# Cua Vietsub — App iOS Tự Động Dịch & Lồng Tiếng Video
+# Cua Vietsub v1.1 — iOS 15.0+ (Hỗ trợ iPhone 7 iOS 15.8.7 & iPhone 11 iOS 18.7.2)
 
-Ứng dụng iOS thuần (SwiftUI + GPU CoreImage + AVFoundation) tối ưu chạy mượt cho cả **video dài 1–2 tiếng trở lên**, tự động:
-1. Tách lời thoại & dịch sang tiếng Việt.
-2. Tạo giọng lồng tiếng Việt AI (offline trên iPhone, tự căn tốc độ không đè thoại).
-3. Làm mờ bo góc che sub gốc phía dưới bằng GPU iPhone.
-4. Chèn chữ **Cua vietsub** ở góc trên bên trái + phụ đề Việt in hoa viền đen.
-5. Lưu trực tiếp vào thư mục **`Tệp (Files) → Trên iPhone → Cua Vietsub`** gồm 2 thư mục `Video Đã Xong` và `Phụ Đề SRT`, hỗ trợ vuốt xoá / chọn xoá hàng loạt và dọn rác tạm 1 chạm.
-
-## Cách tạo file `.ipa` miễn phí trên GitHub (để cài bằng ESign)
-
-1. Tạo một Repository mới trên GitHub (ví dụ: `CuaVietsub-iOS`).
-2. Giải nén file `CuaVietsub_iOS_GitHub.zip` và tải toàn bộ thư mục (`App/`, `.github/`, `project.yml`, `README.md`) lên nhánh `main` của Repo.
-3. Vào tab **Actions** trên GitHub → chọn workflow **Build CuaVietsub IPA** (nếu chưa tự chạy thì bấm **Run workflow**).
-4. Đợi khoảng 2–3 phút build xong → kéo xuống mục **Artifacts** → tải **`CuaVietsub-IPA`** về iPhone.
-5. Giải nén ra file `CuaVietsub.ipa` và nhập vào **ESign** để ký & cài đặt!
-
-## Mẹo để giọng lồng tiếng Việt trên iPhone hay nhất
-Vào **Cài đặt iPhone → Trợ năng → Nội dung được đọc → Giọng nói → Tiếng Việt → Linh (Nâng cao / Enhanced)** tải về 1 lần, sau đó vào tab **Cài Đặt** trong app **Cua Vietsub** chọn giọng **Linh (Nâng cao)**.
+## Bản sửa lỗi v1.1
+- **Fix triệt để lỗi văng app khi bấm Bắt Đầu**: Sửa cấu hình `project.yml` không còn ghi đè `App/Info.plist` (giữ đầy đủ quyền `NSSpeechRecognitionUsageDescription`, `NSMicrophoneUsageDescription`, `UIFileSharingEnabled`), khóa chống gọi trùng continuation và giữ bộ nhớ an toàn cho `AVSpeechSynthesizer`.
+- **Hỗ trợ cả iPhone 7 (iOS 15.8.7) và iPhone 11 (iOS 18.7.2)**: Hạ target xuống iOS 15.0, tự động giảm kích thước đoạn xuống 5 phút trên máy RAM 2GB để xử lý mượt video 1–2 tiếng không tràn RAM.
+- **Giao diện dễ nhìn hơn**: Màn hình Tạo Video gọn trong 1 trang không cần cuộn, hiện ảnh thumbnail thật kèm chữ **Cua vietsub** & khung mờ trực tiếp, Thư Viện có nút chia sẻ & xoá ngay trên từng dòng, Cài Đặt không còn bị cắt chữ.
