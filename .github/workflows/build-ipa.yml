@@ -19,7 +19,7 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Build unsigned iOS app
+      - name: Build unsigned iOS app (iOS 15.0+)
         run: |
           xcodebuild \
             -project CuaVietsub.xcodeproj \
@@ -32,10 +32,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package IPA
+      - name: Verify Info.plist Privacy Keys & Package IPA
         run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/CuaVietsub.app"
+          /usr/libexec/PlistBuddy -c "Print :NSSpeechRecognitionUsageDescription" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :UIFileSharingEnabled" "$APP_PATH/Info.plist"
           mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/CuaVietsub.app Payload/
+          cp -r "$APP_PATH" Payload/
           zip -r CuaVietsub.ipa Payload
           ls -lh CuaVietsub.ipa
 
