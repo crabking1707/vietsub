@@ -1,0 +1,46 @@
+name: Build CuaVietsub IPA
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project CuaVietsub.xcodeproj \
+            -scheme CuaVietsub \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/CuaVietsub.app Payload/
+          zip -r CuaVietsub.ipa Payload
+          ls -lh CuaVietsub.ipa
+
+      - name: Upload CuaVietsub.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CuaVietsub-IPA
+          path: CuaVietsub.ipa
