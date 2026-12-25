@@ -1,0 +1,158 @@
+import Foundation
+import AVFoundation
+import Photos
+import SwiftUI
+
+@MainActor
+final class FileStorageManager: ObservableObject {
+    static let shared = FileStorageManager()
+
+    @Published var completedVideos: [SavedMediaItem] = []
+    @Published var subtitleFiles: [SavedMediaItem] = []
+    @Published var totalUsedBytes: Int64 = 0
+    @Published var tempCacheBytes: Int64 = 0
+
+    let documentsURL: URL
+    let completedFolderURL: URL
+    let subtitlesFolderURL: URL
+    let tempFolderURL: URL
+
+    private init() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        self.documentsURL = docs
+        self.completedFolderURL = docs.appendingPathComponent(LibraryFolder.completed.rawValue, isDirectory: true)
+        self.subtitlesFolderURL = docs.appendingPathComponent(LibraryFolder.subtitles.rawValue, isDirectory: true)
+        self.tempFolderURL = docs.appendingPathComponent("Tạm", isDirectory: true)
+
+        ensureFoldersExist()
+        refresh()
+    }
+
+    func ensureFoldersExist() {
+        let fm = FileManager.default
+        for folder in [completedFolderURL, subtitlesFolderURL, tempFolderURL] {
+            if !fm.fileExists(atPath: folder.path) {
+                try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+        }
+    }
+
+    func refresh() {
+        ensureFoldersExist()
+        Task.detached(priority: .userInitiated) {
+            let videos = Self.scanFolder(self.completedFolderURL, folder: .completed)
+            let subs = Self.scanFolder(self.subtitlesFolderURL, folder: .subtitles)
+            let tempBytes = Self.folderSize(self.tempFolderURL)
+            let totalBytes = videos.reduce(0) { $0 + $1.sizeBytes } + subs.reduce(0) { $0 + $1.sizeBytes } + tempBytes
+
+            await MainActor.run {
+                self.completedVideos = videos
+                self.subtitleFiles = subs
+                self.tempCacheBytes = tempBytes
+                self.totalUsedBytes = totalBytes
+            }
+        }
+    }
+
+    nonisolated private static func scanFolder(_ dir: URL, folder: LibraryFolder) -> [SavedMediaItem] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        var items: [SavedMediaItem] = []
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            let size = Int64(values?.fileSize ?? 0)
+            let date = values?.creationDate ?? Date()
+            var duration: Double = 0
+            if folder == .completed {
+                let asset = AVURLAsset(url: url)
+                let cm = asset.duration
+                if cm.isNumeric && cm.seconds.isFinite {
+                    duration = cm.seconds
+                }
+            }
+            items.append(SavedMediaItem(
+                id: UUID(),
+                url: url,
+                name: url.lastPathComponent,
+                sizeBytes: size,
+                createdAt: date,
+                durationSeconds: duration,
+                folder: folder
+            ))
+        }
+        return items.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    nonisolated private static func folderSize(_ dir: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
+    }
+
+    func deleteItems(_ items: [SavedMediaItem]) {
+        let fm = FileManager.default
+        for item in items {
+            try? fm.removeItem(at: item.url)
+        }
+        refresh()
+    }
+
+    func deleteItem(_ item: SavedMediaItem) {
+        try? FileManager.default.removeItem(at: item.url)
+        refresh()
+    }
+
+    func deleteAll(in folder: LibraryFolder) {
+        let target = folder == .completed ? completedFolderURL : subtitlesFolderURL
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil) {
+            for u in urls { try? fm.removeItem(at: u) }
+        }
+        refresh()
+    }
+
+    func clearTempCache() {
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: tempFolderURL, includingPropertiesForKeys: nil) {
+            for u in urls { try? fm.removeItem(at: u) }
+        }
+        refresh()
+    }
+
+    func saveToPhotos(videoURL: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw NSError(domain: "CuaVietsub", code: 403, userInfo: [NSLocalizedDescriptionKey: "Chưa cấp quyền lưu vào Thư viện Ảnh."])
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: videoURL)
+        }
+    }
+
+    func uniqueOutputURL(baseName: String, ext: String, in folder: LibraryFolder) -> URL {
+        let dir = folder == .completed ? completedFolderURL : subtitlesFolderURL
+        let cleanBase = baseName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        var candidate = dir.appendingPathComponent("\(cleanBase).\(ext)")
+        var index = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(cleanBase)_\(index).\(ext)")
+            index += 1
+        }
+        return candidate
+    }
+}
