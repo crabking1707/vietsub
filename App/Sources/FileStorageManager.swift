@@ -127,7 +127,12 @@ final class FileStorageManager: ObservableObject {
     }
 
     func deleteAll(in folder: LibraryFolder) {
-        let target = folder == .completed ? completedFolderURL : subtitlesFolderURL
+        let target: URL
+        switch folder {
+        case .completed: target = completedFolderURL
+        case .downloaded: target = douyinFolderURL
+        case .subtitles: target = subtitlesFolderURL
+        }
         let fm = FileManager.default
         if let urls = try? fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil) {
             for u in urls { try? fm.removeItem(at: u) }
@@ -156,7 +161,12 @@ final class FileStorageManager: ObservableObject {
     }
 
     func uniqueOutputURL(baseName: String, ext: String, in folder: LibraryFolder) -> URL {
-        let dir = folder == .completed ? completedFolderURL : subtitlesFolderURL
+        let dir: URL
+        switch folder {
+        case .completed: dir = completedFolderURL
+        case .downloaded: dir = douyinFolderURL
+        case .subtitles: dir = subtitlesFolderURL
+        }
         let cleanBase = baseName
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")

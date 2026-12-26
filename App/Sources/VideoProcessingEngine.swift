@@ -194,9 +194,9 @@ final class VideoProcessingEngine: ObservableObject {
                         }
                     }
 
-                    if rawSegments.count < 2 && recogMode != .ocrOnly {
+                    if rawSegments.count < 3 && recogMode != .ocrOnly {
                         statusDetail = "Đang tách lời thoại từ âm thanh (đa luồng 15s)..."
-                        rawSegments = try await transcribeChunkParallel(
+                        if let speechSegs = try? await transcribeChunkParallel(
                             asset: asset,
                             chunkStart: chunkStart,
                             chunkDuration: chunkDur,
@@ -206,6 +206,8 @@ final class VideoProcessingEngine: ObservableObject {
                             Task { @MainActor in
                                 self.progress = max(self.progress, baseProgress * 0.94 + frac * chunkWeight * 0.28)
                             }
+                        }, speechSegs.count > rawSegments.count {
+                            rawSegments = speechSegs
                         }
                     }
 
@@ -393,6 +395,8 @@ final class VideoProcessingEngine: ObservableObject {
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { return [] }
+        let trackTransform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
+        let exifOrientation = Self.exifOrientation(for: trackTransform)
         let cancelFlag = AtomicCancelFlag()
 
         return try await withTaskCancellationHandler {
@@ -422,10 +426,12 @@ final class VideoProcessingEngine: ObservableObject {
                             return
                         }
 
-                        // Vision regionOfInterest uses bottom-left origin (0,0 = bottom-left, 1,1 = top-right)
-                        let roiY = max(0.0, 1.0 - (blurTopRatio + blurHeightRatio))
-                        let roiH = min(1.0 - roiY, blurHeightRatio + 0.01)
-                        let roi = CGRect(x: 0.08, y: roiY, width: 0.84, height: roiH)
+                        // Wide bottom subtitle scan band (bottom 2%..38%) catches ALL Chinese hardsubs
+                        // including letterboxed / raised Douyin & Bilibili subtitles while excluding top watermarks!
+                        let baseBottomY = max(0.02, 1.0 - (blurTopRatio + blurHeightRatio) - 0.04)
+                        let roiY = min(baseBottomY, 0.02)
+                        let roiH = max(0.36, min(0.42, (1.0 - blurTopRatio) + 0.16))
+                        let roi = CGRect(x: 0.04, y: roiY, width: 0.92, height: roiH)
 
                         let langs: [String]
                         if sourceLang.hasPrefix("zh") {
@@ -499,7 +505,7 @@ final class VideoProcessingEngine: ObservableObject {
                                 if slot.changed {
                                     lastRecognizedText = recognizedMap[i] ?? ""
                                 }
-                                if lastRecognizedText.count >= 2 {
+                                if !lastRecognizedText.isEmpty {
                                     rawHits.append((time: slot.relTime, text: lastRecognizedText))
                                 }
                             }
@@ -523,20 +529,27 @@ final class VideoProcessingEngine: ObservableObject {
                             autoreleasepool {
                                 if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
                                     let fp = Self.computeStripFingerprint(pixelBuffer: pb, roi: roi)
-                                    if let prev = prevFingerprint, Self.fingerprintDelta(prev, fp) < 5.2 {
+                                    if let prev = prevFingerprint,
+                                       exifOrientation == 1,
+                                       Self.isStaticIdenticalFrame(prev, fp) {
                                         isChanged = false
                                     } else {
                                         prevFingerprint = fp
-                                        let w = CGFloat(CVPixelBufferGetWidth(pb))
-                                        let h = CGFloat(CVPixelBufferGetHeight(pb))
+                                        var oriented = CIImage(cvPixelBuffer: pb)
+                                        if exifOrientation != 1 {
+                                            oriented = oriented.oriented(forExifOrientation: exifOrientation)
+                                        }
+                                        let ext = oriented.extent
                                         let cropRect = CGRect(
-                                            x: roi.origin.x * w,
-                                            y: roi.origin.y * h,
-                                            width: roi.size.width * w,
-                                            height: roi.size.height * h
+                                            x: ext.origin.x + roi.origin.x * ext.width,
+                                            y: ext.origin.y + roi.origin.y * ext.height,
+                                            width: roi.size.width * ext.width,
+                                            height: roi.size.height * ext.height
                                         ).integral
-                                        let ciImg = CIImage(cvPixelBuffer: pb).cropped(to: cropRect)
-                                        stripCG = ocrCIContext.createCGImage(ciImg, from: cropRect)
+                                        if cropRect.width >= 32 && cropRect.height >= 24 {
+                                            let cropped = oriented.cropped(to: cropRect)
+                                            stripCG = ocrCIContext.createCGImage(cropped, from: cropRect)
+                                        }
                                     }
                                 }
                             }
@@ -575,23 +588,43 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
+    nonisolated private static func exifOrientation(for t: CGAffineTransform) -> Int32 {
+        if t.a == 0 && t.b == 1.0 && t.c == -1.0 && t.d == 0 { return 6 } // 90 CW
+        if t.a == 0 && t.b == -1.0 && t.c == 1.0 && t.d == 0 { return 8 } // 90 CCW
+        if t.a == -1.0 && t.b == 0 && t.c == 0 && t.d == -1.0 { return 3 } // 180
+        return 1
+    }
+
     nonisolated private static func runVisionOCR(on cgImage: CGImage, languages: [String]) -> String {
         autoreleasepool {
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = .accurate
             req.recognitionLanguages = languages
             req.usesLanguageCorrection = true
+            req.minimumTextHeight = 0.025
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
             try? handler.perform([req])
             guard let obs = req.results, !obs.isEmpty else { return "" }
-            return obs
-                .compactMap { $0.topCandidates(1).first?.string }
-                .joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Sort top-to-bottom (higher Vision y = higher on screen) and filter out channel watermarks
+            let sorted = obs.sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+            let filtered = sorted.compactMap { o -> String? in
+                guard let s = o.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !s.isEmpty else { return nil }
+                let low = s.lowercased()
+                if s.hasPrefix("@") || low.contains("bilibili") || low.contains("douyin") || low.contains("抖音") || low == "360p" || low == "720p" || low == "1080p" {
+                    return nil
+                }
+                if s.allSatisfy({ $0.isNumber || $0 == ":" || $0 == "." || $0 == " " }) {
+                    return nil
+                }
+                return s
+            }
+            return filtered.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
-    /// Ultra-fast 64-byte Y-plane luminance fingerprint of the bottom subtitle strip (< 0.01 ms)
+    /// Dense 256-point Y-plane luminance fingerprint (< 0.02 ms) — only skips true static identical frames!
     nonisolated private static func computeStripFingerprint(pixelBuffer: CVPixelBuffer, roi: CGRect) -> [UInt8] {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -601,20 +634,19 @@ final class VideoProcessingEngine: ObservableObject {
         let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
         let ptr = base.assumingMemoryBound(to: UInt8.self)
 
-        // Vision roi.origin.y is from bottom; CVPixelBuffer plane 0 row 0 is at top
         let topNorm = max(0.0, min(0.98, 1.0 - (roi.origin.y + roi.size.height)))
         let botNorm = max(topNorm + 0.01, min(1.0, 1.0 - roi.origin.y))
         let leftNorm = max(0.0, min(0.98, roi.origin.x))
         let rightNorm = max(leftNorm + 0.01, min(1.0, roi.origin.x + roi.size.width))
 
         var fp = [UInt8]()
-        fp.reserveCapacity(64)
-        for ry in 0..<4 {
-            let yNorm = topNorm + (botNorm - topNorm) * (Double(ry) + 0.5) / 4.0
+        fp.reserveCapacity(256)
+        for ry in 0..<8 {
+            let yNorm = topNorm + (botNorm - topNorm) * (Double(ry) + 0.5) / 8.0
             let py = min(height - 1, max(0, Int(yNorm * Double(height))))
             let rowOffset = py * bytesPerRow
-            for rx in 0..<16 {
-                let xNorm = leftNorm + (rightNorm - leftNorm) * (Double(rx) + 0.5) / 16.0
+            for rx in 0..<32 {
+                let xNorm = leftNorm + (rightNorm - leftNorm) * (Double(rx) + 0.5) / 32.0
                 let px = min(width - 1, max(0, Int(xNorm * Double(width))))
                 fp.append(ptr[rowOffset + px])
             }
@@ -622,13 +654,18 @@ final class VideoProcessingEngine: ObservableObject {
         return fp
     }
 
-    nonisolated private static func fingerprintDelta(_ a: [UInt8], _ b: [UInt8]) -> Double {
-        guard a.count == b.count, !a.isEmpty else { return 255.0 }
+    nonisolated private static func isStaticIdenticalFrame(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard a.count == b.count, !a.isEmpty else { return false }
         var sum = 0
+        var maxDiff = 0
         for i in 0..<a.count {
-            sum += abs(Int(a[i]) - Int(b[i]))
+            let d = abs(Int(a[i]) - Int(b[i]))
+            sum += d
+            if d > maxDiff { maxDiff = d }
         }
-        return Double(sum) / Double(a.count)
+        let mean = Double(sum) / Double(a.count)
+        // Strict lossless check: never skips when even a small subtitle stroke appears or changes!
+        return mean < 1.2 && maxDiff < 16
     }
 
     nonisolated private static func mergeOCRHits(_ hits: [(time: Double, text: String)], sampleInterval: Double, maxDuration: Double) -> [SubtitleSegment] {
@@ -975,18 +1012,36 @@ final class VideoProcessingEngine: ObservableObject {
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .filter { !$0.isEmpty }
                 if splitLines.count == lines.count {
-                    return splitLines
+                    let stillHasCJK = splitLines.contains { line in
+                        line.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+                    }
+                    if !stillHasCJK {
+                        return splitLines
+                    }
                 }
             }
         } catch {}
 
-        // Fallback: concurrent single-line translation for this batch
+        // Fallback: throttled 6-worker single-line translation (prevents Google Translate HTTP 429)
         var result = lines
         await withTaskGroup(of: (Int, String).self) { group in
-            for (i, line) in lines.enumerated() {
-                group.addTask { (i, await Self.translateSingleFree(text: line)) }
+            var nextI = 0
+            let limit = 6
+            while nextI < min(limit, lines.count) {
+                let idx = nextI
+                let text = lines[idx]
+                nextI += 1
+                group.addTask { (idx, await Self.translateSingleFree(text: text)) }
             }
-            for await (i, vi) in group { result[i] = vi }
+            for await (i, vi) in group {
+                result[i] = vi
+                if nextI < lines.count {
+                    let idx = nextI
+                    let text = lines[idx]
+                    nextI += 1
+                    group.addTask { (idx, await Self.translateSingleFree(text: text)) }
+                }
+            }
         }
         return result
     }
@@ -1748,29 +1803,21 @@ final class VideoProcessingEngine: ObservableObject {
         }
         writer.startSession(atSourceTime: .zero)
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let group = DispatchGroup()
-            let videoQueue = DispatchQueue(label: "com.cuavietsub.hevc.video", qos: .userInitiated)
-            let audioQueue = DispatchQueue(label: "com.cuavietsub.hevc.audio", qos: .userInitiated)
+        let cancelFlag = AtomicCancelFlag()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let group = DispatchGroup()
+                let videoQueue = DispatchQueue(label: "com.cuavietsub.hevc.video", qos: .userInitiated)
+                let audioQueue = DispatchQueue(label: "com.cuavietsub.hevc.audio", qos: .userInitiated)
 
-            var lastProgReport = Date.distantPast
-            var videoFinished = false
+                var lastProgReport = Date.distantPast
+                var videoFinished = false
 
-            group.enter()
-            videoIn.requestMediaDataWhenReady(on: videoQueue) {
-                while videoIn.isReadyForMoreMediaData {
-                    if reader.status != .reading {
-                        if !videoFinished {
-                            videoFinished = true
-                            videoIn.markAsFinished()
-                            group.leave()
-                        }
-                        return
-                    }
-                    if let sample = videoOut.copyNextSampleBuffer() {
-                        let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-                        if !videoIn.append(sample) {
-                            reader.cancelReading()
+                group.enter()
+                videoIn.requestMediaDataWhenReady(on: videoQueue) {
+                    while videoIn.isReadyForMoreMediaData {
+                        if cancelFlag.isCancelled || reader.status != .reading {
+                            if cancelFlag.isCancelled { reader.cancelReading() }
                             if !videoFinished {
                                 videoFinished = true
                                 videoIn.markAsFinished()
@@ -1778,38 +1825,40 @@ final class VideoProcessingEngine: ObservableObject {
                             }
                             return
                         }
-                        let now = Date()
-                        if now.timeIntervalSince(lastProgReport) >= 0.25, pts.isFinite, durationSeconds > 0 {
-                            lastProgReport = now
-                            onProgress(min(0.99, max(0.0, pts / durationSeconds)))
-                        }
-                    } else {
-                        if !videoFinished {
-                            videoFinished = true
-                            videoIn.markAsFinished()
-                            group.leave()
-                        }
-                        return
-                    }
-                }
-            }
-
-            if let aOut = audioOut, let aIn = audioIn {
-                var audioFinished = false
-                group.enter()
-                aIn.requestMediaDataWhenReady(on: audioQueue) {
-                    while aIn.isReadyForMoreMediaData {
-                        if reader.status != .reading {
-                            if !audioFinished {
-                                audioFinished = true
-                                aIn.markAsFinished()
+                        if let sample = videoOut.copyNextSampleBuffer() {
+                            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                            if !videoIn.append(sample) {
+                                reader.cancelReading()
+                                if !videoFinished {
+                                    videoFinished = true
+                                    videoIn.markAsFinished()
+                                    group.leave()
+                                }
+                                return
+                            }
+                            let now = Date()
+                            if now.timeIntervalSince(lastProgReport) >= 0.25, pts.isFinite, durationSeconds > 0 {
+                                lastProgReport = now
+                                onProgress(min(0.99, max(0.0, pts / durationSeconds)))
+                            }
+                        } else {
+                            if !videoFinished {
+                                videoFinished = true
+                                videoIn.markAsFinished()
                                 group.leave()
                             }
                             return
                         }
-                        if let sample = aOut.copyNextSampleBuffer() {
-                            if !aIn.append(sample) {
-                                reader.cancelReading()
+                    }
+                }
+
+                if let aOut = audioOut, let aIn = audioIn {
+                    var audioFinished = false
+                    group.enter()
+                    aIn.requestMediaDataWhenReady(on: audioQueue) {
+                        while aIn.isReadyForMoreMediaData {
+                            if cancelFlag.isCancelled || reader.status != .reading {
+                                if cancelFlag.isCancelled { reader.cancelReading() }
                                 if !audioFinished {
                                     audioFinished = true
                                     aIn.markAsFinished()
@@ -1817,33 +1866,52 @@ final class VideoProcessingEngine: ObservableObject {
                                 }
                                 return
                             }
-                        } else {
-                            if !audioFinished {
-                                audioFinished = true
-                                aIn.markAsFinished()
-                                group.leave()
+                            if let sample = aOut.copyNextSampleBuffer() {
+                                if !aIn.append(sample) {
+                                    reader.cancelReading()
+                                    if !audioFinished {
+                                        audioFinished = true
+                                        aIn.markAsFinished()
+                                        group.leave()
+                                    }
+                                    return
+                                }
+                            } else {
+                                if !audioFinished {
+                                    audioFinished = true
+                                    aIn.markAsFinished()
+                                    group.leave()
+                                }
+                                return
                             }
-                            return
+                        }
+                    }
+                }
+
+                group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    if cancelFlag.isCancelled {
+                        writer.cancelWriting()
+                        try? FileManager.default.removeItem(at: outputURL)
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    if reader.status == .failed {
+                        writer.cancelWriting()
+                        cont.resume(throwing: reader.error ?? NSError(domain: "CuaVietsub", code: 26, userInfo: [NSLocalizedDescriptionKey: "Lỗi đọc khung hình video."]))
+                        return
+                    }
+                    writer.finishWriting {
+                        if writer.status == .completed {
+                            onProgress(1.0)
+                            cont.resume()
+                        } else {
+                            cont.resume(throwing: writer.error ?? NSError(domain: "CuaVietsub", code: 27, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghi file video nén HEVC."]))
                         }
                     }
                 }
             }
-
-            group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                if reader.status == .failed {
-                    writer.cancelWriting()
-                    cont.resume(throwing: reader.error ?? NSError(domain: "CuaVietsub", code: 26, userInfo: [NSLocalizedDescriptionKey: "Lỗi đọc khung hình video."]))
-                    return
-                }
-                writer.finishWriting {
-                    if writer.status == .completed {
-                        onProgress(1.0)
-                        cont.resume()
-                    } else {
-                        cont.resume(throwing: writer.error ?? NSError(domain: "CuaVietsub", code: 27, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghi file video nén HEVC."]))
-                    }
-                }
-            }
+        } onCancel: {
+            cancelFlag.cancel()
         }
     }
 

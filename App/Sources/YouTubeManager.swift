@@ -407,7 +407,20 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         frameOffsetSeed: Int = 0,
         customBackgroundImage: UIImage? = nil
     ) async -> URL? {
-        var bestCG: CGImage? = customBackgroundImage?.cgImage
+        // Normalize UIImage orientation so portrait/rotated iPhone Photos never render sideways
+        var bestCG: CGImage? = nil
+        if let customImg = customBackgroundImage {
+            let normFmt = UIGraphicsImageRendererFormat()
+            normFmt.scale = 1
+            let targetSz = CGSize(width: 1280, height: 720)
+            let scale = max(targetSz.width / max(1, customImg.size.width), targetSz.height / max(1, customImg.size.height))
+            let drawW = customImg.size.width * scale
+            let drawH = customImg.size.height * scale
+            let normImg = UIGraphicsImageRenderer(size: targetSz, format: normFmt).image { _ in
+                customImg.draw(in: CGRect(x: (targetSz.width - drawW) / 2, y: (targetSz.height - drawH) / 2, width: drawW, height: drawH))
+            }
+            bestCG = normImg.cgImage
+        }
 
         if bestCG == nil {
             let asset = AVURLAsset(url: videoURL)
@@ -700,10 +713,12 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         }
     }
 
+    nonisolated private static let sharedThumbCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+
     nonisolated private static func scoreThumbnailFrame(_ cgImage: CGImage) -> Double {
         let ci = CIImage(cgImage: cgImage)
         let extent = ci.extent
-        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        let ctx = sharedThumbCIContext
         guard let avgFilter = CIFilter(name: "CIAreaAverage", parameters: [
             kCIInputImageKey: ci,
             kCIInputExtentKey: CIVector(cgRect: extent)
@@ -728,8 +743,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         color.setValue(1.12, forKey: kCIInputContrastKey)
         color.setValue(0.02, forKey: kCIInputBrightnessKey)
         guard let out = color.outputImage else { return nil }
-        let ctx = CIContext(options: [.useSoftwareRenderer: false])
-        return ctx.createCGImage(out, from: ci.extent)
+        return sharedThumbCIContext.createCGImage(out, from: ci.extent)
     }
 
     // MARK: - Resumable Video Upload + Public Publish + Auto Thumbnail Set

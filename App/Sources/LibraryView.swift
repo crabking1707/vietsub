@@ -148,6 +148,10 @@ struct LibraryView: View {
                                         }
                                     }
                                 },
+                                onSendToStudio: {
+                                    storage.pendingStudioVideoURL = item.url
+                                    storage.selectedTab = 0
+                                },
                                 onDelete: {
                                     storage.deleteItem(item)
                                     showToast("Đã xoá!")
@@ -242,6 +246,7 @@ struct MediaRowCard: View {
     let onPlay: () -> Void
     let onShare: () -> Void
     let onSavePhotos: () -> Void
+    let onSendToStudio: () -> Void
     let onDelete: () -> Void
 
     @State private var thumb: UIImage?
@@ -263,11 +268,12 @@ struct MediaRowCard: View {
                         .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 } else {
+                    let isVideo = (item.folder == .completed || item.folder == .downloaded)
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(item.folder == .completed ? Color.cyan.opacity(0.16) : Color.purple.opacity(0.16))
+                        .fill(item.folder == .completed ? Color.cyan.opacity(0.16) : (item.folder == .downloaded ? Color.green.opacity(0.16) : Color.purple.opacity(0.16)))
                         .frame(width: 68, height: 46)
-                    Image(systemName: item.folder == .completed ? "play.rectangle.fill" : "doc.text.fill")
-                        .foregroundColor(item.folder == .completed ? .cyan : .purple)
+                    Image(systemName: isVideo ? "play.rectangle.fill" : "doc.text.fill")
+                        .foregroundColor(item.folder == .completed ? .cyan : (item.folder == .downloaded ? .green : .purple))
                 }
             }
 
@@ -309,13 +315,16 @@ struct MediaRowCard: View {
         .contextMenu {
             if item.folder == .completed || item.folder == .downloaded {
                 Button(action: onPlay) { Label("Xem video", systemImage: "play.fill") }
+                if item.folder == .downloaded {
+                    Button(action: onSendToStudio) { Label("Đưa vào Tạo Video", systemImage: "wand.and.stars") }
+                }
                 Button(action: onSavePhotos) { Label("Lưu vào Ảnh", systemImage: "square.and.arrow.down") }
             }
             Button(action: onShare) { Label("Chia sẻ", systemImage: "square.and.arrow.up") }
             Button(role: .destructive, action: onDelete) { Label("Xoá ngay", systemImage: "trash") }
         }
         .task {
-            if item.folder == .completed && thumb == nil {
+            if (item.folder == .completed || item.folder == .downloaded) && thumb == nil {
                 thumb = await ThumbnailHelper.generateThumbnail(for: item.url)
             }
         }

@@ -101,7 +101,14 @@ enum EdgeDirectTTS {
         let ws = sharedSession.webSocketTask(with: req)
         ws.resume()
 
+        // Hard 9-second watchdog so a silently stalled WebSocket immediately falls back to Google TTS
+        let watchdog = DispatchWorkItem {
+            ws.cancel(with: .goingAway, reason: nil)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 9.0, execute: watchdog)
+
         defer {
+            watchdog.cancel()
             ws.cancel(with: .normalClosure, reason: nil)
         }
 
@@ -214,12 +221,19 @@ enum EdgeDirectTTS {
         return digest.map { String(format: "%02X", $0) }.joined()
     }
 
-    private static func isoTimestamp() -> String {
+    private static let isoLock = NSLock()
+    private static let sharedISOFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(secondsFromGMT: 0)
         f.dateFormat = "EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'"
-        return f.string(from: Date())
+        return f
+    }()
+
+    private static func isoTimestamp() -> String {
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return sharedISOFormatter.string(from: Date())
     }
 
     private static func xmlEscape(_ s: String) -> String {

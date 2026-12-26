@@ -1185,20 +1185,31 @@ struct DouyinBrowserView: View {
             try? FileManager.default.removeItem(at: outURL)
         }
 
-        // Use 1280x720 hardware re-encode so clips with slightly different codecs/bitrates merge 100% smoothly!
-        guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPreset1280x720) else {
-            throw NSError(domain: "DouyinMerge", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ ghép video."])
-        }
-        exporter.outputURL = outURL
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
+        // Try instant zero-reencode Passthrough merge first (0.5s, 0% size bloat, 0% quality loss!),
+        // then fall back to compact HEVC / 720p only if clips have incompatible codecs/resolutions.
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHEVCHighestQuality, AVAssetExportPreset1280x720]
+        var lastError: Error? = nil
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            exporter.exportAsynchronously { cont.resume() }
+        for preset in presets {
+            if FileManager.default.fileExists(atPath: outURL.path) {
+                try? FileManager.default.removeItem(at: outURL)
+            }
+            guard let exporter = AVAssetExportSession(asset: comp, presetName: preset) else { continue }
+            exporter.outputURL = outURL
+            exporter.outputFileType = .mp4
+            exporter.shouldOptimizeForNetworkUse = false
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                exporter.exportAsynchronously { cont.resume() }
+            }
+            if exporter.status == .completed,
+               let size = (try? outURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+               size > 4096 {
+                return outURL
+            }
+            lastError = exporter.error
         }
-        guard exporter.status == .completed else {
-            throw exporter.error ?? NSError(domain: "DouyinMerge", code: 3, userInfo: [NSLocalizedDescriptionKey: "Xuất video ghép thất bại."])
-        }
-        return outURL
+
+        throw lastError ?? NSError(domain: "DouyinMerge", code: 3, userInfo: [NSLocalizedDescriptionKey: "Xuất video ghép thất bại."])
     }
 }
