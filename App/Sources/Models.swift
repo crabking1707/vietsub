@@ -64,8 +64,9 @@ enum RecognitionMode: String, CaseIterable, Identifiable {
 }
 
 enum VoiceEngineMode: String, CaseIterable, Identifiable {
-    case reviewServer = "Giọng Review Truyện Neural (Chuẩn Vanh Vietsub — Colab)"
-    case geminiDirect = "Giọng AI Review Trực Tiếp (Không cần Colab — Gemini Key)"
+    case edgeDirect = "Giọng Review Neural Trực Tiếp trên iPhone (Không cần Colab)"
+    case geminiDirect = "Giọng AI Review Trực Tiếp (Gemini API Key)"
+    case reviewServer = "Giọng Review qua Server Colab (Tùy chọn)"
     case iosOffline = "Giọng iPhone Offline (Không cần mạng)"
     var id: String { rawValue }
 }
@@ -120,15 +121,15 @@ final class AppSettings: ObservableObject {
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
 
-    // Pro Vietnamese Review Storytelling Voice (Vanh Vietsub Style)
-    @AppStorage("voiceEngineMode") var voiceEngineMode: String = VoiceEngineMode.reviewServer.rawValue
+    // Pro Vietnamese Review Storytelling Voice — Direct on iPhone by default (ZERO Colab!)
+    @AppStorage("voiceEngineMode_v2") var voiceEngineMode: String = VoiceEngineMode.edgeDirect.rawValue
     @AppStorage("reviewVoiceServerURL") var reviewVoiceServerURL: String = ""
     @AppStorage("reviewNeuralVoice") var reviewNeuralVoice: String = "vi-VN-NamMinhNeural"
     @AppStorage("reviewPitchHz") var reviewPitchHz: Int = 0
     @AppStorage("geminiTTSVoice") var geminiTTSVoice: String = "Charon"
 
-    // Slow-down video instead of speeding up voice (default ON for natural dubbing!)
-    @AppStorage("slowDownVideoToMatchVoice") var slowDownVideoToMatchVoice: Bool = true
+    // Speed up voice to fit original video duration (default FALSE = never stretch video!)
+    @AppStorage("slowDownVideoToMatchVoice_v2") var slowDownVideoToMatchVoice: Bool = false
 
     // YouTube Auto-Publish (Official Google OAuth 2.0 — never stores passwords!)
     @AppStorage("autoUploadYouTube") var autoUploadYouTube: Bool = true

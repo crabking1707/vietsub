@@ -19,7 +19,7 @@ struct SettingsView: View {
             Form {
                 Section(
                     header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện (Vanh Vietsub)"),
-                    footer: Text("Khuyên dùng: Giọng Review Neural (Nam Minh / Hoài My — giống kênh Vanh Vietsub, chạy Colab CPU miễn phí trong 15 giây) hoặc Giọng AI Trực Tiếp (dùng Gemini API Key miễn phí ngay trên iPhone không cần Colab).")
+                    footer: Text("Mặc định dùng Giọng Review Neural Trực Tiếp trên iPhone (Nam Minh / Hoài My — chuẩn Vanh Vietsub, tự chạy ngay trong app KHÔNG CẦN mở Colab hay trình duyệt).")
                 ) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Nguồn giọng lồng tiếng")
@@ -33,7 +33,41 @@ struct SettingsView: View {
                         .pickerStyle(.menu)
                     }
 
-                    if settings.voiceEngineMode == VoiceEngineMode.reviewServer.rawValue {
+                    if settings.voiceEngineMode == VoiceEngineMode.edgeDirect.rawValue {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Chọn giọng Review Truyện (Trực tiếp trên iPhone)")
+                                .font(.subheadline)
+                            Picker("Giọng Review", selection: $settings.reviewNeuralVoice) {
+                                Text("Nam Minh — Nam trầm ấm (Giống Vanh Vietsub)").tag("vi-VN-NamMinhNeural")
+                                Text("Hoài My — Nữ truyền cảm").tag("vi-VN-HoaiMyNeural")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        }
+
+                        Stepper("Chỉnh trầm/bổng: \(settings.reviewPitchHz > 0 ? "+" : "")\(settings.reviewPitchHz) Hz", value: $settings.reviewPitchHz, in: -10...10)
+
+                        Button {
+                            testDirectEdgeVoice()
+                        } label: {
+                            HStack {
+                                if isCheckingServer {
+                                    ProgressView().padding(.trailing, 4)
+                                } else {
+                                    Image(systemName: "waveform.circle.fill")
+                                }
+                                Text(isCheckingServer ? "Đang kiểm tra giọng trực tiếp..." : "Kiểm tra giọng Review trực tiếp")
+                            }
+                            .foregroundColor(.cyan)
+                        }
+                        .disabled(isCheckingServer)
+
+                        if !serverCheckStatus.isEmpty {
+                            Text(serverCheckStatus)
+                                .font(.caption)
+                                .foregroundColor(serverCheckSuccess ? .green : .orange)
+                        }
+                    } else if settings.voiceEngineMode == VoiceEngineMode.reviewServer.rawValue {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Chọn giọng Review Truyện")
                                 .font(.subheadline)
@@ -99,9 +133,9 @@ struct SettingsView: View {
 
                 Section(
                     header: Text("Đồng bộ Giọng nói & Video"),
-                    footer: Text("Khi bật, giọng đọc luôn giữ tốc độ tự nhiên 100% và video tự làm chậm nhẹ ở các câu thoại dài để khớp hoàn toàn.")
+                    footer: Text("Mặc định TẮT: Giữ nguyên 100% tốc độ & thời lượng video gốc, tự tăng tốc nhẹ giọng đọc ở các câu dài để khớp thoại mượt mà.")
                 ) {
-                    Toggle("Giảm tốc độ video thay vì tua nhanh giọng", isOn: $settings.slowDownVideoToMatchVoice)
+                    Toggle("Giảm tốc độ video thay vì tăng tốc giọng", isOn: $settings.slowDownVideoToMatchVoice)
                         .tint(.cyan)
                 }
 
@@ -277,6 +311,20 @@ struct SettingsView: View {
             .navigationTitle("Cài Đặt")
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func testDirectEdgeVoice() {
+        isCheckingServer = true
+        serverCheckStatus = ""
+        let voice = settings.reviewNeuralVoice
+        Task {
+            let (ok, msg) = await EdgeDirectTTS.testDirectConnection(voice: voice)
+            await MainActor.run {
+                self.isCheckingServer = false
+                self.serverCheckSuccess = ok
+                self.serverCheckStatus = msg
+            }
+        }
     }
 
     private func testVoiceServer() {

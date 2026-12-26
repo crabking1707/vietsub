@@ -21,6 +21,7 @@ final class VideoProcessingEngine: ObservableObject {
         currentTask?.cancel()
         currentTask = nil
         isProcessing = false
+        UIApplication.shared.isIdleTimerDisabled = false
         stage = .cancelled
         statusDetail = "Đã dừng và dọn bộ nhớ tạm."
         FileStorageManager.shared.clearTempCache()
@@ -29,6 +30,7 @@ final class VideoProcessingEngine: ObservableObject {
     func startProcessing(videoURL: URL, settings: AppSettings) {
         guard !isProcessing else { return }
         isProcessing = true
+        UIApplication.shared.isIdleTimerDisabled = true
         errorMessage = nil
         lastOutputURL = nil
         progress = 0.01
@@ -70,6 +72,7 @@ final class VideoProcessingEngine: ObservableObject {
             defer {
                 try? FileManager.default.removeItem(at: jobTempDir)
                 FileStorageManager.shared.refresh()
+                UIApplication.shared.isIdleTimerDisabled = false
             }
 
             do {
@@ -152,29 +155,33 @@ final class VideoProcessingEngine: ObservableObject {
 
                     try Task.checkCancellation()
 
-                    // 3. TURBO PARALLEL DUBBING (Vanh Vietsub Review Voice / Gemini Direct TTS / iOS Offline Fallback)
+                    // 3. TURBO PARALLEL DUBBING (Direct Edge Neural TTS on iPhone -> Google TTS -> Serial iOS WAV)
                     stage = .dubbing
+                    let useEdgeDirect = (voiceEngineMode == VoiceEngineMode.edgeDirect.rawValue)
                     let useReviewServer = (voiceEngineMode == VoiceEngineMode.reviewServer.rawValue) && !cleanVoiceServerURL.isEmpty
                     let useGeminiTTS = (voiceEngineMode == VoiceEngineMode.geminiDirect.rawValue) && !geminiKey.isEmpty
-                    if useReviewServer {
-                        statusDetail = "Đang lồng tiếng giọng Review Truyện (\(translated.count) câu)..."
+                    if useEdgeDirect {
+                        statusDetail = "Đang lồng tiếng Review Neural trực tiếp (\(translated.count) câu)..."
+                    } else if useReviewServer {
+                        statusDetail = "Đang lồng tiếng Review Colab + dự phòng trực tiếp (\(translated.count) câu)..."
                     } else if useGeminiTTS {
                         statusDetail = "Đang lồng tiếng AI Gemini trực tiếp (\(translated.count) câu)..."
                     } else {
-                        statusDetail = "Đang lồng tiếng iPhone offline (\(translated.count) câu)..."
+                        statusDetail = "Đang lồng tiếng trực tiếp (\(translated.count) câu)..."
                     }
                     translated = await Self.synthesizeAllParallel(
                         segments: translated,
                         chunkDir: chunkDir,
                         rate: speechRate,
                         voiceIdentifier: voiceId,
+                        preferEdgeDirect: useEdgeDirect || (voiceEngineMode != VoiceEngineMode.iosOffline.rawValue),
                         reviewServerURL: useReviewServer ? cleanVoiceServerURL : "",
                         reviewNeuralVoice: reviewNeuralVoice,
                         reviewPitchHz: reviewPitchHz,
                         geminiAPIKey: useGeminiTTS ? geminiKey : "",
                         geminiTTSVoice: geminiTTSVoice,
                         naturalVoiceSpeed: slowDownVideo,
-                        maxConcurrent: useReviewServer ? 5 : (useGeminiTTS ? 3 : (isLowRAM ? 2 : 4))
+                        maxConcurrent: useGeminiTTS ? 3 : 4
                     ) { frac in
                         Task { @MainActor in
                             self.progress = baseProgress * 0.94 + chunkWeight * (0.42 + frac * 0.22)
@@ -805,6 +812,7 @@ final class VideoProcessingEngine: ObservableObject {
         chunkDir: URL,
         rate: Float,
         voiceIdentifier: String,
+        preferEdgeDirect: Bool,
         reviewServerURL: String,
         reviewNeuralVoice: String,
         reviewPitchHz: Int,
@@ -831,8 +839,8 @@ final class VideoProcessingEngine: ObservableObject {
                 let slot = slotWindow(for: idx)
                 let mp3URL = chunkDir.appendingPathComponent("tts_\(idx).mp3")
                 let wavURL = chunkDir.appendingPathComponent("tts_\(idx).wav")
-                let cafURL = chunkDir.appendingPathComponent("tts_\(idx).caf")
                 group.addTask {
+                    // Optional Colab server if user explicitly selected Colab and provided URL
                     if !reviewServerURL.isEmpty {
                         let ok = await Self.synthesizeOneViaReviewServer(
                             text: text,
@@ -844,7 +852,9 @@ final class VideoProcessingEngine: ObservableObject {
                             naturalVoiceSpeed: naturalVoiceSpeed
                         )
                         if ok { return (idx, mp3URL.lastPathComponent) }
-                    } else if !geminiAPIKey.isEmpty {
+                    }
+                    // Optional Gemini Direct TTS if user selected Gemini mode + entered API key
+                    if !geminiAPIKey.isEmpty {
                         let ok = await Self.synthesizeOneViaGeminiTTS(
                             text: text,
                             outputURL: wavURL,
@@ -853,15 +863,31 @@ final class VideoProcessingEngine: ObservableObject {
                         )
                         if ok { return (idx, wavURL.lastPathComponent) }
                     }
-                    let ok = await Self.synthesizeOne(
+                    // Default ZERO-COLAB 3-Layer Engine: Edge Neural WS -> Google TTS MP3 -> Serial iOS WAV
+                    if preferEdgeDirect {
+                        let fname = await EdgeDirectTTS.synthesizeWithFallback(
+                            text: text,
+                            mp3URL: mp3URL,
+                            wavURL: wavURL,
+                            neuralVoice: reviewNeuralVoice,
+                            pitchHz: reviewPitchHz,
+                            slotDuration: slot,
+                            naturalVoiceSpeed: naturalVoiceSpeed,
+                            iosBaseRate: rate,
+                            iosVoiceId: voiceIdentifier
+                        )
+                        return (idx, fname)
+                    }
+                    // Pure Offline mode: Fixed Serial iOS WAV
+                    let ok = await SerialOfflineTTS.shared.synthesizeToWAV(
                         text: text,
-                        outputURL: cafURL,
+                        outputURL: wavURL,
                         baseRate: rate,
                         slotDuration: slot,
                         naturalVoiceSpeed: naturalVoiceSpeed,
                         voiceIdentifier: voiceIdentifier
                     )
-                    return (idx, ok ? cafURL.lastPathComponent : nil)
+                    return (idx, ok ? wavURL.lastPathComponent : nil)
                 }
             }
 
@@ -1228,7 +1254,7 @@ final class VideoProcessingEngine: ObservableObject {
                             try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
                             dubCursor = slotStart + clipDur
                         } else {
-                            let maxReadableSrc = min(clipDur, maxAllowedDur * 1.38)
+                            let maxReadableSrc = min(clipDur, maxAllowedDur * 1.50)
                             let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxReadableSrc, preferredTimescale: 600))
                             try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
                             let targetDur = CMTime(seconds: maxAllowedDur, preferredTimescale: 600)

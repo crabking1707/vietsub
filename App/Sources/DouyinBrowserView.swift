@@ -71,6 +71,22 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
         webView?.reload()
     }
 
+    func fetchCookieHeader(for urlString: String) async -> String {
+        guard let wv = webView, let targetHost = URL(string: urlString)?.host?.lowercased() else { return "" }
+        return await withCheckedContinuation { cont in
+            DispatchQueue.main.async {
+                wv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                    let matched = cookies.filter { c in
+                        let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                        return targetHost.hasSuffix(dom) || dom.contains("douyin") || dom.contains("bilibili")
+                    }
+                    let header = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                    cont.resume(returning: header)
+                }
+            }
+        }
+    }
+
     func scanActiveVideoNow() {
         let js = """
         (function() {
@@ -161,7 +177,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
             function report(url) {
                 if (!url || typeof url !== 'string') return;
                 if (url.indexOf('http') !== 0) return;
-                if (url.indexOf('douyinvod') !== -1 || url.indexOf('zjcdn') !== -1 || url.indexOf('amemv') !== -1 || url.indexOf('.mp4') !== -1 || url.indexOf('video_id=') !== -1) {
+                if (url.indexOf('douyinvod') !== -1 || url.indexOf('zjcdn') !== -1 || url.indexOf('amemv') !== -1 || url.indexOf('bytecdn') !== -1 || url.indexOf('toutiaovod') !== -1 || url.indexOf('bilivideo') !== -1 || url.indexOf('akamaized') !== -1 || url.indexOf('upos-') !== -1 || url.indexOf('.mp4') !== -1 || url.indexOf('video_id=') !== -1) {
                     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
                         window.webkit.messageHandlers.videoSniffer.postMessage({
                             videoUrl: url,
@@ -557,12 +573,12 @@ struct DouyinBrowserView: View {
     private var pasteLinkSheetView: some View {
         NavigationView {
             VStack(spacing: 16) {
-                Text("Dán link chia sẻ Douyin (VD: https://v.douyin.com/...)")
+                Text("Dán link chia sẻ Douyin hoặc Bilibili (VD: v.douyin.com, b23.tv, bilibili.com/video/BV...)")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                TextField("Dán link Douyin vào đây...", text: $pastedDouyinLink)
+                TextField("Dán link Douyin / Bilibili vào đây...", text: $pastedDouyinLink)
                     .textFieldStyle(.roundedBorder)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -585,7 +601,7 @@ struct DouyinBrowserView: View {
                 Spacer()
             }
             .padding(18)
-            .navigationTitle("Tải bằng Link Douyin")
+            .navigationTitle("Tải bằng Link Douyin / Bilibili")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -602,7 +618,7 @@ struct DouyinBrowserView: View {
         guard !q.isEmpty else { return }
 
         // If user pasted a direct Douyin link in the search bar, download it directly!
-        if q.contains("douyin.com") || q.contains("iesdouyin.com") {
+        if q.contains("douyin.com") || q.contains("iesdouyin.com") || q.contains("bilibili.com") || q.contains("b23.tv") {
             downloadViaDouyinURL(q)
             return
         }
@@ -743,36 +759,46 @@ struct DouyinBrowserView: View {
         return finalQuery.isEmpty ? (style.zhSuffix.isEmpty ? text : style.zhSuffix) : finalQuery
     }
 
-    // MARK: - Download Current Sniffed Video Stream OR Page Link
+    // MARK: - Download Current Sniffed Video Stream OR Page Link (Douyin + Bilibili!)
     private func downloadCurrentDetectedVideo() {
+        web.scanActiveVideoNow()
         let streamURL = web.detectedVideoURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let pageURL = web.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If user is currently viewing a Bilibili video page, Bilibili HTML5 API gives clean 720p MP4 with audio!
+        if pageURL.contains("bilibili.com/video/") || pageURL.contains("b23.tv") {
+            downloadViaDouyinURL(pageURL)
+            return
+        }
+
         if streamURL.isEmpty {
-            if pageURL.contains("/video/") || pageURL.contains("v.douyin.com") {
+            if pageURL.contains("/video/") || pageURL.contains("v.douyin.com") || pageURL.contains("iesdouyin.com") || pageURL.contains("bilibili.com") {
                 downloadViaDouyinURL(pageURL)
             } else {
-                downloadMessage = "Hãy bấm phát 1 video trên Douyin rồi bấm Tải & Chọn (hoặc bấm nút link tím để dán link)."
+                downloadMessage = "Hãy mở & phát 1 video trên trang rồi bấm Tải & Chọn (hoặc bấm nút link tím dán link chia sẻ)."
             }
             return
         }
 
         isDownloading = true
-        downloadMessage = "Đang tải video Douyin #\(queue.count + 1)..."
+        downloadMessage = "Đang tải video #\(queue.count + 1)..."
 
         Task {
+            let cookieHeader = await web.fetchCookieHeader(for: streamURL)
+            let referer = pageURL.contains("bilibili") ? "https://www.bilibili.com/" : (pageURL.hasPrefix("http") ? pageURL : "https://www.douyin.com/")
             do {
-                let savedURL = try await downloadMP4File(from: streamURL, referer: "https://www.douyin.com/")
+                let savedURL = try await downloadMP4File(from: streamURL, referer: referer, cookieHeader: cookieHeader)
                 let dur = await loadDuration(savedURL)
-                let title = web.detectedTitle.isEmpty ? "Douyin_Clip_\(queue.count + 1)" : String(web.detectedTitle.prefix(36))
+                let title = web.detectedTitle.isEmpty ? "Clip_\(queue.count + 1)" : String(web.detectedTitle.prefix(36))
                 await MainActor.run {
                     self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
                     self.isDownloading = false
-                    self.downloadMessage = "✅ Đã thêm #\(self.queue.count) vào danh sách ghép!"
+                    self.downloadMessage = "✅ Đã tải & thêm #\(self.queue.count) vào danh sách ghép!"
                     FileStorageManager.shared.refresh()
                 }
             } catch {
-                // Fallback to share-link resolver if direct CDN stream was signed/blocked
-                if pageURL.contains("douyin.com") {
+                // Automatic fallback to native Douyin / Bilibili page API resolver!
+                if pageURL.contains("douyin.com") || pageURL.contains("iesdouyin.com") || pageURL.contains("bilibili.com") || pageURL.contains("b23.tv") {
                     await MainActor.run {
                         self.isDownloading = false
                         self.downloadViaDouyinURL(pageURL)
@@ -780,7 +806,7 @@ struct DouyinBrowserView: View {
                 } else {
                     await MainActor.run {
                         self.isDownloading = false
-                        self.downloadMessage = "Không tải trực tiếp được, thử bấm nút link tím dán link chia sẻ Douyin!"
+                        self.downloadMessage = "Không tải trực tiếp được (\(error.localizedDescription)). Bấm nút link tím để dán link chia sẻ!"
                     }
                 }
             }
@@ -788,32 +814,42 @@ struct DouyinBrowserView: View {
     }
 
     private func downloadViaDouyinURL(_ rawText: String) {
-        // Extract first https:// URL from Douyin share text
-        let extracted: String
-        if let range = rawText.range(of: #"https?://[^\s]+"#, options: .regularExpression) {
-            extracted = String(rawText[range])
-        } else {
-            extracted = rawText
-        }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
 
         isDownloading = true
-        downloadMessage = "Đang tách link MP4 không logo từ Douyin..."
+        downloadMessage = "Đang phân tích link video..."
 
         Task {
             do {
-                guard let encoded = extracted.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                      let apiURL = URL(string: "https://www.tikwm.com/api/?url=\(encoded)") else {
-                    throw NSError(domain: "Douyin", code: 1, userInfo: [NSLocalizedDescriptionKey: "Link không hợp lệ."])
+                // 1. Check for Bilibili (URL, b23.tv, BV ID, av ID, or Base64 Bilibili kouling token!)
+                if let biliID = await resolveBilibiliVideoID(from: trimmed) {
+                    await MainActor.run { self.downloadMessage = "Đang tải video Bilibili (\(biliID.display))..." }
+                    let (mp4URL, title) = try await fetchBilibiliHTML5MP4(bvid: biliID.bvid, aid: biliID.aid)
+                    let savedURL = try await downloadMP4File(from: mp4URL, referer: "https://www.bilibili.com/", cookieHeader: "")
+                    let dur = await loadDuration(savedURL)
+                    await MainActor.run {
+                        self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
+                        self.isDownloading = false
+                        self.downloadMessage = "✅ Đã tải video Bilibili (#\(self.queue.count)) vào danh sách ghép!"
+                        FileStorageManager.shared.refresh()
+                    }
+                    return
                 }
-                let (data, _) = try await URLSession.shared.data(from: apiURL)
-                guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let d = json["data"] as? [String: Any],
-                      let playURL = (d["hdplay"] as? String) ?? (d["play"] as? String),
-                      !playURL.isEmpty else {
-                    throw NSError(domain: "Douyin", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không tách được video từ link này."])
+
+                // 2. Extract first https:// URL for Douyin / TikTok
+                let extracted: String
+                if let range = trimmed.range(of: #"https?://[^\s\u4e00-\u9fff\"'<>]+"#, options: .regularExpression) {
+                    extracted = String(trimmed[range])
+                } else if trimmed.hasPrefix("http") {
+                    extracted = trimmed
+                } else {
+                    throw NSError(domain: "Downloader", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy link https:// Douyin hoặc Bilibili hợp lệ."])
                 }
-                let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(36)) } ?? "Douyin_Clip_\(queue.count + 1)"
-                let savedURL = try await downloadMP4File(from: playURL, referer: "https://www.douyin.com/")
+
+                await MainActor.run { self.downloadMessage = "Đang tách link MP4 không logo từ Douyin..." }
+                let (playURL, title) = try await resolveDouyinMP4MultiSource(shareURL: extracted)
+                let savedURL = try await downloadMP4File(from: playURL, referer: "https://www.douyin.com/", cookieHeader: "")
                 let dur = await loadDuration(savedURL)
                 await MainActor.run {
                     self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
@@ -824,28 +860,243 @@ struct DouyinBrowserView: View {
             } catch {
                 await MainActor.run {
                     self.isDownloading = false
-                    self.downloadMessage = "Lỗi tải link Douyin: \(error.localizedDescription)"
+                    self.downloadMessage = "Lỗi tải video: \(error.localizedDescription)"
                 }
             }
         }
     }
 
-    private func downloadMP4File(from urlString: String, referer: String) async throws -> URL {
+    // MARK: - Bilibili Native HTML5 Resolver (Supports bilibili.com, b23.tv, BV..., av..., and Base64 app kouling!)
+    private struct BiliID {
+        let bvid: String?
+        let aid: String?
+        var display: String { bvid ?? (aid.map { "av\($0)" } ?? "Bilibili") }
+    }
+
+    private func resolveBilibiliVideoID(from text: String) async -> BiliID? {
+        // Direct BV id in text or URL
+        if let r = text.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
+            return BiliID(bvid: String(text[r]), aid: nil)
+        }
+        // Direct bilibili.com/video/av12345
+        if let r = text.range(of: #"bilibili\.com/video/av(\d+)"#, options: .regularExpression) {
+            let sub = String(text[r])
+            if let numRange = sub.range(of: #"\d+$"#, options: .regularExpression) {
+                return BiliID(bvid: nil, aid: String(sub[numRange]))
+            }
+        }
+        // Short b23.tv link -> follow redirect to get BV id
+        if let r = text.range(of: #"https?://b23\.tv/[0-9A-Za-z]+"#, options: .regularExpression) {
+            let shortStr = String(text[r])
+            if let finalURL = await followRedirect(urlString: shortStr) {
+                if let bv = finalURL.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
+                    return BiliID(bvid: String(finalURL[bv]), aid: nil)
+                }
+                if let av = finalURL.range(of: #"av(\d+)"#, options: .regularExpression) {
+                    let digits = String(finalURL[av]).replacingOccurrences(of: "av", with: "")
+                    return BiliID(bvid: nil, aid: digits)
+                }
+            }
+        }
+        // Base64 Bilibili app kouling (e.g. "2233 DGYSNSYmlsaWJp..." -> contains base64 "bilibili://video/11582...")
+        let tokens = text.components(separatedBy: CharacterSet.whitespacesAndNewlines)
+        for tok in tokens where tok.count >= 16 {
+            for offset in 0..<min(8, tok.count) {
+                let idx = tok.index(tok.startIndex, offsetBy: offset)
+                var candidate = String(tok[idx...])
+                let rem = candidate.count % 4
+                if rem != 0 { candidate += String(repeating: "=", count: 4 - rem) }
+                if let decodedData = Data(base64Encoded: candidate),
+                   let decoded = String(data: decodedData, encoding: .utf8) {
+                    if let bv = decoded.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
+                        return BiliID(bvid: String(decoded[bv]), aid: nil)
+                    }
+                    if let vidRange = decoded.range(of: #"video/(\d+)"#, options: .regularExpression) {
+                        let digits = String(decoded[vidRange]).replacingOccurrences(of: "video/", with: "")
+                        return BiliID(bvid: nil, aid: digits)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func fetchBilibiliHTML5MP4(bvid: String?, aid: String?) async throws -> (String, String) {
+        let queryParam: String
+        if let b = bvid {
+            queryParam = "bvid=\(b)"
+        } else if let a = aid {
+            queryParam = "aid=\(a)"
+        } else {
+            throw NSError(domain: "Bilibili", code: 1, userInfo: [NSLocalizedDescriptionKey: "Thiếu mã video Bilibili."])
+        }
+
+        guard let viewURL = URL(string: "https://api.bilibili.com/x/web-interface/view?\(queryParam)") else {
+            throw NSError(domain: "Bilibili", code: 2, userInfo: [NSLocalizedDescriptionKey: "URL API Bilibili không hợp lệ."])
+        }
+        var viewReq = URLRequest(url: viewURL)
+        viewReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        viewReq.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+
+        let (viewData, _) = try await URLSession.shared.data(for: viewReq)
+        guard let vJson = try JSONSerialization.jsonObject(with: viewData) as? [String: Any],
+              let d = vJson["data"] as? [String: Any],
+              let cid = d["cid"] as? Int64 ?? (d["cid"] as? Int).map({ Int64($0) }) else {
+            throw NSError(domain: "Bilibili", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không lấy được thông tin video Bilibili."])
+        }
+        let resolvedBvid = (d["bvid"] as? String) ?? bvid ?? ""
+        let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(36)) } ?? "Bilibili_\(resolvedBvid)"
+
+        let playParam = !resolvedBvid.isEmpty ? "bvid=\(resolvedBvid)" : queryParam
+        guard let playAPI = URL(string: "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(cid)&qn=64&fnval=1&platform=html5&high_quality=1") else {
+            throw NSError(domain: "Bilibili", code: 4, userInfo: [NSLocalizedDescriptionKey: "Không tạo được link phát Bilibili."])
+        }
+        var playReq = URLRequest(url: playAPI)
+        playReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        playReq.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+
+        let (playData, _) = try await URLSession.shared.data(for: playReq)
+        guard let pJson = try JSONSerialization.jsonObject(with: playData) as? [String: Any],
+              let pd = pJson["data"] as? [String: Any],
+              let durl = pd["durl"] as? [[String: Any]],
+              let first = durl.first,
+              let mp4 = first["url"] as? String,
+              !mp4.isEmpty else {
+            throw NSError(domain: "Bilibili", code: 5, userInfo: [NSLocalizedDescriptionKey: "Video Bilibili này không hỗ trợ MP4 công khai."])
+        }
+        return (mp4, title)
+    }
+
+    // MARK: - Douyin 3-Source Watermark-Free Resolver
+    private func resolveDouyinMP4MultiSource(shareURL: String) async throws -> (String, String) {
+        let finalURL = await followRedirect(urlString: shareURL) ?? shareURL
+
+        // Extract numeric aweme_id (18-20 digits)
+        var awemeID: String?
+        if let r = finalURL.range(of: #"(?:video|note|slides)/(\d{15,21})"#, options: .regularExpression) {
+            let sub = String(finalURL[r])
+            if let d = sub.range(of: #"\d{15,21}"#, options: .regularExpression) {
+                awemeID = String(sub[d])
+            }
+        } else if let r = finalURL.range(of: #"modal_id=(\d{15,21})"#, options: .regularExpression) {
+            let sub = String(finalURL[r])
+            if let d = sub.range(of: #"\d{15,21}"#, options: .regularExpression) {
+                awemeID = String(sub[d])
+            }
+        }
+
+        // Source 1: Direct mobile iesdouyin.com/share/video/<awemeID>/ HTML parse (no third-party server needed!)
+        if let id = awemeID, let (directPlay, directTitle) = await fetchDirectIesDouyin(awemeID: id) {
+            return (directPlay, directTitle)
+        }
+
+        // Source 2: tikwm.com POST API (handles both short v.douyin.com & full URLs)
+        if let (tikPlay, tikTitle) = await fetchViaTikWM(urlString: shareURL) {
+            return (tikPlay, tikTitle)
+        }
+        if finalURL != shareURL, let (tikPlay2, tikTitle2) = await fetchViaTikWM(urlString: finalURL) {
+            return (tikPlay2, tikTitle2)
+        }
+
+        // Source 3: api.douyin.wtf hybrid endpoint
+        if let encoded = shareURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let apiURL = URL(string: "https://api.douyin.wtf/api/hybrid/video_data?url=\(encoded)&minimal=false") {
+            var req = URLRequest(url: apiURL)
+            req.timeoutInterval = 18
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = json["data"] as? [String: Any],
+               let video = d["video"] as? [String: Any],
+               let playAddr = video["play_addr"] as? [String: Any],
+               let urlList = playAddr["url_list"] as? [String],
+               let firstURL = urlList.first, !firstURL.isEmpty {
+                let title = (d["desc"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(36)) } ?? "Douyin_\(awemeID ?? "Clip")"
+                return (firstURL.replacingOccurrences(of: "playwm", with: "play"), title)
+            }
+        }
+
+        throw NSError(domain: "Douyin", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không tách được MP4 từ link này. Hãy thử mở trực tiếp video trên Douyin rồi bấm Tải & Chọn!"])
+    }
+
+    private func fetchDirectIesDouyin(awemeID: String) async -> (String, String)? {
+        guard let url = URL(string: "https://www.iesdouyin.com/share/video/\(awemeID)/") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let html = String(data: data, encoding: .utf8) else { return nil }
+
+        // Look for "video_id":"v0..." or "uri":"v0..." inside _ROUTER_DATA JSON
+        if let r = html.range(of: #""play_addr":."uri":"([^"]+)""#, options: .regularExpression) {
+            let sub = String(html[r])
+            if let uriRange = sub.range(of: #"v[0-9a-zA-Z_-]{10,}"#, options: .regularExpression) {
+                let vid = String(sub[uriRange])
+                let playURL = "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(vid)&ratio=720p&line=0"
+                var title = "Douyin_\(awemeID.suffix(6))"
+                if let dr = html.range(of: #""desc":"([^"]{1,60})""#, options: .regularExpression) {
+                    let rawDesc = String(html[dr]).replacingOccurrences(of: "\"desc\":\"", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                    if !rawDesc.isEmpty { title = String(rawDesc.prefix(36)) }
+                }
+                return (playURL, title)
+            }
+        }
+        return nil
+    }
+
+    private func fetchViaTikWM(urlString: String) async -> (String, String)? {
+        guard let apiURL = URL(string: "https://www.tikwm.com/api/") else { return nil }
+        var req = URLRequest(url: apiURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 18
+        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        let enc = urlString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? urlString
+        req.httpBody = "url=\(enc)&hd=1".data(using: .utf8)
+
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = json["data"] as? [String: Any],
+              let playURL = (d["hdplay"] as? String) ?? (d["play"] as? String),
+              !playURL.isEmpty else {
+            return nil
+        }
+        let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(36)) } ?? "Douyin_Clip_\(queue.count + 1)"
+        return (playURL, title)
+    }
+
+    private func followRedirect(urlString: String) async -> String? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return nil }
+        return resp.url?.absoluteString
+    }
+
+    private func downloadMP4File(from urlString: String, referer: String, cookieHeader: String) async throws -> URL {
         guard let url = URL(string: urlString) else {
-            throw NSError(domain: "Douyin", code: 10, userInfo: [NSLocalizedDescriptionKey: "URL video không hợp lệ."])
+            throw NSError(domain: "Downloader", code: 10, userInfo: [NSLocalizedDescriptionKey: "URL video không hợp lệ."])
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 120
+        req.timeoutInterval = 180
         req.setValue(referer, forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        if !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
 
         let (tempURL, resp) = try await URLSession.shared.download(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
         guard (200...299).contains(code) else {
-            throw NSError(domain: "Douyin", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+            throw NSError(domain: "Downloader", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
         }
+        let size = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
+        guard size > 20_000 else {
+            throw NSError(domain: "Downloader", code: 11, userInfo: [NSLocalizedDescriptionKey: "File tải về quá nhỏ (bị chặn tải trực tiếp)."])
+        }
+
         let dest = FileStorageManager.shared.douyinFolderURL
-            .appendingPathComponent("Douyin_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999)).mp4")
+            .appendingPathComponent("Video_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999)).mp4")
         if FileManager.default.fileExists(atPath: dest.path) {
             try? FileManager.default.removeItem(at: dest)
         }
@@ -870,6 +1121,7 @@ struct DouyinBrowserView: View {
         }
 
         isMerging = true
+        UIApplication.shared.isIdleTimerDisabled = true
         mergeProgressText = "Đang ghép \(queue.count) video theo đúng thứ tự..."
         let urlsToMerge = queue.map(\.url)
 
@@ -878,6 +1130,7 @@ struct DouyinBrowserView: View {
                 let mergedURL = try await Self.mergeVideosSequentially(urls: urlsToMerge)
                 await MainActor.run {
                     self.isMerging = false
+                    UIApplication.shared.isIdleTimerDisabled = false
                     self.mergeProgressText = ""
                     self.showQueueSheet = false
                     self.storage.pendingStudioVideoURL = mergedURL
@@ -887,6 +1140,7 @@ struct DouyinBrowserView: View {
             } catch {
                 await MainActor.run {
                     self.isMerging = false
+                    UIApplication.shared.isIdleTimerDisabled = false
                     self.mergeProgressText = "Lỗi ghép video: \(error.localizedDescription)"
                 }
             }
