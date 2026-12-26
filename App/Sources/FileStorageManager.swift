@@ -15,6 +15,7 @@ final class FileStorageManager: ObservableObject {
     let documentsURL: URL
     let completedFolderURL: URL
     let subtitlesFolderURL: URL
+    let thumbnailsFolderURL: URL
     let tempFolderURL: URL
 
     private init() {
@@ -23,6 +24,7 @@ final class FileStorageManager: ObservableObject {
         self.documentsURL = docs
         self.completedFolderURL = docs.appendingPathComponent(LibraryFolder.completed.rawValue, isDirectory: true)
         self.subtitlesFolderURL = docs.appendingPathComponent(LibraryFolder.subtitles.rawValue, isDirectory: true)
+        self.thumbnailsFolderURL = docs.appendingPathComponent("Thumbnails", isDirectory: true)
         self.tempFolderURL = docs.appendingPathComponent("Tạm", isDirectory: true)
 
         ensureFoldersExist()
@@ -31,7 +33,7 @@ final class FileStorageManager: ObservableObject {
 
     func ensureFoldersExist() {
         let fm = FileManager.default
-        for folder in [completedFolderURL, subtitlesFolderURL, tempFolderURL] {
+        for folder in [completedFolderURL, subtitlesFolderURL, thumbnailsFolderURL, tempFolderURL] {
             if !fm.fileExists(atPath: folder.path) {
                 try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
             }

@@ -4,10 +4,11 @@ import AVFoundation
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var storage: FileStorageManager
+    @ObservedObject private var yt = YouTubeManager.shared
 
-    @State private var rvcCheckStatus: String = ""
-    @State private var rvcCheckSuccess: Bool = false
-    @State private var isCheckingRVC: Bool = false
+    @State private var serverCheckStatus: String = ""
+    @State private var serverCheckSuccess: Bool = false
+    @State private var isCheckingServer: Bool = false
 
     var vietnameseVoices: [AVSpeechSynthesisVoice] {
         AVSpeechSynthesisVoice.speechVoices().filter { $0.language.lowercased().hasPrefix("vi") }
@@ -17,18 +18,40 @@ struct SettingsView: View {
         NavigationView {
             Form {
                 Section(
-                    header: Text("Giọng AI Tendou Alice (Blue Archive — RVC)"),
-                    footer: Text("Mở file TendouAlice_RVC_Server.ipynb trên Google Colab (T4 GPU miễn phí) → Chạy tất cả → dán link trycloudflare.com vào đây. Nếu tắt server, app tự dùng giọng iPhone offline không bị lỗi.")
+                    header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện (Vanh Vietsub)"),
+                    footer: Text("Khuyên dùng: Giọng Review Neural (Nam Minh / Hoài My — giống kênh Vanh Vietsub, chạy Colab CPU miễn phí trong 15 giây) hoặc Giọng AI Trực Tiếp (dùng Gemini API Key miễn phí ngay trên iPhone không cần Colab).")
                 ) {
-                    Toggle("Bật lồng tiếng giọng Tendou Alice", isOn: $settings.useTendouAliceRVC)
-                        .tint(.cyan)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Nguồn giọng lồng tiếng")
+                            .font(.subheadline)
+                        Picker("Nguồn giọng", selection: $settings.voiceEngineMode) {
+                            ForEach(VoiceEngineMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
 
-                    if settings.useTendouAliceRVC {
+                    if settings.voiceEngineMode == VoiceEngineMode.reviewServer.rawValue {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Link Server Colab (HTTPS)")
+                            Text("Chọn giọng Review Truyện")
+                                .font(.subheadline)
+                            Picker("Giọng Review", selection: $settings.reviewNeuralVoice) {
+                                Text("Nam Minh — Nam trầm ấm (Giống Vanh Vietsub)").tag("vi-VN-NamMinhNeural")
+                                Text("Hoài My — Nữ truyền cảm").tag("vi-VN-HoaiMyNeural")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        }
+
+                        Stepper("Chỉnh trầm/bổng: \(settings.reviewPitchHz > 0 ? "+" : "")\(settings.reviewPitchHz) Hz", value: $settings.reviewPitchHz, in: -10...10)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Link Server Colab (VanhVietsub_Voice_Server)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            TextField("https://xxxx.trycloudflare.com", text: $settings.rvcServerURL)
+                            TextField("https://xxxx.trycloudflare.com", text: $settings.reviewVoiceServerURL)
                                 .keyboardType(.URL)
                                 .autocapitalization(.none)
                                 .disableAutocorrection(true)
@@ -36,69 +59,111 @@ struct SettingsView: View {
                         }
 
                         Button {
-                            testRVCServer()
+                            testVoiceServer()
                         } label: {
                             HStack {
-                                if isCheckingRVC {
-                                    ProgressView()
-                                        .padding(.trailing, 4)
+                                if isCheckingServer {
+                                    ProgressView().padding(.trailing, 4)
                                 } else {
-                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                    Image(systemName: "waveform.circle.fill")
                                 }
-                                Text(isCheckingRVC ? "Đang kiểm tra kết nối..." : "Kiểm tra kết nối Tendou Alice")
+                                Text(isCheckingServer ? "Đang kiểm tra..." : "Kiểm tra kết nối giọng Review")
                             }
                             .foregroundColor(.cyan)
                         }
-                        .disabled(isCheckingRVC || settings.rvcServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(isCheckingServer || settings.reviewVoiceServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                        if !rvcCheckStatus.isEmpty {
-                            Text(rvcCheckStatus)
+                        if !serverCheckStatus.isEmpty {
+                            Text(serverCheckStatus)
                                 .font(.caption)
-                                .foregroundColor(rvcCheckSuccess ? .green : .orange)
+                                .foregroundColor(serverCheckSuccess ? .green : .orange)
                         }
-
+                    } else if settings.voiceEngineMode == VoiceEngineMode.geminiDirect.rawValue {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Giọng đọc tiếng Việt gốc (trước khi đổi sang Alice)")
+                            Text("Giọng kể chuyện AI (trực tiếp trên iPhone)")
                                 .font(.subheadline)
-                            Picker("Giọng nền", selection: $settings.rvcBaseVoice) {
-                                Text("Hoài My — Nữ (Khuyên dùng)").tag("vi-VN-HoaiMyNeural")
-                                Text("Nam Minh — Nam").tag("vi-VN-NamMinhNeural")
+                            Picker("Giọng AI", selection: $settings.geminiTTSVoice) {
+                                Text("Charon — Nam trầm ấm (Chuẩn review truyện)").tag("Charon")
+                                Text("Puck — Nam trẻ trung, sôi nổi").tag("Puck")
+                                Text("Fenrir — Nam mạnh mẽ, kịch tính").tag("Fenrir")
+                                Text("Kore — Nữ trong trẻo, tự nhiên").tag("Kore")
                             }
                             .labelsHidden()
                             .pickerStyle(.menu)
                         }
-
-                        Stepper("Cao độ (Pitch): \(settings.rvcPitch > 0 ? "+" : "")\(settings.rvcPitch)", value: $settings.rvcPitch, in: -12...12)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Độ giống giọng Tendou Alice (Index)")
-                                Spacer()
-                                Text("\(Int(settings.rvcIndexRate * 100))%")
-                                    .foregroundColor(.cyan)
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            Slider(value: $settings.rvcIndexRate, in: 0.0...1.0)
-                                .tint(.cyan)
-                        }
+                        Text("Chế độ này dùng Gemini API Key ở mục bên dưới — không cần mở Google Colab.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
 
-                Section(header: Text("Chế độ nhận diện (Siêu Tốc)")) {
+                Section(
+                    header: Text("Đồng bộ Giọng nói & Video"),
+                    footer: Text("Khi bật, giọng đọc luôn giữ tốc độ tự nhiên 100% và video tự làm chậm nhẹ ở các câu thoại dài để khớp hoàn toàn.")
+                ) {
+                    Toggle("Giảm tốc độ video thay vì tua nhanh giọng", isOn: $settings.slowDownVideoToMatchVoice)
+                        .tint(.cyan)
+                }
+
+                Section(
+                    header: Text("Tự động đăng YouTube (Công khai + Thumbnail)"),
+                    footer: Text("Dùng đăng nhập Google OAuth chính chủ (không lưu mật khẩu). Tự tạo ảnh bìa 1280x720, tiêu đề, mô tả và đăng công khai ngay khi xử lý xong.")
+                ) {
+                    Toggle("Tự tạo Thumbnail & đăng YouTube khi xong", isOn: $settings.autoUploadYouTube)
+                        .tint(.red)
+
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Cách lấy lời thoại gốc")
-                            .font(.subheadline)
-                        Picker("Chế độ", selection: $settings.recognitionMode) {
-                            ForEach(RecognitionMode.allCases) { m in
-                                Text(m.rawValue).tag(m.rawValue)
+                        Text("Google OAuth iOS Client ID")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField("123456-xxxx.apps.googleusercontent.com", text: $settings.youtubeOAuthClientID)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    if yt.isSignedIn {
+                        HStack {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundColor(.green)
+                            Text(yt.channelTitle.isEmpty ? "Đã kết nối YouTube" : "Kênh: \(yt.channelTitle)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("Ngắt", role: .destructive) {
+                                yt.signOut()
                             }
+                            .font(.caption)
+                        }
+                    } else {
+                        Button {
+                            yt.signIn(clientID: settings.youtubeOAuthClientID)
+                        } label: {
+                            HStack {
+                                Image(systemName: "play.rectangle.fill")
+                                    .foregroundColor(.red)
+                                Text(yt.isBusy ? "Đang kết nối Google..." : "Đăng nhập YouTube bằng Google")
+                            }
+                        }
+                        .disabled(yt.isBusy || settings.youtubeOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !yt.statusText.isEmpty {
+                        Text(yt.statusText)
+                            .font(.caption)
+                            .foregroundColor(yt.isSignedIn ? .green : .orange)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Chế độ xuất bản")
+                            .font(.subheadline)
+                        Picker("Chế độ xuất bản", selection: $settings.youtubePrivacyStatus) {
+                            Text("Công khai (Public)").tag("public")
+                            Text("Không công khai (Unlisted)").tag("unlisted")
+                            Text("Riêng tư (Private)").tag("private")
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
                     }
-                    Text("Mặc định dùng Neural Engine quét trực tiếp phụ đề Trung trên video (nhanh gấp 10 lần, không bao giờ sót chữ), tự động chuyển sang giọng nói nếu video không có sub.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
 
                 Section(header: Text("Chữ góc video (Watermark)")) {
@@ -112,9 +177,21 @@ struct SettingsView: View {
                     }
                 }
 
-                Section(header: Text("Giọng iPhone Offline & Âm thanh")) {
+                Section(header: Text("Âm thanh & Giọng iPhone dự phòng")) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Âm lượng nhạc nền / SFX gốc")
+                            Spacer()
+                            Text("\(Int(settings.bgmVolume * 100))%")
+                                .foregroundColor(.cyan)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Slider(value: $settings.bgmVolume, in: 0.0...0.5)
+                            .tint(.cyan)
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Giọng đọc iPhone (dùng khi tắt RVC)")
+                        Text("Giọng iPhone dự phòng (khi offline)")
                             .font(.subheadline)
                         Picker("Giọng đọc", selection: $settings.voiceIdentifier) {
                             Text("Mặc định iPhone (vi-VN)").tag("")
@@ -129,7 +206,7 @@ struct SettingsView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("Tốc độ đọc")
+                            Text("Tốc độ giọng iPhone")
                             Spacer()
                             Text(String(format: "%.2fx", settings.speechRate / 0.5))
                                 .foregroundColor(.cyan)
@@ -138,21 +215,21 @@ struct SettingsView: View {
                         Slider(value: $settings.speechRate, in: 0.42...0.65)
                             .tint(.cyan)
                     }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Âm lượng nhạc nền / SFX gốc")
-                            Spacer()
-                            Text("\(Int(settings.bgmVolume * 100))%")
-                                .foregroundColor(.cyan)
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        Slider(value: $settings.bgmVolume, in: 0.0...0.5)
-                            .tint(.cyan)
-                    }
                 }
 
-                Section(header: Text("Tối ưu video dài (1 – 2+ tiếng)")) {
+                Section(header: Text("Chế độ nhận diện & Tối ưu video dài")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Cách lấy lời thoại gốc")
+                            .font(.subheadline)
+                        Picker("Chế độ", selection: $settings.recognitionMode) {
+                            ForEach(RecognitionMode.allCases) { m in
+                                Text(m.rawValue).tag(m.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Độ phân giải xuất")
                             .font(.subheadline)
@@ -182,8 +259,8 @@ struct SettingsView: View {
                 }
 
                 Section(
-                    header: Text("Dịch mượt chuẩn Review Truyện (Tuỳ chọn)"),
-                    footer: Text("Để trống vẫn tự dịch siêu tốc miễn phí. Dán Gemini API Key miễn phí từ Google AI Studio nếu muốn văn phong review truyện mượt hơn nữa.")
+                    header: Text("Gemini API Key (Dịch mượt & Giọng AI trực tiếp)"),
+                    footer: Text("Lấy miễn phí tại Google AI Studio. Dùng để dịch văn phong review truyện hay hơn, tạo tiêu đề YouTube và đọc giọng AI trực tiếp không cần Colab.")
                 ) {
                     SecureField("Dán Gemini API Key (tuỳ chọn)", text: $settings.geminiAPIKey)
                 }
@@ -202,16 +279,16 @@ struct SettingsView: View {
         .navigationViewStyle(.stack)
     }
 
-    private func testRVCServer() {
-        var raw = settings.rvcServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func testVoiceServer() {
+        var raw = settings.reviewVoiceServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while raw.hasSuffix("/") { raw.removeLast() }
         guard let url = URL(string: raw + "/health") else {
-            rvcCheckSuccess = false
-            rvcCheckStatus = "Link không hợp lệ. Hãy dán đúng link https://...trycloudflare.com"
+            serverCheckSuccess = false
+            serverCheckStatus = "Link không hợp lệ. Hãy dán đúng link https://...trycloudflare.com"
             return
         }
-        isCheckingRVC = true
-        rvcCheckStatus = ""
+        isCheckingServer = true
+        serverCheckStatus = ""
         Task {
             do {
                 var req = URLRequest(url: url)
@@ -221,25 +298,24 @@ struct SettingsView: View {
                 if code == 200,
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    (obj["status"] as? String) == "ok" {
-                    let modelName = (obj["model"] as? String) ?? "Tendou Alice"
-                    let dev = (obj["device"] as? String) ?? "GPU"
+                    let modelName = (obj["model"] as? String) ?? "Giọng Review Neural"
                     await MainActor.run {
-                        self.rvcCheckSuccess = true
-                        self.rvcCheckStatus = "✅ Đã kết nối \(modelName) (\(dev))!"
-                        self.isCheckingRVC = false
+                        self.serverCheckSuccess = true
+                        self.serverCheckStatus = "✅ Đã kết nối \(modelName)!"
+                        self.isCheckingServer = false
                     }
                 } else {
                     await MainActor.run {
-                        self.rvcCheckSuccess = false
-                        self.rvcCheckStatus = "Server chưa phản hồi đúng (HTTP \(code)). Hãy kiểm tra tab Google Colab."
-                        self.isCheckingRVC = false
+                        self.serverCheckSuccess = false
+                        self.serverCheckStatus = "Server chưa phản hồi đúng (HTTP \(code)). Hãy kiểm tra tab Colab."
+                        self.isCheckingServer = false
                     }
                 }
             } catch {
                 await MainActor.run {
-                    self.rvcCheckSuccess = false
-                    self.rvcCheckStatus = "Không kết nối được server: \(error.localizedDescription)"
-                    self.isCheckingRVC = false
+                    self.serverCheckSuccess = false
+                    self.serverCheckStatus = "Không kết nối được server: \(error.localizedDescription)"
+                    self.isCheckingServer = false
                 }
             }
         }

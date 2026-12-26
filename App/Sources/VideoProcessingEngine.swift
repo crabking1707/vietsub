@@ -48,12 +48,16 @@ final class VideoProcessingEngine: ObservableObject {
         let useFullHD = !isLowRAM && (settings.exportQuality == ExportResolution.fullHD.rawValue)
         let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceId = settings.voiceIdentifier
-        let useRVC = settings.useTendouAliceRVC
-        var cleanRVCURL = settings.rvcServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanRVCURL.hasSuffix("/") { cleanRVCURL.removeLast() }
-        let rvcPitch = settings.rvcPitch
-        let rvcIndexRate = settings.rvcIndexRate
-        let rvcBaseVoice = settings.rvcBaseVoice
+        let voiceEngineMode = settings.voiceEngineMode
+        var cleanVoiceServerURL = settings.reviewVoiceServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleanVoiceServerURL.hasSuffix("/") { cleanVoiceServerURL.removeLast() }
+        let reviewNeuralVoice = settings.reviewNeuralVoice
+        let reviewPitchHz = settings.reviewPitchHz
+        let geminiTTSVoice = settings.geminiTTSVoice
+        let slowDownVideo = settings.slowDownVideoToMatchVoice
+        let autoYT = settings.autoUploadYouTube
+        let ytClientID = settings.youtubeOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ytPrivacy = settings.youtubePrivacyStatus
 
         currentTask = Task {
             let jobTempDir = FileStorageManager.shared.tempFolderURL
@@ -76,6 +80,7 @@ final class VideoProcessingEngine: ObservableObject {
                 let totalChunks = max(1, Int(ceil(totalDuration / chunkLen)))
                 var exportedChunkURLs: [URL] = []
                 var allGlobalSegments: [SubtitleSegment] = []
+                var globalOutputCursor: Double = 0.0
 
                 for chunkIdx in 0..<totalChunks {
                     try Task.checkCancellation()
@@ -144,44 +149,44 @@ final class VideoProcessingEngine: ObservableObject {
 
                     try Task.checkCancellation()
 
-                    // 3. TURBO PARALLEL DUBBING (Tendou Alice RVC Server + Offline iOS Fallback)
+                    // 3. TURBO PARALLEL DUBBING (Vanh Vietsub Review Voice / Gemini Direct TTS / iOS Offline Fallback)
                     stage = .dubbing
-                    let activeRVC = useRVC && !cleanRVCURL.isEmpty
-                    statusDetail = activeRVC
-                        ? "Đang lồng tiếng Tendou Alice RVC (\(translated.count) câu)..."
-                        : "Đang lồng tiếng AI đa luồng (\(translated.count) câu)..."
+                    let useReviewServer = (voiceEngineMode == VoiceEngineMode.reviewServer.rawValue) && !cleanVoiceServerURL.isEmpty
+                    let useGeminiTTS = (voiceEngineMode == VoiceEngineMode.geminiDirect.rawValue) && !geminiKey.isEmpty
+                    if useReviewServer {
+                        statusDetail = "Đang lồng tiếng giọng Review Truyện (\(translated.count) câu)..."
+                    } else if useGeminiTTS {
+                        statusDetail = "Đang lồng tiếng AI Gemini trực tiếp (\(translated.count) câu)..."
+                    } else {
+                        statusDetail = "Đang lồng tiếng iPhone offline (\(translated.count) câu)..."
+                    }
                     translated = await Self.synthesizeAllParallel(
                         segments: translated,
                         chunkDir: chunkDir,
                         rate: speechRate,
                         voiceIdentifier: voiceId,
-                        rvcServerURL: activeRVC ? cleanRVCURL : "",
-                        rvcBaseVoice: rvcBaseVoice,
-                        rvcPitch: rvcPitch,
-                        rvcIndexRate: rvcIndexRate,
-                        maxConcurrent: activeRVC ? 3 : (isLowRAM ? 2 : 4)
+                        reviewServerURL: useReviewServer ? cleanVoiceServerURL : "",
+                        reviewNeuralVoice: reviewNeuralVoice,
+                        reviewPitchHz: reviewPitchHz,
+                        geminiAPIKey: useGeminiTTS ? geminiKey : "",
+                        geminiTTSVoice: geminiTTSVoice,
+                        naturalVoiceSpeed: slowDownVideo,
+                        maxConcurrent: useReviewServer ? 5 : (useGeminiTTS ? 3 : (isLowRAM ? 2 : 4))
                     ) { frac in
                         Task { @MainActor in
                             self.progress = baseProgress * 0.94 + chunkWeight * (0.42 + frac * 0.22)
                         }
                     }
 
-                    for seg in translated {
-                        allGlobalSegments.append(SubtitleSegment(
-                            start: seg.start + chunkStart,
-                            end: seg.end + chunkStart,
-                            sourceText: seg.sourceText,
-                            vietnameseText: seg.vietnameseText
-                        ))
-                    }
-
                     try Task.checkCancellation()
 
-                    // 4. MAX-TURBO GPU RENDER (Cropped-strip blur = 9x faster GPU + O(log N) subtitle lookup!)
+                    // 4. MAX-TURBO GPU RENDER (with Smooth Video Slow-Down Sync!)
                     stage = .rendering
-                    statusDetail = "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
+                    statusDetail = slowDownVideo
+                        ? "Đang giảm tốc video khớp giọng & xuất GPU (\(translated.count) câu)..."
+                        : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
                     let chunkOutURL = jobTempDir.appendingPathComponent("rendered_\(chunkIdx).mp4")
-                    try await renderChunkTurbo(
+                    let renderResult = try await renderChunkTurbo(
                         sourceAsset: asset,
                         chunkStart: chunkStart,
                         chunkDuration: chunkDur,
@@ -192,13 +197,23 @@ final class VideoProcessingEngine: ObservableObject {
                         bgmVolume: bgmVolume,
                         blurTopRatio: blurTopRatio,
                         blurHeightRatio: blurHeightRatio,
-                        useFullHD: useFullHD
+                        useFullHD: useFullHD,
+                        slowDownVideoToMatchVoice: slowDownVideo
                     ) { frac in
                         Task { @MainActor in
                             self.progress = baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36)
                         }
                     }
 
+                    for seg in renderResult.mappedSegments {
+                        allGlobalSegments.append(SubtitleSegment(
+                            start: seg.start + globalOutputCursor,
+                            end: seg.end + globalOutputCursor,
+                            sourceText: seg.sourceText,
+                            vietnameseText: seg.vietnameseText
+                        ))
+                    }
+                    globalOutputCursor += renderResult.outputDuration
                     exportedChunkURLs.append(chunkOutURL)
                     try? FileManager.default.removeItem(at: chunkDir)
                 }
@@ -223,9 +238,45 @@ final class VideoProcessingEngine: ObservableObject {
                 let srtURL = FileStorageManager.shared.uniqueOutputURL(baseName: baseName, ext: "srt", in: .subtitles)
                 try writeSRT(segments: allGlobalSegments, to: srtURL)
 
+                var finalMsg = "Xong! Đã dịch & lồng tiếng \(allGlobalSegments.count) câu → Trên iPhone → Cua Vietsub"
+                if autoYT {
+                    stage = .publishingYouTube
+                    statusDetail = "Đang tự tạo Tiêu đề, Mô tả & Thumbnail 1280x720..."
+                    let meta = await YouTubeManager.generateMetadata(
+                        segments: allGlobalSegments,
+                        watermarkText: watermarkText,
+                        fallbackBaseName: baseName,
+                        geminiAPIKey: geminiKey
+                    )
+                    let thumbPath = FileStorageManager.shared.thumbnailsFolderURL.appendingPathComponent("\(baseName)_thumb.jpg")
+                    let thumbURL = await YouTubeManager.generateThumbnail(
+                        videoURL: finalVideoURL,
+                        headline: meta.title,
+                        badgeText: watermarkText,
+                        outputURL: thumbPath
+                    )
+                    if YouTubeManager.shared.isSignedIn && !ytClientID.isEmpty {
+                        statusDetail = "Đang tự động đăng lên YouTube (\(ytPrivacy))..."
+                        do {
+                            let ytLink = try await YouTubeManager.shared.uploadAndPublish(
+                                videoURL: finalVideoURL,
+                                thumbnailURL: thumbURL,
+                                metadata: meta,
+                                privacyStatus: ytPrivacy,
+                                clientID: ytClientID
+                            )
+                            finalMsg = "Xong & đã đăng YouTube: \(ytLink)"
+                        } catch {
+                            finalMsg = "Đã lưu video & Thumbnail (lỗi đăng YT: \(error.localizedDescription))"
+                        }
+                    } else {
+                        finalMsg = "Đã lưu video & Thumbnail! Hãy đăng nhập YouTube trong Cài đặt để tự đăng."
+                    }
+                }
+
                 progress = 1.0
                 stage = .completed
-                statusDetail = "Xong! Đã dịch & lồng tiếng \(allGlobalSegments.count) câu → Trên iPhone → Cua Vietsub"
+                statusDetail = finalMsg
                 lastOutputURL = finalVideoURL
                 isProcessing = false
                 FileStorageManager.shared.refresh()
@@ -747,10 +798,12 @@ final class VideoProcessingEngine: ObservableObject {
         chunkDir: URL,
         rate: Float,
         voiceIdentifier: String,
-        rvcServerURL: String,
-        rvcBaseVoice: String,
-        rvcPitch: Int,
-        rvcIndexRate: Double,
+        reviewServerURL: String,
+        reviewNeuralVoice: String,
+        reviewPitchHz: Int,
+        geminiAPIKey: String,
+        geminiTTSVoice: String,
+        naturalVoiceSpeed: Bool,
         maxConcurrent: Int,
         onProgress: @escaping (Double) -> Void
     ) async -> [SubtitleSegment] {
@@ -769,24 +822,38 @@ final class VideoProcessingEngine: ObservableObject {
             func schedule(_ idx: Int, into group: inout TaskGroup<(Int, String?)>) {
                 let text = segments[idx].vietnameseText
                 let slot = slotWindow(for: idx)
+                let mp3URL = chunkDir.appendingPathComponent("tts_\(idx).mp3")
                 let wavURL = chunkDir.appendingPathComponent("tts_\(idx).wav")
                 let cafURL = chunkDir.appendingPathComponent("tts_\(idx).caf")
                 group.addTask {
-                    if !rvcServerURL.isEmpty {
-                        let rvcOK = await Self.synthesizeOneViaTendouAliceRVC(
+                    if !reviewServerURL.isEmpty {
+                        let ok = await Self.synthesizeOneViaReviewServer(
+                            text: text,
+                            outputURL: mp3URL,
+                            serverURL: reviewServerURL,
+                            neuralVoice: reviewNeuralVoice,
+                            pitchHz: reviewPitchHz,
+                            slotDuration: slot,
+                            naturalVoiceSpeed: naturalVoiceSpeed
+                        )
+                        if ok { return (idx, mp3URL.lastPathComponent) }
+                    } else if !geminiAPIKey.isEmpty {
+                        let ok = await Self.synthesizeOneViaGeminiTTS(
                             text: text,
                             outputURL: wavURL,
-                            serverURL: rvcServerURL,
-                            baseVoice: rvcBaseVoice,
-                            pitch: rvcPitch,
-                            indexRate: rvcIndexRate,
-                            slotDuration: slot
+                            apiKey: geminiAPIKey,
+                            voiceName: geminiTTSVoice
                         )
-                        if rvcOK {
-                            return (idx, wavURL.lastPathComponent)
-                        }
+                        if ok { return (idx, wavURL.lastPathComponent) }
                     }
-                    let ok = await Self.synthesizeOne(text: text, outputURL: cafURL, baseRate: rate, slotDuration: slot, voiceIdentifier: voiceIdentifier)
+                    let ok = await Self.synthesizeOne(
+                        text: text,
+                        outputURL: cafURL,
+                        baseRate: rate,
+                        slotDuration: slot,
+                        naturalVoiceSpeed: naturalVoiceSpeed,
+                        voiceIdentifier: voiceIdentifier
+                    )
                     return (idx, ok ? cafURL.lastPathComponent : nil)
                 }
             }
@@ -808,43 +875,44 @@ final class VideoProcessingEngine: ObservableObject {
         return output
     }
 
-    nonisolated private static func synthesizeOneViaTendouAliceRVC(
+    nonisolated private static func synthesizeOneViaReviewServer(
         text: String,
         outputURL: URL,
         serverURL: String,
-        baseVoice: String,
-        pitch: Int,
-        indexRate: Double,
-        slotDuration: Double
+        neuralVoice: String,
+        pitchHz: Int,
+        slotDuration: Double,
+        naturalVoiceSpeed: Bool
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: serverURL + "/tts_rvc") else { return false }
+        guard !trimmed.isEmpty, let url = URL(string: serverURL + "/tts") else { return false }
 
-        // Adaptive Edge-TTS speed (+12% to +38%) so Tendou Alice voice always fits inside the subtitle slot
-        let wordCount = max(1, trimmed.split(separator: " ").count)
-        let neededWps = Double(wordCount) / max(0.7, slotDuration)
-        var pct = 14
-        if neededWps > 3.6 {
-            pct = min(40, 14 + Int((neededWps - 3.6) * 10.0))
+        var pct = 6
+        if !naturalVoiceSpeed {
+            let wordCount = max(1, trimmed.split(separator: " ").count)
+            let neededWps = Double(wordCount) / max(0.7, slotDuration)
+            pct = 14
+            if neededWps > 3.6 {
+                pct = min(38, 14 + Int((neededWps - 3.6) * 9.5))
+            }
         }
-
+        let pitchStr = pitchHz >= 0 ? "+\(pitchHz)Hz" : "\(pitchHz)Hz"
         let payload: [String: Any] = [
             "text": trimmed,
-            "voice": baseVoice,
-            "pitch": pitch,
-            "index_rate": indexRate,
-            "rate": "+\(pct)%"
+            "voice": neuralVoice,
+            "rate": "+\(pct)%",
+            "pitch": pitchStr
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 35
+        req.timeoutInterval = 25
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 200 && data.count > 1024 {
+            if status == 200 && data.count > 512 {
                 try data.write(to: outputURL, options: .atomic)
                 return true
             }
@@ -852,17 +920,90 @@ final class VideoProcessingEngine: ObservableObject {
         return false
     }
 
-    nonisolated private static func synthesizeOne(text: String, outputURL: URL, baseRate: Float, slotDuration: Double, voiceIdentifier: String) async -> Bool {
+    nonisolated private static func synthesizeOneViaGeminiTTS(
+        text: String,
+        outputURL: URL,
+        apiKey: String,
+        voiceName: String
+    ) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=\(apiKey)") else {
+            return false
+        }
+        let payload: [String: Any] = [
+            "contents": [["parts": [["text": "Đọc tự nhiên, truyền cảm phong cách review truyện tranh Việt Nam: \(trimmed)"]]]],
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": [
+                    "voiceConfig": [
+                        "prebuiltVoiceConfig": ["voiceName": voiceName]
+                    ]
+                ]
+            ]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = json["candidates"] as? [[String: Any]],
+                  let content = candidates.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]],
+                  let inlineData = parts.first?["inlineData"] as? [String: Any],
+                  let b64 = inlineData["data"] as? String,
+                  let pcm = Data(base64Encoded: b64),
+                  pcm.count > 256 else { return false }
+
+            // Wrap 24kHz 16-bit mono PCM into a standard WAV container
+            let wavData = Self.makeWAVData(fromPCM: pcm, sampleRate: 24000, channels: 1, bitsPerSample: 16)
+            try wavData.write(to: outputURL, options: .atomic)
+            return true
+        } catch {}
+        return false
+    }
+
+    nonisolated private static func makeWAVData(fromPCM pcm: Data, sampleRate: UInt32, channels: UInt16, bitsPerSample: UInt16) -> Data {
+        var wav = Data()
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let dataSize = UInt32(pcm.count)
+        let chunkSize = 36 + dataSize
+
+        wav.append("RIFF".data(using: .ascii)!)
+        wav.append(withUnsafeBytes(of: chunkSize.littleEndian) { Data($0) })
+        wav.append("WAVE".data(using: .ascii)!)
+        wav.append("fmt ".data(using: .ascii)!)
+        wav.append(withUnsafeBytes(of: UInt32(16).littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: UInt16(1).littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: channels.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: sampleRate.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: byteRate.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: blockAlign.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: bitsPerSample.littleEndian) { Data($0) })
+        wav.append("data".data(using: .ascii)!)
+        wav.append(withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
+        wav.append(pcm)
+        return wav
+    }
+
+    nonisolated private static func synthesizeOne(text: String, outputURL: URL, baseRate: Float, slotDuration: Double, naturalVoiceSpeed: Bool, voiceIdentifier: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        // Auto-adaptive TTS rate: briskly speeds up only when a line has many words for its time window
-        let wordCount = max(1, trimmed.split(separator: " ").count)
-        let neededWps = Double(wordCount) / max(0.7, slotDuration)
         var adaptiveRate = baseRate
-        if neededWps > 3.6 {
-            let extra = Float(min(0.10, (neededWps - 3.6) * 0.022))
-            adaptiveRate = min(0.63, baseRate + extra)
+        if !naturalVoiceSpeed {
+            let wordCount = max(1, trimmed.split(separator: " ").count)
+            let neededWps = Double(wordCount) / max(0.7, slotDuration)
+            if neededWps > 3.6 {
+                let extra = Float(min(0.10, (neededWps - 3.6) * 0.022))
+                adaptiveRate = min(0.63, baseRate + extra)
+            }
         }
 
         return await withCheckedContinuation { cont in
@@ -934,72 +1075,173 @@ final class VideoProcessingEngine: ObservableObject {
         blurTopRatio: Double,
         blurHeightRatio: Double,
         useFullHD: Bool,
+        slowDownVideoToMatchVoice: Bool,
         onProgress: @escaping (Double) -> Void
-    ) async throws {
+    ) async throws -> (mappedSegments: [SubtitleSegment], outputDuration: Double) {
         let composition = AVMutableComposition()
-        let timeRange = CMTimeRange(
-            start: CMTime(seconds: chunkStart, preferredTimescale: 600),
-            duration: CMTime(seconds: chunkDuration, preferredTimescale: 600)
-        )
-
         guard let srcVideoTrack = try await sourceAsset.loadTracks(withMediaType: .video).first,
               let compVideoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
             throw NSError(domain: "CuaVietsub", code: 20, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy track hình ảnh."])
         }
-        try compVideoTrack.insertTimeRange(timeRange, of: srcVideoTrack, at: .zero)
         let preferredTransform = try await srcVideoTrack.load(.preferredTransform)
         compVideoTrack.preferredTransform = preferredTransform
 
+        let srcAudioTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first
+        let compBGMTrack = srcAudioTrack != nil ? composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) : nil
+        let dubTrack = !segments.isEmpty ? composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) : nil
+
         var audioMixParams: [AVMutableAudioMixInputParameters] = []
+        var mappedSegments: [SubtitleSegment] = []
+        var finalChunkDuration = chunkDuration
 
-        if let srcAudioTrack = try await sourceAsset.loadTracks(withMediaType: .audio).first,
-           let compBGMTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            try? compBGMTrack.insertTimeRange(timeRange, of: srcAudioTrack, at: .zero)
-            let bgmParam = AVMutableAudioMixInputParameters(track: compBGMTrack)
-            bgmParam.setVolume(segments.isEmpty ? 1.0 : bgmVolume, at: .zero)
-            audioMixParams.append(bgmParam)
-        }
+        if slowDownVideoToMatchVoice && !segments.isEmpty {
+            // NATURAL VOICE + SMOOTH VIDEO SLOW-DOWN SYNC:
+            // Keeps voice at 1.0x natural speed and slows down each video slice to match dub duration!
+            var srcCursor: Double = 0.0
+            var outCursor: Double = 0.0
 
-        if !segments.isEmpty,
-           let dubTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            // Strict monotonic cursor prevents insertTimeRange from splitting/pushing prior audio!
-            var dubCursor: Double = 0.0
+            func appendUnscaledSlice(from s0: Double, to s1: Double) {
+                let dur = s1 - s0
+                guard dur > 0.02 else { return }
+                let srcRange = CMTimeRange(
+                    start: CMTime(seconds: chunkStart + s0, preferredTimescale: 600),
+                    duration: CMTime(seconds: dur, preferredTimescale: 600)
+                )
+                let at = CMTime(seconds: outCursor, preferredTimescale: 600)
+                try? compVideoTrack.insertTimeRange(srcRange, of: srcVideoTrack, at: at)
+                if let sa = srcAudioTrack, let bgm = compBGMTrack {
+                    try? bgm.insertTimeRange(srcRange, of: sa, at: at)
+                }
+                outCursor += dur
+            }
 
             for (idx, seg) in segments.enumerated() {
-                guard let fname = seg.audioFileName else { continue }
-                let clipURL = chunkDir.appendingPathComponent(fname)
-                guard FileManager.default.fileExists(atPath: clipURL.path) else { continue }
-                let clipAsset = AVURLAsset(url: clipURL)
-                guard let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first else { continue }
-                let clipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
-                guard clipDur > 0.05 else { continue }
-
-                let slotStart = max(seg.start, dubCursor + 0.02)
-                if slotStart >= chunkDuration - 0.15 { break }
-
+                let segStart = max(srcCursor, min(chunkDuration, seg.start))
                 let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
-                let maxAllowedDur = max(0.32, min(chunkDuration - slotStart, nextStart - slotStart - 0.03))
-                if maxAllowedDur <= 0.15 { continue }
+                let segEnd = max(segStart, min(nextStart, max(seg.end, segStart + 0.35)))
+                if segStart >= chunkDuration - 0.05 { break }
 
-                let insertAt = CMTime(seconds: slotStart, preferredTimescale: 600)
+                // 1. Insert any gap before this subtitle at normal 1.0x speed
+                if segStart > srcCursor + 0.02 {
+                    appendUnscaledSlice(from: srcCursor, to: segStart)
+                }
 
-                do {
-                    if clipDur <= maxAllowedDur {
-                        let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: clipDur, preferredTimescale: 600))
-                        try dubTrack.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
-                        dubCursor = slotStart + clipDur
-                    } else {
-                        // Fit cleanly inside maxAllowedDur (up to 1.38x speed, hard-clamped so it NEVER overflows!)
-                        let maxReadableSrc = min(clipDur, maxAllowedDur * 1.38)
-                        let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxReadableSrc, preferredTimescale: 600))
-                        try dubTrack.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
-                        let targetDur = CMTime(seconds: maxAllowedDur, preferredTimescale: 600)
-                        dubTrack.scaleTimeRange(CMTimeRange(start: insertAt, duration: srcRange.duration), toDuration: targetDur)
-                        dubCursor = slotStart + maxAllowedDur
+                let origDur = max(0.25, segEnd - segStart)
+
+                // 2. Load dub audio clip at 1.0x natural speed
+                var clipTrack: AVAssetTrack?
+                var clipDur: Double = 0.0
+                if let fname = seg.audioFileName {
+                    let clipURL = chunkDir.appendingPathComponent(fname)
+                    if FileManager.default.fileExists(atPath: clipURL.path) {
+                        let clipAsset = AVURLAsset(url: clipURL)
+                        if let tr = try? await clipAsset.loadTracks(withMediaType: .audio).first,
+                           let d = try? await clipAsset.load(.duration).seconds, d > 0.05 {
+                            clipTrack = tr
+                            clipDur = d
+                        }
                     }
-                } catch {}
+                }
+
+                // Target slice duration slows down video (up to ~2.4x longer / ~0.42x speed) so voice plays naturally!
+                let targetDur = clipDur > origDur ? min(clipDur + 0.06, origDur * 2.4) : origDur
+                let atOut = CMTime(seconds: outCursor, preferredTimescale: 600)
+                let srcRange = CMTimeRange(
+                    start: CMTime(seconds: chunkStart + segStart, preferredTimescale: 600),
+                    duration: CMTime(seconds: origDur, preferredTimescale: 600)
+                )
+                let targetCM = CMTime(seconds: targetDur, preferredTimescale: 600)
+
+                try? compVideoTrack.insertTimeRange(srcRange, of: srcVideoTrack, at: atOut)
+                if targetDur > origDur + 0.02 {
+                    compVideoTrack.scaleTimeRange(CMTimeRange(start: atOut, duration: srcRange.duration), toDuration: targetCM)
+                }
+
+                if let sa = srcAudioTrack, let bgm = compBGMTrack {
+                    try? bgm.insertTimeRange(srcRange, of: sa, at: atOut)
+                    if targetDur > origDur + 0.02 {
+                        bgm.scaleTimeRange(CMTimeRange(start: atOut, duration: srcRange.duration), toDuration: targetCM)
+                    }
+                }
+
+                if let dt = dubTrack, let ct = clipTrack, clipDur > 0.05 {
+                    let playDur = min(clipDur, targetDur)
+                    let dubRange = CMTimeRange(start: .zero, duration: CMTime(seconds: playDur, preferredTimescale: 600))
+                    try? dt.insertTimeRange(dubRange, of: ct, at: atOut)
+                }
+
+                mappedSegments.append(SubtitleSegment(
+                    start: outCursor,
+                    end: outCursor + targetDur - 0.03,
+                    sourceText: seg.sourceText,
+                    vietnameseText: seg.vietnameseText,
+                    audioFileName: seg.audioFileName
+                ))
+
+                srcCursor = segEnd
+                outCursor += targetDur
             }
-            let dubParam = AVMutableAudioMixInputParameters(track: dubTrack)
+
+            // Append remaining tail of chunk at 1.0x speed
+            if srcCursor < chunkDuration - 0.02 {
+                appendUnscaledSlice(from: srcCursor, to: chunkDuration)
+            }
+            finalChunkDuration = max(0.5, outCursor)
+        } else {
+            // Standard 1.0x video speed mode
+            let timeRange = CMTimeRange(
+                start: CMTime(seconds: chunkStart, preferredTimescale: 600),
+                duration: CMTime(seconds: chunkDuration, preferredTimescale: 600)
+            )
+            try compVideoTrack.insertTimeRange(timeRange, of: srcVideoTrack, at: .zero)
+            if let sa = srcAudioTrack, let bgm = compBGMTrack {
+                try? bgm.insertTimeRange(timeRange, of: sa, at: .zero)
+            }
+            if let dt = dubTrack {
+                var dubCursor: Double = 0.0
+                for (idx, seg) in segments.enumerated() {
+                    guard let fname = seg.audioFileName else { continue }
+                    let clipURL = chunkDir.appendingPathComponent(fname)
+                    guard FileManager.default.fileExists(atPath: clipURL.path) else { continue }
+                    let clipAsset = AVURLAsset(url: clipURL)
+                    guard let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first else { continue }
+                    let clipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
+                    guard clipDur > 0.05 else { continue }
+
+                    let slotStart = max(seg.start, dubCursor + 0.02)
+                    if slotStart >= chunkDuration - 0.15 { break }
+                    let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
+                    let maxAllowedDur = max(0.32, min(chunkDuration - slotStart, nextStart - slotStart - 0.03))
+                    if maxAllowedDur <= 0.15 { continue }
+
+                    let insertAt = CMTime(seconds: slotStart, preferredTimescale: 600)
+                    do {
+                        if clipDur <= maxAllowedDur {
+                            let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: clipDur, preferredTimescale: 600))
+                            try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
+                            dubCursor = slotStart + clipDur
+                        } else {
+                            let maxReadableSrc = min(clipDur, maxAllowedDur * 1.38)
+                            let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxReadableSrc, preferredTimescale: 600))
+                            try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
+                            let targetDur = CMTime(seconds: maxAllowedDur, preferredTimescale: 600)
+                            dt.scaleTimeRange(CMTimeRange(start: insertAt, duration: srcRange.duration), toDuration: targetDur)
+                            dubCursor = slotStart + maxAllowedDur
+                        }
+                    } catch {}
+                }
+            }
+            mappedSegments = segments
+            finalChunkDuration = chunkDuration
+        }
+
+        if let bgm = compBGMTrack {
+            let bgmParam = AVMutableAudioMixInputParameters(track: bgm)
+            bgmParam.setVolume(mappedSegments.isEmpty ? 1.0 : bgmVolume, at: .zero)
+            audioMixParams.append(bgmParam)
+        }
+        if let dt = dubTrack {
+            let dubParam = AVMutableAudioMixInputParameters(track: dt)
             dubParam.setVolume(1.0, at: .zero)
             audioMixParams.append(dubParam)
         }
@@ -1021,7 +1263,7 @@ final class VideoProcessingEngine: ObservableObject {
         let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText)
 
         var subImageCache: [Int: CIImage] = [:]
-        for (idx, seg) in segments.enumerated() {
+        for (idx, seg) in mappedSegments.enumerated() {
             subImageCache[idx] = Self.makeSubtitleCIImage(
                 size: renderSize,
                 text: seg.vietnameseText.uppercased(),
@@ -1031,8 +1273,8 @@ final class VideoProcessingEngine: ObservableObject {
         }
 
         // Pre-extracted arrays for ultra-fast O(log N) binary search per frame
-        let starts = segments.map(\.start)
-        let ends = segments.map(\.end)
+        let starts = mappedSegments.map(\.start)
+        let ends = mappedSegments.map(\.end)
 
         let videoComp = AVMutableVideoComposition(asset: composition) { request in
             autoreleasepool {
@@ -1074,7 +1316,7 @@ final class VideoProcessingEngine: ObservableObject {
         exporter.outputURL = outputURL
         exporter.outputFileType = .mp4
         exporter.shouldOptimizeForNetworkUse = true
-        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: chunkDuration, preferredTimescale: 600))
+        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: finalChunkDuration, preferredTimescale: 600))
         exporter.videoComposition = videoComp
         exporter.audioMix = audioMix
 
@@ -1092,6 +1334,7 @@ final class VideoProcessingEngine: ObservableObject {
         if exporter.status != .completed {
             throw exporter.error ?? NSError(domain: "CuaVietsub", code: 22, userInfo: [NSLocalizedDescriptionKey: "Xuất video thất bại."])
         }
+        return (mappedSegments, finalChunkDuration)
     }
 
     nonisolated private static func findSubtitleIndex(at t: Double, starts: [Double], ends: [Double]) -> Int? {

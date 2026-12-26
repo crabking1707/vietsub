@@ -63,14 +63,22 @@ enum RecognitionMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum VoiceEngineMode: String, CaseIterable, Identifiable {
+    case reviewServer = "Giọng Review Truyện Neural (Chuẩn Vanh Vietsub — Colab)"
+    case geminiDirect = "Giọng AI Review Trực Tiếp (Không cần Colab — Gemini Key)"
+    case iosOffline = "Giọng iPhone Offline (Không cần mạng)"
+    var id: String { rawValue }
+}
+
 enum ProcessingStage: String {
     case idle = "Sẵn sàng"
     case preparing = "Đang phân tích video..."
     case transcribing = "Bước 1/4: Quét sub / tách thoại"
     case translating = "Bước 2/4: Dịch siêu tốc tiếng Việt"
-    case dubbing = "Bước 3/4: Lồng tiếng AI đa luồng"
-    case rendering = "Bước 4/4: Xuất GPU siêu tốc"
+    case dubbing = "Bước 3/4: Lồng tiếng chuẩn Review Truyện"
+    case rendering = "Bước 4/4: Đồng bộ & Xuất GPU siêu tốc"
     case merging = "Đang ghép video hoàn chỉnh..."
+    case publishingYouTube = "Đang tạo Thumbnail & đăng YouTube..."
     case completed = "Hoàn tất!"
     case failed = "Có lỗi xảy ra"
     case cancelled = "Đã dừng"
@@ -80,7 +88,7 @@ enum ProcessingStage: String {
         case .transcribing: return 1
         case .translating: return 2
         case .dubbing: return 3
-        case .rendering, .merging, .completed: return 4
+        case .rendering, .merging, .publishingYouTube, .completed: return 4
         default: return 0
         }
     }
@@ -97,7 +105,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("showWatermark") var showWatermark: Bool = true
     @AppStorage("sourceLanguage") var sourceLanguage: String = "zh-CN"
     @AppStorage("recognitionMode") var recognitionMode: String = RecognitionMode.autoTurbo.rawValue
-    @AppStorage("speechRate") var speechRate: Double = 0.57
+    @AppStorage("speechRate") var speechRate: Double = 0.55
     @AppStorage("bgmVolume") var bgmVolume: Double = 0.16
     @AppStorage("blurTopRatio") var blurTopRatio: Double = 0.79
     @AppStorage("blurHeightRatio") var blurHeightRatio: Double = 0.145
@@ -106,12 +114,18 @@ final class AppSettings: ObservableObject {
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
 
-    // Tendou Alice (Blue Archive) RVC Voice Conversion Settings
-    @AppStorage("useTendouAliceRVC") var useTendouAliceRVC: Bool = false
-    @AppStorage("rvcServerURL") var rvcServerURL: String = ""
-    @AppStorage("rvcPitch") var rvcPitch: Int = 0
-    @AppStorage("rvcIndexRate") var rvcIndexRate: Double = 0.75
-    @AppStorage("rvcBaseVoice") var rvcBaseVoice: String = "vi-VN-HoaiMyNeural"
+    // Pro Vietnamese Review Storytelling Voice (Vanh Vietsub Style)
+    @AppStorage("voiceEngineMode") var voiceEngineMode: String = VoiceEngineMode.reviewServer.rawValue
+    @AppStorage("reviewVoiceServerURL") var reviewVoiceServerURL: String = ""
+    @AppStorage("reviewNeuralVoice") var reviewNeuralVoice: String = "vi-VN-NamMinhNeural"
+    @AppStorage("reviewPitchHz") var reviewPitchHz: Int = 0
+    @AppStorage("geminiTTSVoice") var geminiTTSVoice: String = "Charon"
 
-    static let tendouAliceModelURL = "https://huggingface.co/Kuromi15/Voices/resolve/main/Tendou%20Alice%20-%20Blue%20Archive%20-%20Weights%20Model.zip?download=true"
+    // Slow-down video instead of speeding up voice (default ON for natural dubbing!)
+    @AppStorage("slowDownVideoToMatchVoice") var slowDownVideoToMatchVoice: Bool = true
+
+    // YouTube Auto-Publish (Official Google OAuth 2.0 — never stores passwords!)
+    @AppStorage("autoUploadYouTube") var autoUploadYouTube: Bool = true
+    @AppStorage("youtubeOAuthClientID") var youtubeOAuthClientID: String = "525660306074-igoq14001guqdrcrjjmpt67m3r43b9j1.apps.googleusercontent.com"
+    @AppStorage("youtubePrivacyStatus") var youtubePrivacyStatus: String = "public"
 }
