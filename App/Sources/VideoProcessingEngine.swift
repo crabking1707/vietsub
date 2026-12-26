@@ -48,6 +48,12 @@ final class VideoProcessingEngine: ObservableObject {
         let useFullHD = !isLowRAM && (settings.exportQuality == ExportResolution.fullHD.rawValue)
         let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceId = settings.voiceIdentifier
+        let useRVC = settings.useTendouAliceRVC
+        var cleanRVCURL = settings.rvcServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleanRVCURL.hasSuffix("/") { cleanRVCURL.removeLast() }
+        let rvcPitch = settings.rvcPitch
+        let rvcIndexRate = settings.rvcIndexRate
+        let rvcBaseVoice = settings.rvcBaseVoice
 
         currentTask = Task {
             let jobTempDir = FileStorageManager.shared.tempFolderURL
@@ -138,15 +144,22 @@ final class VideoProcessingEngine: ObservableObject {
 
                     try Task.checkCancellation()
 
-                    // 3. TURBO 4x PARALLEL OFFLINE VIETNAMESE AI DUBBING
+                    // 3. TURBO PARALLEL DUBBING (Tendou Alice RVC Server + Offline iOS Fallback)
                     stage = .dubbing
-                    statusDetail = "Đang lồng tiếng AI đa luồng (\(translated.count) câu)..."
+                    let activeRVC = useRVC && !cleanRVCURL.isEmpty
+                    statusDetail = activeRVC
+                        ? "Đang lồng tiếng Tendou Alice RVC (\(translated.count) câu)..."
+                        : "Đang lồng tiếng AI đa luồng (\(translated.count) câu)..."
                     translated = await Self.synthesizeAllParallel(
                         segments: translated,
                         chunkDir: chunkDir,
                         rate: speechRate,
                         voiceIdentifier: voiceId,
-                        maxConcurrent: isLowRAM ? 2 : 4
+                        rvcServerURL: activeRVC ? cleanRVCURL : "",
+                        rvcBaseVoice: rvcBaseVoice,
+                        rvcPitch: rvcPitch,
+                        rvcIndexRate: rvcIndexRate,
+                        maxConcurrent: activeRVC ? 3 : (isLowRAM ? 2 : 4)
                     ) { frac in
                         Task { @MainActor in
                             self.progress = baseProgress * 0.94 + chunkWeight * (0.42 + frac * 0.22)
@@ -734,6 +747,10 @@ final class VideoProcessingEngine: ObservableObject {
         chunkDir: URL,
         rate: Float,
         voiceIdentifier: String,
+        rvcServerURL: String,
+        rvcBaseVoice: String,
+        rvcPitch: Int,
+        rvcIndexRate: Double,
         maxConcurrent: Int,
         onProgress: @escaping (Double) -> Void
     ) async -> [SubtitleSegment] {
@@ -749,35 +766,90 @@ final class VideoProcessingEngine: ObservableObject {
                 return max(0.75, min(seg.end - seg.start + 0.25, nextStart - seg.start - 0.04))
             }
 
-            while nextIdx < min(maxConcurrent, segments.count) {
-                let i = nextIdx
-                nextIdx += 1
-                let text = segments[i].vietnameseText
-                let slot = slotWindow(for: i)
-                let outURL = chunkDir.appendingPathComponent("tts_\(i).caf")
+            func schedule(_ idx: Int, into group: inout TaskGroup<(Int, String?)>) {
+                let text = segments[idx].vietnameseText
+                let slot = slotWindow(for: idx)
+                let wavURL = chunkDir.appendingPathComponent("tts_\(idx).wav")
+                let cafURL = chunkDir.appendingPathComponent("tts_\(idx).caf")
                 group.addTask {
-                    let ok = await Self.synthesizeOne(text: text, outputURL: outURL, baseRate: rate, slotDuration: slot, voiceIdentifier: voiceIdentifier)
-                    return (i, ok ? outURL.lastPathComponent : nil)
+                    if !rvcServerURL.isEmpty {
+                        let rvcOK = await Self.synthesizeOneViaTendouAliceRVC(
+                            text: text,
+                            outputURL: wavURL,
+                            serverURL: rvcServerURL,
+                            baseVoice: rvcBaseVoice,
+                            pitch: rvcPitch,
+                            indexRate: rvcIndexRate,
+                            slotDuration: slot
+                        )
+                        if rvcOK {
+                            return (idx, wavURL.lastPathComponent)
+                        }
+                    }
+                    let ok = await Self.synthesizeOne(text: text, outputURL: cafURL, baseRate: rate, slotDuration: slot, voiceIdentifier: voiceIdentifier)
+                    return (idx, ok ? cafURL.lastPathComponent : nil)
                 }
+            }
+
+            while nextIdx < min(maxConcurrent, segments.count) {
+                schedule(nextIdx, into: &group)
+                nextIdx += 1
             }
             for await (i, fname) in group {
                 output[i].audioFileName = fname
                 doneCount += 1
                 onProgress(Double(doneCount) / Double(segments.count))
                 if nextIdx < segments.count {
-                    let j = nextIdx
+                    schedule(nextIdx, into: &group)
                     nextIdx += 1
-                    let text = segments[j].vietnameseText
-                    let slot = slotWindow(for: j)
-                    let outURL = chunkDir.appendingPathComponent("tts_\(j).caf")
-                    group.addTask {
-                        let ok = await Self.synthesizeOne(text: text, outputURL: outURL, baseRate: rate, slotDuration: slot, voiceIdentifier: voiceIdentifier)
-                        return (j, ok ? outURL.lastPathComponent : nil)
-                    }
                 }
             }
         }
         return output
+    }
+
+    nonisolated private static func synthesizeOneViaTendouAliceRVC(
+        text: String,
+        outputURL: URL,
+        serverURL: String,
+        baseVoice: String,
+        pitch: Int,
+        indexRate: Double,
+        slotDuration: Double
+    ) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: serverURL + "/tts_rvc") else { return false }
+
+        // Adaptive Edge-TTS speed (+12% to +38%) so Tendou Alice voice always fits inside the subtitle slot
+        let wordCount = max(1, trimmed.split(separator: " ").count)
+        let neededWps = Double(wordCount) / max(0.7, slotDuration)
+        var pct = 14
+        if neededWps > 3.6 {
+            pct = min(40, 14 + Int((neededWps - 3.6) * 10.0))
+        }
+
+        let payload: [String: Any] = [
+            "text": trimmed,
+            "voice": baseVoice,
+            "pitch": pitch,
+            "index_rate": indexRate,
+            "rate": "+\(pct)%"
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 35
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 200 && data.count > 1024 {
+                try data.write(to: outputURL, options: .atomic)
+                return true
+            }
+        } catch {}
+        return false
     }
 
     nonisolated private static func synthesizeOne(text: String, outputURL: URL, baseRate: Float, slotDuration: Double, voiceIdentifier: String) async -> Bool {

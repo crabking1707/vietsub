@@ -5,6 +5,10 @@ struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var storage: FileStorageManager
 
+    @State private var rvcCheckStatus: String = ""
+    @State private var rvcCheckSuccess: Bool = false
+    @State private var isCheckingRVC: Bool = false
+
     var vietnameseVoices: [AVSpeechSynthesisVoice] {
         AVSpeechSynthesisVoice.speechVoices().filter { $0.language.lowercased().hasPrefix("vi") }
     }
@@ -12,6 +16,74 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                Section(
+                    header: Text("Giọng AI Tendou Alice (Blue Archive — RVC)"),
+                    footer: Text("Mở file TendouAlice_RVC_Server.ipynb trên Google Colab (T4 GPU miễn phí) → Chạy tất cả → dán link trycloudflare.com vào đây. Nếu tắt server, app tự dùng giọng iPhone offline không bị lỗi.")
+                ) {
+                    Toggle("Bật lồng tiếng giọng Tendou Alice", isOn: $settings.useTendouAliceRVC)
+                        .tint(.cyan)
+
+                    if settings.useTendouAliceRVC {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Link Server Colab (HTTPS)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            TextField("https://xxxx.trycloudflare.com", text: $settings.rvcServerURL)
+                                .keyboardType(.URL)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        Button {
+                            testRVCServer()
+                        } label: {
+                            HStack {
+                                if isCheckingRVC {
+                                    ProgressView()
+                                        .padding(.trailing, 4)
+                                } else {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                }
+                                Text(isCheckingRVC ? "Đang kiểm tra kết nối..." : "Kiểm tra kết nối Tendou Alice")
+                            }
+                            .foregroundColor(.cyan)
+                        }
+                        .disabled(isCheckingRVC || settings.rvcServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if !rvcCheckStatus.isEmpty {
+                            Text(rvcCheckStatus)
+                                .font(.caption)
+                                .foregroundColor(rvcCheckSuccess ? .green : .orange)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Giọng đọc tiếng Việt gốc (trước khi đổi sang Alice)")
+                                .font(.subheadline)
+                            Picker("Giọng nền", selection: $settings.rvcBaseVoice) {
+                                Text("Hoài My — Nữ (Khuyên dùng)").tag("vi-VN-HoaiMyNeural")
+                                Text("Nam Minh — Nam").tag("vi-VN-NamMinhNeural")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        }
+
+                        Stepper("Cao độ (Pitch): \(settings.rvcPitch > 0 ? "+" : "")\(settings.rvcPitch)", value: $settings.rvcPitch, in: -12...12)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Độ giống giọng Tendou Alice (Index)")
+                                Spacer()
+                                Text("\(Int(settings.rvcIndexRate * 100))%")
+                                    .foregroundColor(.cyan)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            Slider(value: $settings.rvcIndexRate, in: 0.0...1.0)
+                                .tint(.cyan)
+                        }
+                    }
+                }
+
                 Section(header: Text("Chế độ nhận diện (Siêu Tốc)")) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Cách lấy lời thoại gốc")
@@ -40,9 +112,9 @@ struct SettingsView: View {
                     }
                 }
 
-                Section(header: Text("Giọng lồng tiếng & Âm thanh")) {
+                Section(header: Text("Giọng iPhone Offline & Âm thanh")) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Giọng đọc tiếng Việt")
+                        Text("Giọng đọc iPhone (dùng khi tắt RVC)")
                             .font(.subheadline)
                         Picker("Giọng đọc", selection: $settings.voiceIdentifier) {
                             Text("Mặc định iPhone (vi-VN)").tag("")
@@ -128,5 +200,48 @@ struct SettingsView: View {
             .navigationTitle("Cài Đặt")
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func testRVCServer() {
+        var raw = settings.rvcServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while raw.hasSuffix("/") { raw.removeLast() }
+        guard let url = URL(string: raw + "/health") else {
+            rvcCheckSuccess = false
+            rvcCheckStatus = "Link không hợp lệ. Hãy dán đúng link https://...trycloudflare.com"
+            return
+        }
+        isCheckingRVC = true
+        rvcCheckStatus = ""
+        Task {
+            do {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 12
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 200,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   (obj["status"] as? String) == "ok" {
+                    let modelName = (obj["model"] as? String) ?? "Tendou Alice"
+                    let dev = (obj["device"] as? String) ?? "GPU"
+                    await MainActor.run {
+                        self.rvcCheckSuccess = true
+                        self.rvcCheckStatus = "✅ Đã kết nối \(modelName) (\(dev))!"
+                        self.isCheckingRVC = false
+                    }
+                } else {
+                    await MainActor.run {
+                        self.rvcCheckSuccess = false
+                        self.rvcCheckStatus = "Server chưa phản hồi đúng (HTTP \(code)). Hãy kiểm tra tab Google Colab."
+                        self.isCheckingRVC = false
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.rvcCheckSuccess = false
+                    self.rvcCheckStatus = "Không kết nối được server: \(error.localizedDescription)"
+                    self.isCheckingRVC = false
+                }
+            }
+        }
     }
 }

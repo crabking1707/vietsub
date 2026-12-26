@@ -105,4 +105,13 @@ final class AppSettings: ObservableObject {
     @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
+
+    // Tendou Alice (Blue Archive) RVC Voice Conversion Settings
+    @AppStorage("useTendouAliceRVC") var useTendouAliceRVC: Bool = false
+    @AppStorage("rvcServerURL") var rvcServerURL: String = ""
+    @AppStorage("rvcPitch") var rvcPitch: Int = 0
+    @AppStorage("rvcIndexRate") var rvcIndexRate: Double = 0.75
+    @AppStorage("rvcBaseVoice") var rvcBaseVoice: String = "vi-VN-HoaiMyNeural"
+
+    static let tendouAliceModelURL = "https://huggingface.co/Kuromi15/Voices/resolve/main/Tendou%20Alice%20-%20Blue%20Archive%20-%20Weights%20Model.zip?download=true"
 }
