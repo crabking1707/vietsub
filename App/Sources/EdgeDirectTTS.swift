@@ -9,6 +9,13 @@ import AVFoundation
 enum EdgeDirectTTS {
     private static let trustedToken = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
     private static let secMsGecVersion = "1-130.0.2849.68"
+    private static let sharedSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 14
+        cfg.timeoutIntervalForResource = 18
+        cfg.httpMaximumConnectionsPerHost = 12
+        return URLSession(configuration: cfg)
+    }()
 
     /// Compute desired speech rate % (+8% .. +45%) so Vietnamese dub fits original video without stretching video.
     static func computeRatePercent(text: String, slotDuration: Double, naturalVoiceSpeed: Bool) -> Int {
@@ -91,16 +98,11 @@ enum EdgeDirectTTS {
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         req.setValue("muid=\(UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased())", forHTTPHeaderField: "Cookie")
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 20
-        let session = URLSession(configuration: config)
-        let ws = session.webSocketTask(with: req)
+        let ws = sharedSession.webSocketTask(with: req)
         ws.resume()
 
         defer {
             ws.cancel(with: .normalClosure, reason: nil)
-            session.invalidateAndCancel()
         }
 
         let ts = isoTimestamp()
