@@ -18,6 +18,9 @@ struct StudioView: View {
     @State private var showThumbPreview = false
     @State private var previewThumbImage: UIImage?
     @State private var isGeneratingPreviewThumb = false
+    @State private var thumbFrameSeed: Int = 0
+    @State private var customThumbPhoto: UIImage? = nil
+    @State private var showThumbPhotoPicker = false
     @State private var showPlayer = false
     @State private var showShare = false
 
@@ -219,9 +222,9 @@ struct StudioView: View {
                                             if isGeneratingPreviewThumb {
                                                 ProgressView().scaleEffect(0.7)
                                             } else {
-                                                Image(systemName: "eye.fill")
+                                                Image(systemName: "photo.badge.arrow.down")
                                             }
-                                            Text("Xem bìa")
+                                            Text(customThumbPhoto != nil || thumbFrameSeed > 0 ? "Đổi bìa" : "Xem / Đổi bìa")
                                         }
                                         .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 9)
@@ -292,7 +295,12 @@ struct StudioView: View {
                     } else {
                         Button {
                             if let url = selectedVideoURL {
-                                engine.startProcessing(videoURL: url, settings: settings)
+                                engine.startProcessing(
+                                    videoURL: url,
+                                    settings: settings,
+                                    customThumbnailImage: customThumbPhoto,
+                                    thumbnailFrameSeed: thumbFrameSeed
+                                )
                             }
                         } label: {
                             HStack(spacing: 8) {
@@ -393,27 +401,102 @@ struct StudioView: View {
             }
             .sheet(isPresented: $showThumbPreview) {
                 NavigationView {
-                    VStack(spacing: 16) {
-                        if let img = previewThumbImage {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .shadow(radius: 10)
-                            Text("Ảnh bìa YouTube 1280×720 sẽ tự động tạo & đăng kèm video")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        } else {
-                            ProgressView("Đang dựng ảnh bìa...")
+                    VStack(spacing: 14) {
+                        ZStack {
+                            if let img = previewThumbImage {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .shadow(radius: 10)
+                            } else {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color(UIColor.secondarySystemBackground))
+                                    .frame(height: 200)
+                                    .overlay(ProgressView("Đang dựng ảnh bìa..."))
+                            }
+                            if isGeneratingPreviewThumb && previewThumbImage != nil {
+                                Color.black.opacity(0.45)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                ProgressView("Đang đổi ảnh bìa...")
+                                    .tint(.white)
+                                    .foregroundColor(.white)
+                                    .font(.caption.weight(.semibold))
+                            }
                         }
+
+                        // Switch Thumbnail Color Style Live
+                        Picker("Màu chữ bìa", selection: $settings.thumbnailStyle) {
+                            Text("Đỏ Hồng").tag(ThumbnailStyle.crimsonPink.rawValue)
+                            Text("Xanh Ngọc").tag(ThumbnailStyle.neonEmerald.rawValue)
+                            Text("Vàng Lửa").tag(ThumbnailStyle.goldenFlame.rawValue)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: settings.thumbnailStyle) { _ in
+                            generateLiveThumbnailPreview(openSheet: false)
+                        }
+
+                        // Change Scene / Pick Photo from iPhone Buttons
+                        HStack(spacing: 10) {
+                            Button {
+                                customThumbPhoto = nil
+                                thumbFrameSeed += 1
+                                generateLiveThumbnailPreview(openSheet: false)
+                            } label: {
+                                Label("Đổi ảnh khác", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(Color.cyan.opacity(0.20))
+                                    .foregroundColor(.cyan)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .disabled(isGeneratingPreviewThumb)
+
+                            Button {
+                                showThumbPhotoPicker = true
+                            } label: {
+                                Label("Chọn từ Ảnh", systemImage: "photo.on.rectangle")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(Color.purple.opacity(0.20))
+                                    .foregroundColor(.purple)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .disabled(isGeneratingPreviewThumb)
+                        }
+
+                        Button {
+                            showThumbPreview = false
+                        } label: {
+                            Label("Dùng ảnh bìa này", systemImage: "checkmark.circle.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(Color.green)
+                                .foregroundColor(.black)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        }
+
+                        Text("Ảnh bìa 1280×720 bạn chọn ở đây sẽ được giữ nguyên khi xuất & tự đăng YouTube.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
                         Spacer()
                     }
                     .padding(16)
-                    .navigationTitle("Xem trước Thumbnail")
+                    .navigationTitle("Xem & Đổi Thumbnail")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .navigationBarTrailing) {
                             Button("Đóng") { showThumbPreview = false }
+                        }
+                    }
+                    .sheet(isPresented: $showThumbPhotoPicker) {
+                        ImagePhotoPicker { pickedImg in
+                            customThumbPhoto = pickedImg
+                            generateLiveThumbnailPreview(openSheet: false)
                         }
                     }
                 }
@@ -507,6 +590,9 @@ struct StudioView: View {
     private func handlePickedVideo(_ url: URL) {
         engine.errorMessage = nil
         selectedVideoURL = url
+        thumbFrameSeed = 0
+        customThumbPhoto = nil
+        previewThumbImage = nil
         Task {
             let asset = AVURLAsset(url: url)
             let dur = (try? await asset.load(.duration).seconds) ?? 0
@@ -621,7 +707,7 @@ struct StudioView: View {
         return false
     }
 
-    private func generateLiveThumbnailPreview() {
+    private func generateLiveThumbnailPreview(openSheet: Bool = true) {
         guard let url = selectedVideoURL else { return }
         isGeneratingPreviewThumb = true
         let ep = settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : settings.youtubeEpisode
@@ -630,23 +716,30 @@ struct StudioView: View {
             : settings.youtubeSeriesTitle
         let brand = settings.watermarkText.isEmpty ? "Cua vietsub" : settings.watermarkText
         let style = settings.thumbnailStyle
+        let seed = thumbFrameSeed
+        let customBg = customThumbPhoto
 
         Task {
-            let outURL = FileStorageManager.shared.tempFolderURL.appendingPathComponent("preview_thumb_\(Int(Date().timeIntervalSince1970)).jpg")
+            let outURL = FileStorageManager.shared.tempFolderURL.appendingPathComponent("preview_thumb_\(UUID().uuidString.prefix(6)).jpg")
             let thumbURL = await YouTubeManager.generateThumbnail(
                 videoURL: url,
                 headline: "Tập \(ep) | \(title) | \(brand)",
                 episodeText: ep,
                 badgeText: brand,
                 styleRaw: style,
-                outputURL: outURL
+                outputURL: outURL,
+                frameOffsetSeed: seed,
+                customBackgroundImage: customBg
             )
             let img = thumbURL.flatMap { UIImage(contentsOfFile: $0.path) }
+            try? FileManager.default.removeItem(at: outURL)
             await MainActor.run {
                 self.isGeneratingPreviewThumb = false
                 if let img {
                     self.previewThumbImage = img
-                    self.showThumbPreview = true
+                    if openSheet {
+                        self.showThumbPreview = true
+                    }
                 }
             }
         }

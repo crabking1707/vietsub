@@ -5,6 +5,23 @@ import Speech
 import Vision
 import UIKit
 
+private final class AtomicCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 private final class LazySubtitleFrameCache: @unchecked Sendable {
     private let lock = NSLock()
     private var lastIdx: Int = -1
@@ -66,13 +83,19 @@ final class VideoProcessingEngine: ObservableObject {
         FileStorageManager.shared.clearTempCache()
     }
 
-    func startProcessing(videoURL: URL, settings: AppSettings) {
+    func startProcessing(
+        videoURL: URL,
+        settings: AppSettings,
+        customThumbnailImage: UIImage? = nil,
+        thumbnailFrameSeed: Int = 0
+    ) {
         guard !isProcessing else { return }
         isProcessing = true
         UIApplication.shared.isIdleTimerDisabled = true
         beginBackgroundGuard()
         errorMessage = nil
         lastOutputURL = nil
+        currentChunkInfo = ""
         progress = 0.01
         stage = .preparing
         statusDetail = "Đang phân tích video..."
@@ -316,7 +339,9 @@ final class VideoProcessingEngine: ObservableObject {
                         episodeText: ytEpisode,
                         badgeText: watermarkText,
                         styleRaw: ytThumbStyle,
-                        outputURL: thumbPath
+                        outputURL: thumbPath,
+                        frameOffsetSeed: thumbnailFrameSeed,
+                        customBackgroundImage: customThumbnailImage
                     )
                     if YouTubeManager.shared.isSignedIn && !ytClientID.isEmpty {
                         statusDetail = "Đang tự động đăng lên YouTube (\(ytPrivacy))..."
@@ -357,7 +382,7 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    // MARK: - TURBO STAGE 1A: Apple Neural Engine Vision OCR on Bottom Subtitle Strip (10x Faster & 100% Coverage!)
+    // MARK: - TURBO STAGE 1A: Dedicated GCD Multi-Thread Vision OCR (Zero Cooperative Pool Deadlock!)
     nonisolated private static func extractSubtitlesViaOCR(
         asset: AVURLAsset,
         chunkStart: Double,
@@ -367,151 +392,188 @@ final class VideoProcessingEngine: ObservableObject {
         blurHeightRatio: Double,
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
-        try await Task.detached(priority: .userInitiated) {
-            guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { return [] }
-            let reader = try AVAssetReader(asset: asset)
-            reader.timeRange = CMTimeRange(
-                start: CMTime(seconds: chunkStart, preferredTimescale: 600),
-                duration: CMTime(seconds: chunkDuration, preferredTimescale: 600)
-            )
-            let outputSettings: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            ]
-            let trackOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: outputSettings)
-            trackOutput.alwaysCopiesSampleData = false
-            guard reader.canAdd(trackOutput) else { return [] }
-            reader.add(trackOutput)
-            guard reader.startReading() else { return [] }
+        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { return [] }
+        let cancelFlag = AtomicCancelFlag()
 
-            // Vision regionOfInterest uses bottom-left origin (0,0 = bottom-left, 1,1 = top-right)
-            // Our subtitle bar is at topRatio (from top) with heightRatio -> bottomY = 1 - (topRatio + heightRatio)
-            // Strictly scan ONLY the bottom subtitle strip so UI/chat popups above never pollute subtitles
-            let roiY = max(0.0, 1.0 - (blurTopRatio + blurHeightRatio))
-            let roiH = min(1.0 - roiY, blurHeightRatio + 0.01)
-            let roi = CGRect(x: 0.08, y: roiY, width: 0.84, height: roiH)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[SubtitleSegment], Error>) in
+                let readerQueue = DispatchQueue(label: "com.cuavietsub.ocr.reader", qos: .userInitiated)
+                let workerQueue = DispatchQueue(label: "com.cuavietsub.ocr.workers", qos: .userInitiated, attributes: .concurrent)
 
-            let langs: [String]
-            if sourceLang.hasPrefix("zh") {
-                langs = ["zh-Hans", "zh-Hant", "en-US"]
-            } else if sourceLang.hasPrefix("ja") {
-                langs = ["ja-JP", "en-US"]
-            } else if sourceLang.hasPrefix("ko") {
-                langs = ["ko-KR", "en-US"]
-            } else {
-                langs = ["en-US", "zh-Hans"]
-            }
-
-            let sampleInterval = 0.45 // Balanced cadence + Y-plane pixel-diff skip + 6x parallel Vision OCR!
-            var nextSampleTime = chunkStart
-            var lastReportedFrac: Double = -1.0
-
-            let ocrCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
-            let maxOCRWorkers = min(6, max(4, ProcessInfo.processInfo.activeProcessorCount))
-            let batchLimit = 24
-
-            struct OCRSampleSlot {
-                let relTime: Double
-                let changed: Bool
-                let stripImage: CGImage?
-            }
-
-            var prevFingerprint: [UInt8]? = nil
-            var pendingSlots: [OCRSampleSlot] = []
-            var rawHits: [(time: Double, text: String)] = []
-            var lastRecognizedText: String = ""
-
-            func flushOCRBatch() async {
-                guard !pendingSlots.isEmpty else { return }
-                let changedIndices = pendingSlots.indices.filter { pendingSlots[$0].changed && pendingSlots[$0].stripImage != nil }
-                var recognizedMap: [Int: String] = [:]
-
-                if !changedIndices.isEmpty {
-                    await withTaskGroup(of: (Int, String).self) { group in
-                        var nextPos = 0
-                        func enqueue(_ slotIdx: Int, into group: inout TaskGroup<(Int, String)>) {
-                            guard let cgImg = pendingSlots[slotIdx].stripImage else { return }
-                            group.addTask {
-                                let text = Self.runVisionOCR(on: cgImg, languages: langs)
-                                return (slotIdx, text)
-                            }
+                readerQueue.async {
+                    do {
+                        let reader = try AVAssetReader(asset: asset)
+                        reader.timeRange = CMTimeRange(
+                            start: CMTime(seconds: chunkStart, preferredTimescale: 600),
+                            duration: CMTime(seconds: chunkDuration, preferredTimescale: 600)
+                        )
+                        let outputSettings: [String: Any] = [
+                            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                        ]
+                        let trackOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: outputSettings)
+                        trackOutput.alwaysCopiesSampleData = false
+                        guard reader.canAdd(trackOutput) else {
+                            cont.resume(returning: [])
+                            return
                         }
-                        while nextPos < min(maxOCRWorkers, changedIndices.count) {
-                            enqueue(changedIndices[nextPos], into: &group)
-                            nextPos += 1
+                        reader.add(trackOutput)
+                        guard reader.startReading() else {
+                            cont.resume(returning: [])
+                            return
                         }
-                        for await (slotIdx, text) in group {
-                            recognizedMap[slotIdx] = text
-                            if nextPos < changedIndices.count {
-                                enqueue(changedIndices[nextPos], into: &group)
-                                nextPos += 1
-                            }
-                        }
-                    }
-                }
 
-                for i in pendingSlots.indices {
-                    let slot = pendingSlots[i]
-                    if slot.changed {
-                        lastRecognizedText = recognizedMap[i] ?? ""
-                    }
-                    if lastRecognizedText.count >= 2 {
-                        rawHits.append((time: slot.relTime, text: lastRecognizedText))
-                    }
-                }
-                pendingSlots.removeAll(keepingCapacity: true)
-            }
+                        // Vision regionOfInterest uses bottom-left origin (0,0 = bottom-left, 1,1 = top-right)
+                        let roiY = max(0.0, 1.0 - (blurTopRatio + blurHeightRatio))
+                        let roiH = min(1.0 - roiY, blurHeightRatio + 0.01)
+                        let roi = CGRect(x: 0.08, y: roiY, width: 0.84, height: roiH)
 
-            while reader.status == .reading {
-                try Task.checkCancellation()
-                guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
-                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-                if pts < nextSampleTime { continue }
-                nextSampleTime = pts + sampleInterval
-
-                var stripCG: CGImage? = nil
-                var isChanged = true
-                autoreleasepool {
-                    if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
-                        let fp = Self.computeStripFingerprint(pixelBuffer: pb, roi: roi)
-                        if let prev = prevFingerprint, Self.fingerprintDelta(prev, fp) < 5.2 {
-                            isChanged = false
+                        let langs: [String]
+                        if sourceLang.hasPrefix("zh") {
+                            langs = ["zh-Hans", "zh-Hant", "en-US"]
+                        } else if sourceLang.hasPrefix("ja") {
+                            langs = ["ja-JP", "en-US"]
+                        } else if sourceLang.hasPrefix("ko") {
+                            langs = ["ko-KR", "en-US"]
                         } else {
-                            prevFingerprint = fp
-                            let w = CGFloat(CVPixelBufferGetWidth(pb))
-                            let h = CGFloat(CVPixelBufferGetHeight(pb))
-                            let cropRect = CGRect(
-                                x: roi.origin.x * w,
-                                y: roi.origin.y * h,
-                                width: roi.size.width * w,
-                                height: roi.size.height * h
-                            ).integral
-                            let ciImg = CIImage(cvPixelBuffer: pb).cropped(to: cropRect)
-                            stripCG = ocrCIContext.createCGImage(ciImg, from: cropRect)
+                            langs = ["en-US", "zh-Hans"]
                         }
+
+                        let sampleInterval = 0.50
+                        var nextSampleTime = chunkStart
+                        var lastReportedFrac: Double = -1.0
+                        var lastReportDate = Date.distantPast
+
+                        let ocrCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+                        // 3 concurrent GCD Vision workers = peak Neural Engine throughput with zero ANE lock contention
+                        let workerSem = DispatchSemaphore(value: 3)
+                        let batchLimit = 18
+
+                        struct OCRSampleSlot {
+                            let relTime: Double
+                            let changed: Bool
+                            let stripImage: CGImage?
+                        }
+
+                        var prevFingerprint: [UInt8]? = nil
+                        var pendingSlots: [OCRSampleSlot] = []
+                        var rawHits: [(time: Double, text: String)] = []
+                        var lastRecognizedText: String = ""
+
+                        func flushOCRBatch() {
+                            guard !pendingSlots.isEmpty else { return }
+                            let slotsSnapshot = pendingSlots
+                            pendingSlots.removeAll(keepingCapacity: true)
+
+                            let changedIndices = slotsSnapshot.indices.filter { slotsSnapshot[$0].changed && slotsSnapshot[$0].stripImage != nil }
+                            let mapLock = NSLock()
+                            var recognizedMap: [Int: String] = [:]
+
+                            if !changedIndices.isEmpty && !cancelFlag.isCancelled {
+                                let grp = DispatchGroup()
+                                for slotIdx in changedIndices {
+                                    if cancelFlag.isCancelled { break }
+                                    guard let cgImg = slotsSnapshot[slotIdx].stripImage else { continue }
+                                    workerSem.wait()
+                                    if cancelFlag.isCancelled {
+                                        workerSem.signal()
+                                        break
+                                    }
+                                    grp.enter()
+                                    workerQueue.async {
+                                        defer {
+                                            workerSem.signal()
+                                            grp.leave()
+                                        }
+                                        if cancelFlag.isCancelled { return }
+                                        let text = Self.runVisionOCR(on: cgImg, languages: langs)
+                                        mapLock.lock()
+                                        recognizedMap[slotIdx] = text
+                                        mapLock.unlock()
+                                    }
+                                }
+                                grp.wait()
+                            }
+
+                            for i in slotsSnapshot.indices {
+                                let slot = slotsSnapshot[i]
+                                if slot.changed {
+                                    lastRecognizedText = recognizedMap[i] ?? ""
+                                }
+                                if lastRecognizedText.count >= 2 {
+                                    rawHits.append((time: slot.relTime, text: lastRecognizedText))
+                                }
+                            }
+                        }
+
+                        onProgress(0.02)
+
+                        while reader.status == .reading {
+                            if cancelFlag.isCancelled {
+                                reader.cancelReading()
+                                cont.resume(throwing: CancellationError())
+                                return
+                            }
+                            guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
+                            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+                            if pts < nextSampleTime { continue }
+                            nextSampleTime = pts + sampleInterval
+
+                            var stripCG: CGImage? = nil
+                            var isChanged = true
+                            autoreleasepool {
+                                if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                                    let fp = Self.computeStripFingerprint(pixelBuffer: pb, roi: roi)
+                                    if let prev = prevFingerprint, Self.fingerprintDelta(prev, fp) < 5.2 {
+                                        isChanged = false
+                                    } else {
+                                        prevFingerprint = fp
+                                        let w = CGFloat(CVPixelBufferGetWidth(pb))
+                                        let h = CGFloat(CVPixelBufferGetHeight(pb))
+                                        let cropRect = CGRect(
+                                            x: roi.origin.x * w,
+                                            y: roi.origin.y * h,
+                                            width: roi.size.width * w,
+                                            height: roi.size.height * h
+                                        ).integral
+                                        let ciImg = CIImage(cvPixelBuffer: pb).cropped(to: cropRect)
+                                        stripCG = ocrCIContext.createCGImage(ciImg, from: cropRect)
+                                    }
+                                }
+                            }
+
+                            pendingSlots.append(OCRSampleSlot(relTime: pts - chunkStart, changed: isChanged, stripImage: stripCG))
+                            if pendingSlots.count >= batchLimit {
+                                flushOCRBatch()
+                            }
+
+                            let frac = min(0.99, max(0.02, (pts - chunkStart) / max(1.0, chunkDuration)))
+                            let now = Date()
+                            if frac - lastReportedFrac >= 0.02 || now.timeIntervalSince(lastReportDate) >= 0.8 {
+                                lastReportedFrac = frac
+                                lastReportDate = now
+                                onProgress(frac)
+                            }
+                        }
+
+                        if cancelFlag.isCancelled {
+                            reader.cancelReading()
+                            cont.resume(throwing: CancellationError())
+                            return
+                        }
+
+                        flushOCRBatch()
+                        reader.cancelReading()
+                        onProgress(1.0)
+                        cont.resume(returning: Self.mergeOCRHits(rawHits, sampleInterval: sampleInterval, maxDuration: chunkDuration))
+                    } catch {
+                        cont.resume(throwing: error)
                     }
                 }
-
-                pendingSlots.append(OCRSampleSlot(relTime: pts - chunkStart, changed: isChanged, stripImage: stripCG))
-                if pendingSlots.count >= batchLimit {
-                    await flushOCRBatch()
-                }
-
-                let frac = min(1.0, max(0.0, (pts - chunkStart) / max(1.0, chunkDuration)))
-                if frac - lastReportedFrac >= 0.03 {
-                    lastReportedFrac = frac
-                    onProgress(frac)
-                }
             }
-
-            await flushOCRBatch()
-            reader.cancelReading()
-            onProgress(1.0)
-
-            // Merge consecutive identical/similar OCR hits into clean timed segments
-            return Self.mergeOCRHits(rawHits, sampleInterval: sampleInterval, maxDuration: chunkDuration)
-        }.value
+        } onCancel: {
+            cancelFlag.cancel()
+        }
     }
-
 
     nonisolated private static func runVisionOCR(on cgImage: CGImage, languages: [String]) -> String {
         autoreleasepool {

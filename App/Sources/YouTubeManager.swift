@@ -403,33 +403,46 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         episodeText: String,
         badgeText: String,
         styleRaw: String,
-        outputURL: URL
+        outputURL: URL,
+        frameOffsetSeed: Int = 0,
+        customBackgroundImage: UIImage? = nil
     ) async -> URL? {
-        let asset = AVURLAsset(url: videoURL)
-        let dur = max(2.0, (try? await asset.load(.duration).seconds) ?? 10.0)
+        var bestCG: CGImage? = customBackgroundImage?.cgImage
 
-        let gen = AVAssetImageGenerator(asset: asset)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 1280, height: 720)
-        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        if bestCG == nil {
+            let asset = AVURLAsset(url: videoURL)
+            let dur = max(2.0, (try? await asset.load(.duration).seconds) ?? 10.0)
 
-        // Smart Best-Frame Picker: sample 5 moments & choose the brightest, sharpest, non-black frame!
-        let sampleFractions: [Double] = [0.12, 0.25, 0.40, 0.58, 0.74]
-        var bestCG: CGImage?
-        var bestScore: Double = -1.0
-        for frac in sampleFractions {
-            let sec = min(max(1.0, dur * frac), max(1.0, dur - 0.8))
-            if let cg = try? gen.copyCGImage(at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
-                let score = Self.scoreThumbnailFrame(cg)
-                if score > bestScore {
-                    bestScore = score
-                    bestCG = cg
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 1280, height: 720)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 0.6, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 0.6, preferredTimescale: 600)
+
+            if frameOffsetSeed > 0 {
+                // Cycle through 12 distinct video scenes so every tap of "Đổi ảnh khác" gives a fresh frame!
+                let scenePool: [Double] = [0.06, 0.14, 0.22, 0.30, 0.38, 0.46, 0.54, 0.62, 0.70, 0.78, 0.86, 0.92]
+                let frac = scenePool[(frameOffsetSeed - 1) % scenePool.count]
+                let sec = min(max(0.8, dur * frac), max(0.8, dur - 0.8))
+                bestCG = try? gen.copyCGImage(at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil)
+            } else {
+                // Smart Best-Frame Picker: sample 5 moments & choose the brightest, sharpest, non-black frame!
+                let sampleFractions: [Double] = [0.12, 0.25, 0.40, 0.58, 0.74]
+                var bestScore: Double = -1.0
+                for frac in sampleFractions {
+                    let sec = min(max(1.0, dur * frac), max(1.0, dur - 0.8))
+                    if let cg = try? gen.copyCGImage(at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
+                        let score = Self.scoreThumbnailFrame(cg)
+                        if score > bestScore {
+                            bestScore = score
+                            bestCG = cg
+                        }
+                    }
                 }
             }
-        }
-        if bestCG == nil {
-            bestCG = try? gen.copyCGImage(at: CMTime(seconds: min(1.0, dur * 0.5), preferredTimescale: 600), actualTime: nil)
+            if bestCG == nil {
+                bestCG = try? gen.copyCGImage(at: CMTime(seconds: min(1.0, dur * 0.5), preferredTimescale: 600), actualTime: nil)
+            }
         }
         guard let rawCG = bestCG else { return nil }
 
