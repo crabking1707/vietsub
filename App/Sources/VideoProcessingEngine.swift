@@ -16,12 +16,30 @@ final class VideoProcessingEngine: ObservableObject {
     @Published var errorMessage: String?
 
     private var currentTask: Task<Void, Never>?
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+
+    private func beginBackgroundGuard() {
+        endBackgroundGuard()
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "CuaVietsubProcessing") { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundGuard()
+            }
+        }
+    }
+
+    private func endBackgroundGuard() {
+        if bgTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskID)
+            bgTaskID = .invalid
+        }
+    }
 
     func cancel() {
         currentTask?.cancel()
         currentTask = nil
         isProcessing = false
         UIApplication.shared.isIdleTimerDisabled = false
+        endBackgroundGuard()
         stage = .cancelled
         statusDetail = "Đã dừng và dọn bộ nhớ tạm."
         FileStorageManager.shared.clearTempCache()
@@ -31,6 +49,7 @@ final class VideoProcessingEngine: ObservableObject {
         guard !isProcessing else { return }
         isProcessing = true
         UIApplication.shared.isIdleTimerDisabled = true
+        beginBackgroundGuard()
         errorMessage = nil
         lastOutputURL = nil
         progress = 0.01
@@ -73,6 +92,7 @@ final class VideoProcessingEngine: ObservableObject {
                 try? FileManager.default.removeItem(at: jobTempDir)
                 FileStorageManager.shared.refresh()
                 UIApplication.shared.isIdleTimerDisabled = false
+                self.endBackgroundGuard()
             }
 
             do {
@@ -118,7 +138,7 @@ final class VideoProcessingEngine: ObservableObject {
                             blurHeightRatio: blurHeightRatio
                         ) { frac in
                             Task { @MainActor in
-                                self.progress = baseProgress * 0.94 + frac * chunkWeight * 0.25
+                                self.progress = max(self.progress, baseProgress * 0.94 + frac * chunkWeight * 0.25)
                             }
                         }
                     }
@@ -133,7 +153,7 @@ final class VideoProcessingEngine: ObservableObject {
                             workDir: chunkDir
                         ) { frac in
                             Task { @MainActor in
-                                self.progress = baseProgress * 0.94 + frac * chunkWeight * 0.28
+                                self.progress = max(self.progress, baseProgress * 0.94 + frac * chunkWeight * 0.28)
                             }
                         }
                     }
@@ -148,7 +168,7 @@ final class VideoProcessingEngine: ObservableObject {
                         geminiAPIKey: geminiKey
                     ) { frac in
                         Task { @MainActor in
-                            self.progress = baseProgress * 0.94 + chunkWeight * (0.28 + frac * 0.14)
+                            self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.28 + frac * 0.14))
                         }
                     }
                     translated = Self.splitLongTranslatedSegments(translated)
@@ -184,7 +204,7 @@ final class VideoProcessingEngine: ObservableObject {
                         maxConcurrent: useGeminiTTS ? 3 : 4
                     ) { frac in
                         Task { @MainActor in
-                            self.progress = baseProgress * 0.94 + chunkWeight * (0.42 + frac * 0.22)
+                            self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.42 + frac * 0.22))
                         }
                     }
 
@@ -211,7 +231,7 @@ final class VideoProcessingEngine: ObservableObject {
                         slowDownVideoToMatchVoice: slowDownVideo
                     ) { frac in
                         Task { @MainActor in
-                            self.progress = baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36)
+                            self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
                         }
                     }
 
@@ -354,6 +374,7 @@ final class VideoProcessingEngine: ObservableObject {
 
             let sampleInterval = 0.35 // ~3 samples/sec -> catches fast subtitle transitions accurately!
             var nextSampleTime = chunkStart
+            var lastReportedFrac: Double = -1.0
             var rawHits: [(time: Double, text: String)] = []
 
             while reader.status == .reading {
@@ -384,7 +405,10 @@ final class VideoProcessingEngine: ObservableObject {
                 }
 
                 let frac = min(1.0, max(0.0, (pts - chunkStart) / max(1.0, chunkDuration)))
-                onProgress(frac)
+                if frac - lastReportedFrac >= 0.03 {
+                    lastReportedFrac = frac
+                    onProgress(frac)
+                }
             }
 
             reader.cancelReading()
@@ -1295,77 +1319,112 @@ final class VideoProcessingEngine: ObservableObject {
         let pillTintCI = Self.makePillTintCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio).cropped(to: stripRect)
         let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText)
 
-        var subImageCache: [Int: CIImage] = [:]
-        for (idx, seg) in mappedSegments.enumerated() {
-            subImageCache[idx] = Self.makeSubtitleCIImage(
-                size: renderSize,
-                text: seg.vietnameseText.uppercased(),
-                topRatio: blurTopRatio,
-                heightRatio: blurHeightRatio
-            ).cropped(to: stripRect)
-        }
-
-        // Pre-extracted arrays for ultra-fast O(log N) binary search per frame
+        // Ultra-low-RAM 1-item lazy subtitle cache (< 2 MB instead of 370 MB!) + shared Metal CIContext
         let starts = mappedSegments.map(\.start)
         let ends = mappedSegments.map(\.end)
-
-        let videoComp = AVMutableVideoComposition(asset: composition) { request in
-            autoreleasepool {
-                let fullImg = request.sourceImage
-                let fullRect = fullImg.extent
-                let t = request.compositionTime.seconds
-
-                // Crop ONLY bottom subtitle strip -> 9x faster GPU blur!
-                let stripSrc = fullImg.cropped(to: stripRect).clampedToExtent()
-                let stripBlurred = stripSrc
-                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 14.0])
-                    .cropped(to: stripRect)
-
-                let maskedBlur = stripBlurred.applyingFilter("CIBlendWithMask", parameters: [
-                    kCIInputBackgroundImageKey: fullImg.cropped(to: stripRect),
-                    kCIInputMaskImageKey: pillMaskCI
-                ])
-
-                var output = pillTintCI.composited(over: maskedBlur).composited(over: fullImg)
-
-                if let wm = watermarkCI {
-                    output = wm.composited(over: output)
-                }
-
-                // O(log N) binary search for active subtitle
-                if let activeIdx = Self.findSubtitleIndex(at: t, starts: starts, ends: ends),
-                   let subImg = subImageCache[activeIdx] {
-                    output = subImg.composited(over: output)
-                }
-
-                request.finish(with: output.cropped(to: fullRect), context: nil)
+        let texts = mappedSegments.map { $0.vietnameseText.uppercased() }
+        let renderCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+        final class LazySubCache {
+            private let lock = NSLock()
+            private var lastIdx: Int = -1
+            private var lastImg: CIImage?
+            func image(for idx: Int, text: String, size: CGSize, topRatio: Double, heightRatio: Double, stripRect: CGRect) -> CIImage {
+                lock.lock()
+                defer { lock.unlock() }
+                if idx == lastIdx, let cached = lastImg { return cached }
+                let img = VideoProcessingEngine.makeSubtitleCIImage(
+                    size: size,
+                    text: text,
+                    topRatio: topRatio,
+                    heightRatio: heightRatio
+                ).cropped(to: stripRect)
+                lastIdx = idx
+                lastImg = img
+                return img
             }
         }
+        let subCache = LazySubCache()
 
         let preset = useFullHD ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: preset) else {
-            throw NSError(domain: "CuaVietsub", code: 21, userInfo: [NSLocalizedDescriptionKey: "Không thể khởi tạo bộ xuất video."])
-        }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: finalChunkDuration, preferredTimescale: 600))
-        exporter.videoComposition = videoComp
-        exporter.audioMix = audioMix
+        var lastExportError: Error?
 
-        let progressTask = Task {
-            while !Task.isCancelled && exporter.status == .exporting {
-                onProgress(Double(exporter.progress))
-                try? await Task.sleep(nanoseconds: 200_000_000)
+        for attempt in 1...2 {
+            try Task.checkCancellation()
+            if FileManager.default.fileExists(atPath: outputURL.path) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+
+            let videoComp = AVMutableVideoComposition(asset: composition) { request in
+                autoreleasepool {
+                    let fullImg = request.sourceImage
+                    let fullRect = fullImg.extent
+                    let t = request.compositionTime.seconds
+
+                    let stripSrc = fullImg.cropped(to: stripRect).clampedToExtent()
+                    let stripBlurred = stripSrc
+                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 14.0])
+                        .cropped(to: stripRect)
+
+                    let maskedBlur = stripBlurred.applyingFilter("CIBlendWithMask", parameters: [
+                        kCIInputBackgroundImageKey: fullImg.cropped(to: stripRect),
+                        kCIInputMaskImageKey: pillMaskCI
+                    ])
+
+                    var output = pillTintCI.composited(over: maskedBlur).composited(over: fullImg)
+
+                    if let wm = watermarkCI {
+                        output = wm.composited(over: output)
+                    }
+
+                    if let activeIdx = Self.findSubtitleIndex(at: t, starts: starts, ends: ends) {
+                        let subImg = subCache.image(
+                            for: activeIdx,
+                            text: texts[activeIdx],
+                            size: renderSize,
+                            topRatio: blurTopRatio,
+                            heightRatio: blurHeightRatio,
+                            stripRect: stripRect
+                        )
+                        output = subImg.composited(over: output)
+                    }
+
+                    request.finish(with: output.cropped(to: fullRect), context: renderCIContext)
+                }
+            }
+
+            guard let exporter = AVAssetExportSession(asset: composition, presetName: preset) else {
+                throw NSError(domain: "CuaVietsub", code: 21, userInfo: [NSLocalizedDescriptionKey: "Không thể khởi tạo bộ xuất video."])
+            }
+            exporter.outputURL = outputURL
+            exporter.outputFileType = .mp4
+            exporter.shouldOptimizeForNetworkUse = true
+            exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: finalChunkDuration, preferredTimescale: 600))
+            exporter.videoComposition = videoComp
+            exporter.audioMix = audioMix
+
+            let progressTask = Task {
+                while !Task.isCancelled && exporter.status == .exporting {
+                    onProgress(Double(exporter.progress))
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                exporter.exportAsynchronously { cont.resume() }
+            }
+            progressTask.cancel()
+
+            if exporter.status == .completed {
+                lastExportError = nil
+                break
+            }
+            lastExportError = exporter.error ?? NSError(domain: "CuaVietsub", code: 22, userInfo: [NSLocalizedDescriptionKey: "Xuất video thất bại."])
+            if attempt == 1 {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
             }
         }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            exporter.exportAsynchronously { cont.resume() }
-        }
-        progressTask.cancel()
 
-        if exporter.status != .completed {
-            throw exporter.error ?? NSError(domain: "CuaVietsub", code: 22, userInfo: [NSLocalizedDescriptionKey: "Xuất video thất bại."])
+        if let err = lastExportError {
+            throw err
         }
         return (mappedSegments, finalChunkDuration)
     }
