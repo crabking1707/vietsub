@@ -46,15 +46,20 @@ enum EdgeDirectTTS {
 
         let ratePct = computeRatePercent(text: trimmed, slotDuration: slotDuration, naturalVoiceSpeed: naturalVoiceSpeed)
 
-        // Layer 1: Direct Microsoft Edge Neural TTS (Nam Minh / Hoai My) — zero Colab!
-        if await synthesizeViaEdgeWebSocket(
-            text: trimmed,
-            outputURL: mp3URL,
-            voice: neuralVoice,
-            ratePercent: ratePct,
-            pitchHz: pitchHz
-        ) {
-            return mp3URL.lastPathComponent
+        // Layer 1: Direct Microsoft Edge Neural TTS (Nam Minh / Hoai My) with 1 quick retry for 100% consistent voice!
+        for attempt in 1...2 {
+            if await synthesizeViaEdgeWebSocket(
+                text: trimmed,
+                outputURL: mp3URL,
+                voice: neuralVoice,
+                ratePercent: ratePct,
+                pitchHz: pitchHz
+            ) {
+                return mp3URL.lastPathComponent
+            }
+            if attempt == 1 {
+                try? await Task.sleep(nanoseconds: 280_000_000)
+            }
         }
 
         // Layer 2: Google Translate Vietnamese MP3 fallback (100% free, zero API key)

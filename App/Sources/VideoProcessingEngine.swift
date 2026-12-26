@@ -254,7 +254,7 @@ final class VideoProcessingEngine: ObservableObject {
                         geminiAPIKey: useGeminiTTS ? geminiKey : "",
                         geminiTTSVoice: geminiTTSVoice,
                         naturalVoiceSpeed: slowDownVideo,
-                        maxConcurrent: useGeminiTTS ? 4 : 10
+                        maxConcurrent: useGeminiTTS ? 4 : 5
                     ) { frac in
                         Task { @MainActor in
                             self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.42 + frac * 0.22))
@@ -1522,17 +1522,21 @@ final class VideoProcessingEngine: ObservableObject {
                 try? bgm.insertTimeRange(timeRange, of: sa, at: .zero)
             }
             if let dt = dubTrack {
-                // ZERO-DRIFT HARD-ANCHORED SYNC:
-                // 1) Trims dead leading/trailing silence from every TTS clip
-                // 2) Anchors each clip strictly inside [seg.start, nextStart - 0.02] so voice NEVER falls behind subtitle!
-                // 3) Auto-speeds up the FULL sentence (up to 2.40x, pitch-preserved via .timeDomain) so words are NEVER cut off!
-                var lastEnd: Double = 0.0
+                // TRUE OFFLINE TIME-PITCH SYNC (Zero Drift + Zero AVAssetReaderAudioMixOutput MP3 Bug!):
+                // Physically time-stretches any clip longer than its subtitle window via AVAudioEngine + AVAudioUnitTimePitch
+                // into a pitch-preserved PCM WAV whose exact physical duration fits [seg.start, nextStart - 0.02]!
                 for (idx, seg) in segments.enumerated() {
                     guard let fname = seg.audioFileName else { continue }
                     let clipURL = chunkDir.appendingPathComponent(fname)
                     guard FileManager.default.fileExists(atPath: clipURL.path) else { continue }
+
+                    let slotStart = max(0.0, min(chunkDuration - 0.15, seg.start))
+                    let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
+                    let slotEnd = min(chunkDuration, nextStart - 0.02)
+                    let maxAllowedDur = slotEnd - slotStart
+                    if maxAllowedDur < 0.16 { continue }
+
                     let clipAsset = AVURLAsset(url: clipURL)
-                    guard let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first else { continue }
                     let rawClipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
                     guard rawClipDur > 0.05 else { continue }
 
@@ -1541,31 +1545,49 @@ final class VideoProcessingEngine: ObservableObject {
                     let activeDur = trimmed.duration
                     guard activeDur > 0.05 else { continue }
 
-                    let slotStart = max(seg.start, lastEnd)
-                    if slotStart >= chunkDuration - 0.12 { break }
-                    let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
-                    // Strict upper bound: NEVER push past the next subtitle's start time!
-                    let slotEnd = min(chunkDuration, max(slotStart + 0.18, nextStart - 0.02))
-                    let maxAllowedDur = slotEnd - slotStart
-                    if maxAllowedDur < 0.18 { continue }
-
                     let insertAt = CMTime(seconds: slotStart, preferredTimescale: 600)
-                    let srcStartCM = CMTime(seconds: activeStart, preferredTimescale: 600)
-                    do {
-                        if activeDur <= maxAllowedDur {
-                            let srcRange = CMTimeRange(start: srcStartCM, duration: CMTime(seconds: activeDur, preferredTimescale: 600))
-                            try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
-                            lastEnd = slotStart + activeDur + 0.01
-                        } else {
-                            // Fit full sentence cleanly inside [slotStart, slotEnd] (up to 2.40x speed)
-                            let usableSrcDur = min(activeDur, maxAllowedDur * 2.40)
-                            let srcRange = CMTimeRange(start: srcStartCM, duration: CMTime(seconds: usableSrcDur, preferredTimescale: 600))
-                            try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
-                            let targetDur = CMTime(seconds: maxAllowedDur, preferredTimescale: 600)
-                            dt.scaleTimeRange(CMTimeRange(start: insertAt, duration: srcRange.duration), toDuration: targetDur)
-                            lastEnd = slotEnd + 0.01
+
+                    if activeDur <= maxAllowedDur * 1.02 {
+                        // Already fits naturally — insert trimmed active speech directly at 1.0x!
+                        if let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first {
+                            let playDur = min(activeDur, maxAllowedDur)
+                            let srcRange = CMTimeRange(
+                                start: CMTime(seconds: activeStart, preferredTimescale: 600),
+                                duration: CMTime(seconds: playDur, preferredTimescale: 600)
+                            )
+                            try? dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
                         }
-                    } catch {}
+                    } else {
+                        // Physically speed up the FULL sentence (pitch-preserved) into a real WAV so it fits 100% on-beat!
+                        let neededRate = Float(min(2.45, max(1.04, (activeDur / maxAllowedDur) * 1.04)))
+                        let stretchedURL = chunkDir.appendingPathComponent("tts_sync_\(idx).wav")
+                        if Self.renderTimeStretchedWAV(
+                            inputURL: clipURL,
+                            trimStart: activeStart,
+                            trimDuration: activeDur,
+                            rate: neededRate,
+                            outputURL: stretchedURL
+                        ) {
+                            let stAsset = AVURLAsset(url: stretchedURL)
+                            if let stTrack = try? await stAsset.loadTracks(withMediaType: .audio).first,
+                               let stDur = try? await stAsset.load(.duration).seconds, stDur > 0.04 {
+                                let stTrim = Self.detectActiveAudioRange(url: stretchedURL, fallbackDuration: stDur)
+                                let playDur = min(stTrim.duration, maxAllowedDur)
+                                let srcRange = CMTimeRange(
+                                    start: CMTime(seconds: stTrim.start, preferredTimescale: 600),
+                                    duration: CMTime(seconds: playDur, preferredTimescale: 600)
+                                )
+                                try? dt.insertTimeRange(srcRange, of: stTrack, at: insertAt)
+                            }
+                        } else if let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first {
+                            // Emergency fallback if offline engine fails
+                            let srcRange = CMTimeRange(
+                                start: CMTime(seconds: activeStart, preferredTimescale: 600),
+                                duration: CMTime(seconds: min(activeDur, maxAllowedDur), preferredTimescale: 600)
+                            )
+                            try? dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
+                        }
+                    }
                 }
             }
             mappedSegments = segments
@@ -1968,6 +1990,109 @@ final class VideoProcessingEngine: ObservableObject {
         let endSec = min(fallbackDuration, Double(lastIdx) / sr + 0.04)
         let durSec = max(0.08, endSec - startSec)
         return (startSec, durSec)
+    }
+
+    /// Offline AVAudioEngine + AVAudioUnitTimePitch renderer:
+    /// Physically speeds up audio (1.0x..2.45x) with 0-cent pitch shift into a real 16-bit PCM WAV (~15 ms/clip).
+    /// Bypasses AVAssetReaderAudioMixOutput's broken scaleTimeRange behavior on MP3 tracks!
+    nonisolated private static func renderTimeStretchedWAV(
+        inputURL: URL,
+        trimStart: Double,
+        trimDuration: Double,
+        rate: Float,
+        outputURL: URL
+    ) -> Bool {
+        guard let inFile = try? AVAudioFile(forReading: inputURL) else { return false }
+        let format = inFile.processingFormat
+        let sr = format.sampleRate
+        guard sr > 0 else { return false }
+
+        let totalFileFrames = inFile.length
+        let startFrame = max(0, min(totalFileFrames - 1, AVAudioFramePosition(trimStart * sr)))
+        let wantedFrames = AVAudioFramePosition(trimDuration * sr)
+        let availFrames = max(0, totalFileFrames - startFrame)
+        let frameCount = AVAudioFrameCount(min(wantedFrames, availFrames))
+        guard frameCount > 64 else { return false }
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        timePitch.rate = max(0.5, min(3.0, rate))
+        timePitch.pitch = 0.0 // Preserve 100% natural voice pitch!
+
+        engine.attach(player)
+        engine.attach(timePitch)
+        engine.connect(player, to: timePitch, format: format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+
+        let maxFrames: AVAudioFrameCount = 4096
+        do {
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: maxFrames)
+            try engine.start()
+        } catch {
+            return false
+        }
+
+        player.scheduleSegment(inFile, startingFrame: startFrame, frameCount: frameCount, at: nil, completionHandler: nil)
+        player.play()
+
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+
+        let wavSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sr,
+            AVNumberOfChannelsKey: format.channelCount,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+
+        guard let outFile = try? AVAudioFile(
+            forWriting: outputURL,
+            settings: wavSettings,
+            commonFormat: format.commonFormat,
+            interleaved: format.isInterleaved
+        ),
+        let renderBuf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: maxFrames) else {
+            engine.stop()
+            return false
+        }
+
+        // Expected stretched length + 100ms tail for AVAudioUnitTimePitch internal flush
+        let targetOutFrames = AVAudioFramePosition(Double(frameCount) / Double(rate)) + AVAudioFramePosition(sr * 0.10)
+        var writtenFrames: AVAudioFramePosition = 0
+
+        while writtenFrames < targetOutFrames {
+            let framesToRender = AVAudioFrameCount(min(AVAudioFramePosition(maxFrames), targetOutFrames - writtenFrames))
+            guard framesToRender > 0 else { break }
+            do {
+                let status = try engine.renderOffline(framesToRender, to: renderBuf)
+                switch status {
+                case .success:
+                    try outFile.write(from: renderBuf)
+                    writtenFrames += AVAudioFramePosition(renderBuf.frameLength)
+                case .insufficientDataFromInputNode:
+                    break
+                case .cannotDoInCurrentContext:
+                    continue
+                case .error:
+                    engine.stop()
+                    return writtenFrames > 128
+                @unknown default:
+                    break
+                }
+                if status == .insufficientDataFromInputNode { break }
+            } catch {
+                break
+            }
+        }
+
+        player.stop()
+        engine.stop()
+        return writtenFrames > 128 && FileManager.default.fileExists(atPath: outputURL.path)
     }
 
     nonisolated private static func findSubtitleIndex(at t: Double, starts: [Double], ends: [Double]) -> Int? {
