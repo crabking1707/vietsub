@@ -11,11 +11,14 @@ final class FileStorageManager: ObservableObject {
     @Published var subtitleFiles: [SavedMediaItem] = []
     @Published var totalUsedBytes: Int64 = 0
     @Published var tempCacheBytes: Int64 = 0
+    @Published var selectedTab: Int = 0
+    @Published var pendingStudioVideoURL: URL?
 
     let documentsURL: URL
     let completedFolderURL: URL
     let subtitlesFolderURL: URL
     let thumbnailsFolderURL: URL
+    let douyinFolderURL: URL
     let tempFolderURL: URL
 
     private init() {
@@ -25,6 +28,7 @@ final class FileStorageManager: ObservableObject {
         self.completedFolderURL = docs.appendingPathComponent(LibraryFolder.completed.rawValue, isDirectory: true)
         self.subtitlesFolderURL = docs.appendingPathComponent(LibraryFolder.subtitles.rawValue, isDirectory: true)
         self.thumbnailsFolderURL = docs.appendingPathComponent("Thumbnails", isDirectory: true)
+        self.douyinFolderURL = docs.appendingPathComponent("Douyin Đã Tải", isDirectory: true)
         self.tempFolderURL = docs.appendingPathComponent("Tạm", isDirectory: true)
 
         ensureFoldersExist()
@@ -33,7 +37,7 @@ final class FileStorageManager: ObservableObject {
 
     func ensureFoldersExist() {
         let fm = FileManager.default
-        for folder in [completedFolderURL, subtitlesFolderURL, thumbnailsFolderURL, tempFolderURL] {
+        for folder in [completedFolderURL, subtitlesFolderURL, thumbnailsFolderURL, douyinFolderURL, tempFolderURL] {
             if !fm.fileExists(atPath: folder.path) {
                 try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
             }

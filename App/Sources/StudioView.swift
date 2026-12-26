@@ -346,6 +346,18 @@ struct StudioView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .onChange(of: storage.pendingStudioVideoURL) { newURL in
+            if let u = newURL {
+                handlePickedVideo(u)
+                storage.pendingStudioVideoURL = nil
+            }
+        }
+        .onAppear {
+            if let u = storage.pendingStudioVideoURL {
+                handlePickedVideo(u)
+                storage.pendingStudioVideoURL = nil
+            }
+        }
     }
 
     private var liveStyleOverlay: some View {
