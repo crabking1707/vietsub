@@ -9,6 +9,11 @@ struct SettingsView: View {
     @State private var serverCheckStatus: String = ""
     @State private var serverCheckSuccess: Bool = false
     @State private var isCheckingServer: Bool = false
+    @State private var geminiKeyDraft: String = ""
+    @State private var showGeminiKey: Bool = false
+    @State private var isVerifyingGeminiKey: Bool = false
+    @State private var geminiKeyStatus: String = ""
+    @State private var geminiKeyValid: Bool = false
 
     var vietnameseVoices: [AVSpeechSynthesisVoice] {
         AVSpeechSynthesisVoice.speechVoices().filter { $0.language.lowercased().hasPrefix("vi") }
@@ -294,9 +299,92 @@ struct SettingsView: View {
 
                 Section(
                     header: Text("Gemini API Key (Dịch mượt & Giọng AI trực tiếp)"),
-                    footer: Text("Lấy miễn phí tại Google AI Studio. Dùng để dịch văn phong review truyện hay hơn, tạo tiêu đề YouTube và đọc giọng AI trực tiếp không cần Colab.")
+                    footer: Text("Lấy miễn phí tại Google AI Studio (bắt đầu bằng AIza...). Dán xong bấm Xác nhận & Lưu Key để kích hoạt dịch mượt, tạo tên truyện và giọng AI trực tiếp.")
                 ) {
-                    SecureField("Dán Gemini API Key (tuỳ chọn)", text: $settings.geminiAPIKey)
+                    HStack(spacing: 8) {
+                        Group {
+                            if showGeminiKey {
+                                TextField("AIzaSy...", text: $geminiKeyDraft)
+                            } else {
+                                SecureField("AIzaSy... (dán key vào đây)", text: $geminiKeyDraft)
+                            }
+                        }
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .textFieldStyle(.roundedBorder)
+
+                        Button {
+                            showGeminiKey.toggle()
+                        } label: {
+                            Image(systemName: showGeminiKey ? "eye.slash.fill" : "eye.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                geminiKeyDraft = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        } label: {
+                            Text("Dán")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.cyan.opacity(0.18))
+                                .foregroundColor(.cyan)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            confirmAndVerifyGeminiKey()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isVerifyingGeminiKey {
+                                    ProgressView().scaleEffect(0.85)
+                                } else {
+                                    Image(systemName: "checkmark.seal.fill")
+                                }
+                                Text(isVerifyingGeminiKey ? "Đang kiểm tra Key..." : "Xác nhận & Lưu Key")
+                                    .fontWeight(.bold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.cyan)
+                            .foregroundColor(.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isVerifyingGeminiKey)
+
+                        if !geminiKeyDraft.isEmpty || !settings.geminiAPIKey.isEmpty {
+                            Button(role: .destructive) {
+                                geminiKeyDraft = ""
+                                settings.geminiAPIKey = ""
+                                geminiKeyValid = false
+                                geminiKeyStatus = "Đã xóa Gemini API Key."
+                            } label: {
+                                Image(systemName: "trash.fill")
+                                    .padding(10)
+                                    .background(Color.red.opacity(0.16))
+                                    .foregroundColor(.red)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if !geminiKeyStatus.isEmpty {
+                        Text(geminiKeyStatus)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(geminiKeyValid ? .green : .orange)
+                    } else if !settings.geminiAPIKey.isEmpty {
+                        Text("✅ Đã lưu Key (\(settings.geminiAPIKey.prefix(8))•••)")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
                 }
 
                 Section(header: Text("Bộ nhớ trên iPhone")) {
@@ -309,8 +397,62 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Cài Đặt")
+            .onAppear {
+                if geminiKeyDraft.isEmpty && !settings.geminiAPIKey.isEmpty {
+                    geminiKeyDraft = settings.geminiAPIKey
+                }
+            }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func confirmAndVerifyGeminiKey() {
+        let cleaned = geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        guard !cleaned.isEmpty else {
+            settings.geminiAPIKey = ""
+            geminiKeyValid = false
+            geminiKeyStatus = "⚠️ Bạn chưa dán Gemini API Key."
+            return
+        }
+        settings.geminiAPIKey = cleaned
+        geminiKeyDraft = cleaned
+        isVerifyingGeminiKey = true
+        geminiKeyStatus = ""
+
+        Task {
+            guard let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(encoded)") else {
+                await MainActor.run {
+                    self.isVerifyingGeminiKey = false
+                    self.geminiKeyValid = false
+                    self.geminiKeyStatus = "⚠️ Key chứa ký tự không hợp lệ."
+                }
+                return
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                await MainActor.run {
+                    self.isVerifyingGeminiKey = false
+                    if code == 200 {
+                        self.geminiKeyValid = true
+                        self.geminiKeyStatus = "✅ Đã lưu & xác nhận Gemini API Key hoạt động tốt!"
+                    } else {
+                        self.geminiKeyValid = false
+                        self.geminiKeyStatus = "⚠️ Đã lưu nhưng Key chưa đúng hoặc bị giới hạn (HTTP \(code)). Hãy kiểm tra lại trên Google AI Studio."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isVerifyingGeminiKey = false
+                    self.geminiKeyValid = true
+                    self.geminiKeyStatus = "✅ Đã lưu Key (chưa kiểm tra được mạng lúc này)."
+                }
+            }
+        }
     }
 
     private func testDirectEdgeVoice() {
