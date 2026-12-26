@@ -227,7 +227,7 @@ struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("TikTok Client Key (developers.tiktok.com • Redirect: cuavietsub://tiktok/callback)")
+                        Text("TikTok Client Key (từ developers.tiktok.com)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         TextField("Nhập Client Key để tự đăng thẳng lên TikTok", text: $settings.tiktokClientKey)
@@ -237,10 +237,21 @@ struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("TikTok Client Secret (tùy chọn)")
+                        Text("TikTok Client Secret")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         SecureField("Client Secret", text: $settings.tiktokClientSecret)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Redirect URI (khớp 100% ô Web Redirect URI trên TikTok)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        TextField("https://<tên-github>.github.io/vietsub/tiktok-callback.html", text: $settings.tiktokRedirectURI)
+                            .keyboardType(.URL)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                             .textFieldStyle(.roundedBorder)
@@ -263,7 +274,8 @@ struct SettingsView: View {
                             tt.signIn(
                                 clientKey: settings.tiktokClientKey,
                                 clientSecret: settings.tiktokClientSecret,
-                                accountEmail: settings.tiktokAccountEmail
+                                accountEmail: settings.tiktokAccountEmail,
+                                redirectURI: settings.tiktokRedirectURI
                             )
                         } label: {
                             HStack {

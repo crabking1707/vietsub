@@ -150,5 +150,6 @@ final class AppSettings: ObservableObject {
     @AppStorage("tiktokAccountEmail") var tiktokAccountEmail: String = "hieumc.17072009@gmail.com"
     @AppStorage("tiktokClientKey") var tiktokClientKey: String = ""
     @AppStorage("tiktokClientSecret") var tiktokClientSecret: String = ""
+    @AppStorage("tiktokRedirectURI") var tiktokRedirectURI: String = "https://crabking1707.github.io/vietsub/tiktok-callback.html"
     @AppStorage("tiktokPrivacyLevel") var tiktokPrivacyLevel: String = "PUBLIC_TO_EVERYONE"
 }

@@ -16,7 +16,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
 
     static let defaultAccountEmail = "hieumc.17072009@gmail.com"
     static let callbackScheme = "cuavietsub"
-    static let redirectURI = "cuavietsub://tiktok/callback"
+    static let redirectURI = "https://crabking1707.github.io/vietsub/tiktok-callback.html"
 
     private let defaults = UserDefaults.standard
     private let kAccessToken = "tt_access_token_v1"
@@ -52,11 +52,17 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
     }
 
     /// Official TikTok OAuth 2.0 PKCE Sign-In (user signs in with Google hieumc.17072009@gmail.com on TikTok's official page)
-    func signIn(clientKey: String, clientSecret: String, accountEmail: String) {
+    func signIn(clientKey: String, clientSecret: String, accountEmail: String, redirectURI: String) {
         let cleanKey = clientKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawRedirect = redirectURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRedirect = rawRedirect.isEmpty ? Self.redirectURI : rawRedirect
         guard !cleanKey.isEmpty else {
             statusText = "Hãy nhập TikTok Client Key (từ developers.tiktok.com) để tự đăng trực tiếp. App vẫn tự cắt ghép Outro & chia sẻ 1 chạm không cần Key!"
+            return
+        }
+        guard cleanRedirect.hasPrefix("https://") else {
+            statusText = "Hãy dán đúng Redirect URI (bắt đầu bằng https://... giống hệt trên developers.tiktok.com) vào ô Redirect URI ở trên."
             return
         }
 
@@ -69,7 +75,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             URLQueryItem(name: "client_key", value: cleanKey),
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "scope", value: "user.info.basic,video.publish,video.upload"),
-            URLQueryItem(name: "redirect_uri", value: Self.redirectURI),
+            URLQueryItem(name: "redirect_uri", value: cleanRedirect),
             URLQueryItem(name: "state", value: state),
             URLQueryItem(name: "code_challenge", value: challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256")
@@ -96,7 +102,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                     self.statusText = "Không nhận được mã xác thực từ TikTok."
                     return
                 }
-                await self.exchangeCodeForToken(code: code, clientKey: cleanKey, clientSecret: cleanSecret, verifier: verifier)
+                await self.exchangeCodeForToken(code: code, clientKey: cleanKey, clientSecret: cleanSecret, redirectURI: cleanRedirect, verifier: verifier)
             }
         }
         session.presentationContextProvider = self
@@ -105,7 +111,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         session.start()
     }
 
-    private func exchangeCodeForToken(code: String, clientKey: String, clientSecret: String, verifier: String) async {
+    private func exchangeCodeForToken(code: String, clientKey: String, clientSecret: String, redirectURI: String, verifier: String) async {
         guard let url = URL(string: "https://open.tiktokapis.com/v2/oauth/token/") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -115,7 +121,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             "client_key": clientKey,
             "code": code,
             "grant_type": "authorization_code",
-            "redirect_uri": Self.redirectURI,
+            "redirect_uri": redirectURI,
             "code_verifier": verifier
         ]
         if !clientSecret.isEmpty {
