@@ -226,6 +226,7 @@ final class VideoProcessingEngine: ObservableObject {
                     statusDetail = "Đang dịch nhanh \(rawSegments.count) câu sang tiếng Việt..."
                     var translated = try await Self.translateSegmentsTurbo(
                         rawSegments,
+                        sourceLang: sourceLang,
                         geminiAPIKey: geminiKey
                     ) { frac in
                         Task { @MainActor in
@@ -416,7 +417,12 @@ final class VideoProcessingEngine: ObservableObject {
                                     sharedTitle: titleForTT,
                                     privacyLevel: ttPrivacy,
                                     clientKey: ttClientKey,
-                                    clientSecret: ttClientSecret
+                                    clientSecret: ttClientSecret,
+                                    onStatus: { liveMsg in
+                                        Task { @MainActor in
+                                            self.statusDetail = liveMsg
+                                        }
+                                    }
                                 )
                                 statusParts.append("TikTok (\(cutLabel) + Outro): \(mode)")
                             } catch {
@@ -967,33 +973,36 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    // MARK: - TURBO STAGE 2: Batch Parallel Translation (15x Faster!)
+    // MARK: - TURBO STAGE 2: Context-Aware Pro Translation + Storytelling Polish
     nonisolated private static func translateSegmentsTurbo(
         _ segments: [SubtitleSegment],
+        sourceLang: String,
         geminiAPIKey: String,
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
         guard !segments.isEmpty else { return [] }
         var output = segments
 
-        let batchSize = geminiAPIKey.isEmpty ? 25 : 35
-        let batches: [(startIdx: Int, lines: [String])] = stride(from: 0, to: segments.count, by: batchSize).map { lo in
+        let batchSize = geminiAPIKey.isEmpty ? 20 : 30
+        let batches: [(startIdx: Int, contextBefore: [String], lines: [String])] = stride(from: 0, to: segments.count, by: batchSize).map { lo in
             let hi = min(segments.count, lo + batchSize)
-            return (lo, segments[lo..<hi].map(\.sourceText))
+            let ctxStart = max(0, lo - 3)
+            let ctx = lo > 0 ? segments[ctxStart..<lo].map(\.sourceText) : []
+            return (lo, ctx, segments[lo..<hi].map(\.sourceText))
         }
 
         var completedBatches = 0
         await withTaskGroup(of: (Int, [String]).self) { group in
             var nextB = 0
-            let maxWorkers = 6
+            let maxWorkers = geminiAPIKey.isEmpty ? 5 : 4
             while nextB < min(maxWorkers, batches.count) {
                 let b = batches[nextB]
                 nextB += 1
                 group.addTask {
                     let res = geminiAPIKey.isEmpty
-                        ? await Self.translateBatchFree(lines: b.lines)
-                        : await Self.translateBatchWithGemini(lines: b.lines, apiKey: geminiAPIKey)
-                    return (b.startIdx, res)
+                        ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang)
+                        : await Self.translateBatchWithGemini(lines: b.lines, contextBefore: b.contextBefore, apiKey: geminiAPIKey, sourceLang: sourceLang)
+                    return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0) })
                 }
             }
             for await (startIdx, translated) in group {
@@ -1007,14 +1016,63 @@ final class VideoProcessingEngine: ObservableObject {
                     nextB += 1
                     group.addTask {
                         let res = geminiAPIKey.isEmpty
-                            ? await Self.translateBatchFree(lines: b.lines)
-                            : await Self.translateBatchWithGemini(lines: b.lines, apiKey: geminiAPIKey)
-                        return (b.startIdx, res)
+                            ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang)
+                            : await Self.translateBatchWithGemini(lines: b.lines, contextBefore: b.contextBefore, apiKey: geminiAPIKey, sourceLang: sourceLang)
+                        return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0) })
                     }
                 }
             }
         }
         return output
+    }
+
+    /// Cleans OCR artifacts & stiff machine-translation phrasing into crisp Vietnamese storytelling subtitles
+    nonisolated private static func polishVietnameseSubtitle(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return s }
+
+        // Strip stray brackets / decorative CJK punctuation
+        let stripChars = ["【", "】", "「", "」", "『", "』", "《", "》", "〈", "〉", "“", "”"]
+        for ch in stripChars {
+            s = s.replacingOccurrences(of: ch, with: "")
+        }
+        s = s.replacingOccurrences(of: "，", with: ", ")
+            .replacingOccurrences(of: "。", with: ".")
+            .replacingOccurrences(of: "！", with: "!")
+            .replacingOccurrences(of: "？", with: "?")
+            .replacingOccurrences(of: "：", with: ": ")
+
+        // Fix common stiff CN->VN literal translations in donghua/review stories
+        let fixes: [(String, String)] = [
+            ("vật chủ", "ký chủ"),
+            ("Vật chủ", "Ký chủ"),
+            ("chủ nhà", "ký chủ"),
+            ("Chủ nhà", "Ký chủ"),
+            ("đồng đội heo", "đồng đội báo đời"),
+            ("đồng đội lợn", "đồng đội báo đời"),
+            ("người đàn ông nhỏ", "tiểu tử"),
+            ("cậu bé nhỏ", "tiểu tử"),
+            ("một cú đấm giết chết", "một đấm hạ gục"),
+            ("hệ thống nhắc nhở", "hệ thống thông báo"),
+            ("Hệ thống nhắc nhở", "Hệ thống thông báo"),
+            ("nâng cấp thành công", "đột phá thành công"),
+            ("không thể tin nổi được", "không thể tin nổi"),
+            ("tôi đã nói rồi mà", "ta đã bảo rồi mà"),
+            (" .", "."), (" ,", ","), (" !", "!"), (" ?", "?"), (" :", ":")
+        ]
+        for (bad, good) in fixes {
+            s = s.replacingOccurrences(of: bad, with: good)
+        }
+
+        // Collapse multiple spaces & capitalize first letter naturally
+        while s.contains("  ") {
+            s = s.replacingOccurrences(of: "  ", with: " ")
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = s.first, first.isLetter {
+            s = String(first).uppercased() + s.dropFirst()
+        }
+        return s
     }
 
     /// Splits any overly long translated Vietnamese line (> 62 chars & >= 2.1s) into 2 crisp timed lines
@@ -1065,34 +1123,34 @@ final class VideoProcessingEngine: ObservableObject {
         return result
     }
 
-    nonisolated private static func translateBatchFree(lines: [String]) async -> [String] {
-        // Pack 15 lines in 1 single request using a clean separator -> 15x faster!
+    nonisolated private static func translateBatchFree(lines: [String], sourceLang: String = "zh-CN") async -> [String] {
+        let sl = sourceLang.lowercased().hasPrefix("zh") ? "zh-CN" : "auto"
         let joined = lines.joined(separator: "\n")
-        guard let encoded = joined.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=vi&dt=t&q=\(encoded)") else {
-            return lines
-        }
-        do {
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 15
-            let (data, _) = try await URLSession.shared.data(for: req)
-            if let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
-               let first = arr.first as? [Any] {
-                let fullTranslated = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
-                let splitLines = fullTranslated
-                    .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                if splitLines.count == lines.count {
-                    let stillHasCJK = splitLines.contains { line in
-                        line.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-                    }
-                    if !stillHasCJK {
+        if let encoded = joined.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=\(sl)&tl=vi&dt=t&q=\(encoded)") {
+            do {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 15
+                let (data, _) = try await URLSession.shared.data(for: req)
+                if let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
+                   let first = arr.first as? [Any] {
+                    let fullTranslated = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                    var splitLines = fullTranslated
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    if splitLines.count == lines.count {
+                        // Retry ONLY individual lines that still contain untranslated CJK
+                        for idx in 0..<splitLines.count {
+                            if splitLines[idx].unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                                splitLines[idx] = await Self.translateSingleFree(text: lines[idx], sourceLang: sourceLang)
+                            }
+                        }
                         return splitLines
                     }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
 
         // Fallback: throttled 6-worker single-line translation (prevents Google Translate HTTP 429)
         var result = lines
@@ -1103,7 +1161,7 @@ final class VideoProcessingEngine: ObservableObject {
                 let idx = nextI
                 let text = lines[idx]
                 nextI += 1
-                group.addTask { (idx, await Self.translateSingleFree(text: text)) }
+                group.addTask { (idx, await Self.translateSingleFree(text: text, sourceLang: sourceLang)) }
             }
             for await (i, vi) in group {
                 result[i] = vi
@@ -1111,51 +1169,111 @@ final class VideoProcessingEngine: ObservableObject {
                     let idx = nextI
                     let text = lines[idx]
                     nextI += 1
-                    group.addTask { (idx, await Self.translateSingleFree(text: text)) }
+                    group.addTask { (idx, await Self.translateSingleFree(text: text, sourceLang: sourceLang)) }
                 }
             }
         }
         return result
     }
 
-    nonisolated private static func translateBatchWithGemini(lines: [String], apiKey: String) async -> [String] {
+    nonisolated private static func translateBatchWithGemini(
+        lines: [String],
+        contextBefore: [String],
+        apiKey: String,
+        sourceLang: String = "zh-CN"
+    ) async -> [String] {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
-            return await translateBatchFree(lines: lines)
+            return await translateBatchFree(lines: lines, sourceLang: sourceLang)
         }
-        let numbered = lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
-        let prompt = "Dịch các câu thoại hoạt hình/truyện sau sang tiếng Việt tự nhiên, súc tích, đúng phong cách lồng tiếng review truyện (Cua vietsub). Giữ nguyên đúng số dòng (\(lines.count) dòng), chỉ trả về bản dịch tiếng Việt, mỗi dòng 1 câu, không giải thích thêm:\n" + numbered
-        let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 25
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let candidates = json["candidates"] as? [[String: Any]],
-               let content = candidates.first?["content"] as? [String: Any],
-               let parts = content["parts"] as? [[String: Any]],
-               let text = parts.first?["text"] as? String {
-                let rawLines = text.components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                    .map { line -> String in
-                        if let range = line.range(of: #"^\d+[\.\)\:]\s*"#, options: .regularExpression) {
-                            return String(line[range.upperBound...])
-                        }
-                        return line
+        let contextBlock = contextBefore.isEmpty
+            ? ""
+            : "Ngữ cảnh 3 câu ngay trước đó (CHỈ để giữ mạch xưng hô/tên nhân vật, KHÔNG dịch lại):\n" + contextBefore.joined(separator: "\n") + "\n\n"
+
+        guard let inputJSONData = try? JSONSerialization.data(withJSONObject: lines),
+              let inputJSONString = String(data: inputJSONData, encoding: .utf8) else {
+            return await translateBatchFree(lines: lines, sourceLang: sourceLang)
+        }
+
+        let prompt = """
+        Bạn là biên dịch viên chuyên dịch hoạt hình 2D / review truyện Trung Quốc (kênh Cua Vietsub).
+        Hãy dịch mảng JSON gồm ĐÚNG \(lines.count) câu sau sang tiếng Việt:
+        - Văn phong kể chuyện tự nhiên, cuốn hút, súc tích, kịch tính — tuyệt đối KHÔNG dịch cứng kiểu Google Dịch.
+        - Tự sửa lỗi nhận diện chữ (OCR) dựa trên ngữ cảnh nếu câu gốc bị thiếu nét hoặc sai 1-2 ký tự.
+        - Dùng đúng thuật ngữ truyện/hoạt hình Việt (Ký chủ, Hệ thống, Đột phá, Phản diện, Tuyệt kỹ, Hắc hóa, Linh khí...).
+        - Câu gọn gàng để lồng tiếng đọc mượt, khớp nhịp; KHÔNG để sót chữ Trung Quốc; KHÔNG thêm số thứ tự hay giải thích.
+        - Trả về DUY NHẤT một mảng JSON gồm đúng \(lines.count) chuỗi tiếng Việt tương ứng 1-1.
+
+        \(contextBlock)Mảng câu cần dịch:
+        \(inputJSONString)
+        """
+
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": prompt]]]],
+            "generationConfig": [
+                "responseMimeType": "application/json",
+                "temperature": 0.35
+            ]
+        ]
+
+        for attempt in 0..<2 {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 30
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+            do {
+                let (data, _) = try await URLSession.shared.data(for: req)
+                if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let candidates = json["candidates"] as? [[String: Any]],
+                   let content = candidates.first?["content"] as? [String: Any],
+                   let parts = content["parts"] as? [[String: Any]],
+                   let text = parts.first?["text"] as? String {
+                    let cleanedText = text
+                        .replacingOccurrences(of: "```json", with: "")
+                        .replacingOccurrences(of: "```", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    var parsed: [String]? = nil
+                    if let arrData = cleanedText.data(using: .utf8),
+                       let arr = try? JSONSerialization.jsonObject(with: arrData) as? [String],
+                       arr.count == lines.count {
+                        parsed = arr
+                    } else {
+                        let rawLines = cleanedText.components(separatedBy: .newlines)
+                            .map { $0.trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty }
+                            .map { line -> String in
+                                if let range = line.range(of: #"^\d+[\.\)\:]\s*"#, options: .regularExpression) {
+                                    return String(line[range.upperBound...])
+                                }
+                                return line
+                            }
+                        if rawLines.count == lines.count { parsed = rawLines }
                     }
-                if rawLines.count == lines.count { return rawLines }
+
+                    if var finalLines = parsed {
+                        for idx in 0..<finalLines.count {
+                            if finalLines[idx].unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                                finalLines[idx] = await Self.translateSingleFree(text: lines[idx], sourceLang: sourceLang)
+                            }
+                        }
+                        return finalLines
+                    }
+                }
+            } catch {}
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
             }
-        } catch {}
-        return await translateBatchFree(lines: lines)
+        }
+        return await translateBatchFree(lines: lines, sourceLang: sourceLang)
     }
 
-    nonisolated private static func translateSingleFree(text: String) async -> String {
+    nonisolated private static func translateSingleFree(text: String, sourceLang: String = "zh-CN") async -> String {
+        let sl = sourceLang.lowercased().hasPrefix("zh") ? "zh-CN" : "auto"
         guard let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=vi&dt=t&q=\(encoded)") else {
+              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=\(sl)&tl=vi&dt=t&q=\(encoded)") else {
             return text
         }
         do {

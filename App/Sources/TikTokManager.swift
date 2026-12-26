@@ -438,13 +438,14 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         return outputURL
     }
 
-    // MARK: - Direct Public Auto-Publish via TikTok Content Posting API v2
+    // MARK: - Direct Auto-Publish via TikTok Content Posting API v2 (Like YouTube!)
     func uploadAndPublishPublic(
         videoURL: URL,
         sharedTitle: String,
         privacyLevel: String,
         clientKey: String,
-        clientSecret: String
+        clientSecret: String,
+        onStatus: ((String) -> Void)? = nil
     ) async throws -> String {
         let token = try await validAccessToken(clientKey: clientKey, clientSecret: clientSecret)
         let attrs = try FileManager.default.attributesOfItem(atPath: videoURL.path)
@@ -453,10 +454,30 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             throw NSError(domain: "TikTok", code: 20, userInfo: [NSLocalizedDescriptionKey: "File video TikTok không hợp lệ."])
         }
 
-        // TikTok chunk rules: single chunk if <= 64 MB, else 10 MB chunks
+        // Step 1: Query Creator Info (mandatory in TikTok API v2) to detect supported privacy options
+        onStatus?("Đang kiểm tra tài khoản TikTok...")
+        var allowedPrivacies: [String] = []
+        if let infoURL = URL(string: "https://open.tiktokapis.com/v2/post/publish/creator_info/query/") {
+            var infoReq = URLRequest(url: infoURL)
+            infoReq.httpMethod = "POST"
+            infoReq.timeoutInterval = 15
+            infoReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            infoReq.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            infoReq.httpBody = Data("{}".utf8)
+            if let (infoData, _) = try? await URLSession.shared.data(for: infoReq),
+               let infoJSON = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any],
+               let dataObj = infoJSON["data"] as? [String: Any],
+               let opts = dataObj["privacy_level_options"] as? [String] {
+                allowedPrivacies = opts
+            }
+        }
+
+        // Step 2: Exact TikTok Chunk Math
+        // Single chunk if <= 64 MB; else 10 MB base chunks with total_chunk_count = floor(fileSize / chunkSize),
+        // and final chunk absorbs remainder (strictly between 5 MB and 128 MB so TikTok NEVER rejects trailing chunk!).
         let maxSingleChunk: Int64 = 64 * 1024 * 1024
         let chunkSize: Int64 = fileSize <= maxSingleChunk ? fileSize : (10 * 1024 * 1024)
-        let totalChunks = Int((fileSize + chunkSize - 1) / chunkSize)
+        let totalChunks: Int = fileSize <= maxSingleChunk ? 1 : max(1, Int(fileSize / chunkSize))
         let caption = Self.buildSharedCaption(title: sharedTitle)
 
         func initUpload(endpoint: String, includePostInfo: Bool, privacy: String) async throws -> (uploadURL: URL, publishID: String) {
@@ -483,6 +504,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            req.timeoutInterval = 30
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -501,53 +523,109 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             throw NSError(domain: "TikTok", code: code, userInfo: [NSLocalizedDescriptionKey: errMsg])
         }
 
-        // Try Direct Public Post first; if app is unaudited, fall back to TikTok Inbox Upload automatically!
+        // Step 3: Smart Publish Cascade:
+        // 1) Try Direct Post with requested privacy (Công khai)
+        // 2) If Sandbox/Unaudited blocks Public -> try Direct Post SELF_ONLY (keeps full title + hashtags + cover!)
+        // 3) If Direct Post blocked -> fall back to TikTok Inbox Draft (sends instant push notification to TikTok app!)
+        let preferredPrivacy = (!allowedPrivacies.isEmpty && !allowedPrivacies.contains(privacyLevel))
+            ? (allowedPrivacies.contains("PUBLIC_TO_EVERYONE") ? "PUBLIC_TO_EVERYONE" : (allowedPrivacies.first ?? privacyLevel))
+            : privacyLevel
+
         var uploadInfo: (uploadURL: URL, publishID: String)
-        var postedMode = "Công khai"
+        var postedMode = preferredPrivacy == "PUBLIC_TO_EVERYONE" ? "Đã đăng Công khai" : "Đã đăng (\(preferredPrivacy))"
         do {
             uploadInfo = try await initUpload(
                 endpoint: "https://open.tiktokapis.com/v2/post/publish/video/init/",
                 includePostInfo: true,
-                privacy: privacyLevel
+                privacy: preferredPrivacy
             )
         } catch {
             let msg = error.localizedDescription.lowercased()
-            if msg.contains("unaudited") || msg.contains("private") || msg.contains("scope") {
-                uploadInfo = try await initUpload(
-                    endpoint: "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/",
-                    includePostInfo: false,
-                    privacy: "SELF_ONLY"
-                )
-                postedMode = "Hộp thư nháp TikTok (chờ duyệt Public)"
+            if msg.contains("unaudited") || msg.contains("privacy") || msg.contains("private") || msg.contains("scope") {
+                do {
+                    uploadInfo = try await initUpload(
+                        endpoint: "https://open.tiktokapis.com/v2/post/publish/video/init/",
+                        includePostInfo: true,
+                        privacy: "SELF_ONLY"
+                    )
+                    postedMode = "Đã đăng TikTok (Riêng tư Sandbox — mở TikTok đổi Công khai)"
+                } catch {
+                    uploadInfo = try await initUpload(
+                        endpoint: "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/",
+                        includePostInfo: false,
+                        privacy: "SELF_ONLY"
+                    )
+                    postedMode = "Đã gửi vào Hộp thư TikTok (mở thông báo TikTok bấm Đăng)"
+                }
             } else {
                 throw error
             }
         }
 
-        // Stream chunks directly from disk (ultra-low RAM!)
+        // Step 4: Stream chunks directly from disk with live progress & automatic 1x retry per chunk
         let handle = try FileHandle(forReadingFrom: videoURL)
         defer { try? handle.close() }
 
         for chunkIdx in 0..<totalChunks {
             let offset = Int64(chunkIdx) * chunkSize
-            let remaining = fileSize - offset
-            let len = Int(min(chunkSize, remaining))
+            let isLast = (chunkIdx == totalChunks - 1)
+            let len = Int(isLast ? (fileSize - offset) : chunkSize)
             try handle.seek(toOffset: UInt64(offset))
             guard let chunkData = try handle.read(upToCount: len), !chunkData.isEmpty else { break }
 
-            let endByte = offset + Int64(chunkData.count) - 1
-            var putReq = URLRequest(url: uploadInfo.uploadURL)
-            putReq.httpMethod = "PUT"
-            putReq.timeoutInterval = 600
-            putReq.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
-            putReq.setValue("\(chunkData.count)", forHTTPHeaderField: "Content-Length")
-            putReq.setValue("bytes \(offset)-\(endByte)/\(fileSize)", forHTTPHeaderField: "Content-Range")
-            putReq.httpBody = chunkData
+            let pct = Int(Double(chunkIdx + 1) / Double(totalChunks) * 100.0)
+            onStatus?("Đang tải video lên TikTok (\(pct)% — phần \(chunkIdx + 1)/\(totalChunks))...")
 
-            let (_, putResp) = try await URLSession.shared.data(for: putReq)
-            let putCode = (putResp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200...299).contains(putCode) else {
-                throw NSError(domain: "TikTok", code: putCode, userInfo: [NSLocalizedDescriptionKey: "Lỗi tải phần \(chunkIdx + 1)/\(totalChunks) lên TikTok (HTTP \(putCode))."])
+            let endByte = offset + Int64(chunkData.count) - 1
+            var uploadedOK = false
+            var lastCode = 0
+            for attempt in 0..<2 {
+                var putReq = URLRequest(url: uploadInfo.uploadURL)
+                putReq.httpMethod = "PUT"
+                putReq.timeoutInterval = 600
+                putReq.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+                putReq.setValue("\(chunkData.count)", forHTTPHeaderField: "Content-Length")
+                putReq.setValue("bytes \(offset)-\(endByte)/\(fileSize)", forHTTPHeaderField: "Content-Range")
+                putReq.httpBody = chunkData
+
+                let (_, putResp) = try await URLSession.shared.data(for: putReq)
+                lastCode = (putResp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200...299).contains(lastCode) {
+                    uploadedOK = true
+                    break
+                }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                }
+            }
+            guard uploadedOK else {
+                throw NSError(domain: "TikTok", code: lastCode, userInfo: [NSLocalizedDescriptionKey: "Lỗi tải phần \(chunkIdx + 1)/\(totalChunks) lên TikTok (HTTP \(lastCode))."])
+            }
+        }
+
+        // Step 5: Poll TikTok Publish Status briefly to confirm completion
+        if !uploadInfo.publishID.isEmpty,
+           let statusURL = URL(string: "https://open.tiktokapis.com/v2/post/publish/status/fetch/") {
+            onStatus?("TikTok đang xử lý & xuất bản video...")
+            for _ in 0..<6 {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                var sReq = URLRequest(url: statusURL)
+                sReq.httpMethod = "POST"
+                sReq.timeoutInterval = 15
+                sReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                sReq.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                sReq.httpBody = try? JSONSerialization.data(withJSONObject: ["publish_id": uploadInfo.publishID])
+                if let (sData, _) = try? await URLSession.shared.data(for: sReq),
+                   let sJSON = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
+                   let dObj = sJSON["data"] as? [String: Any],
+                   let st = dObj["status"] as? String {
+                    if st == "PUBLISH_COMPLETE" || st == "SEND_TO_USER_INBOX" {
+                        break
+                    } else if st == "FAILED" {
+                        let failReason = (dObj["fail_reason"] as? String) ?? "unknown"
+                        throw NSError(domain: "TikTok", code: 500, userInfo: [NSLocalizedDescriptionKey: "TikTok từ chối xuất bản: \(failReason)"])
+                    }
+                }
             }
         }
 

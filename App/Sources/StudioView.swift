@@ -328,12 +328,19 @@ struct StudioView: View {
                     // Success Result Card
                     if let _ = engine.lastOutputURL, engine.stage == .completed {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack {
+                            HStack(alignment: .top) {
                                 Image(systemName: "checkmark.seal.fill")
                                     .foregroundColor(.green)
-                                Text("Xong rồi! Đã lưu vào Trên iPhone → Cua Vietsub")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.green)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Xong rồi! Đã lưu vào Trên iPhone → Cua Vietsub")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundColor(.green)
+                                    if !engine.statusDetail.isEmpty {
+                                        Text(engine.statusDetail)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
                             }
                             HStack(spacing: 10) {
                                 Button {

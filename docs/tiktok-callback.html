@@ -1,11 +1,21 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Cua Vietsub</title></head>
-<body style="background:#0b0f14;color:#fff;font-family:-apple-system,sans-serif;text-align:center;padding:56px 20px;">
-  <h2>Đang quay lại Cua Vietsub...</h2>
-  <a id="b" href="#" style="display:inline-block;margin-top:16px;padding:12px 24px;background:#fe2c55;color:#fff;border-radius:12px;text-decoration:none;font-weight:700;">Mở Cua Vietsub</a>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kết nối TikTok — Cua Vietsub</title>
+</head>
+<body style="background:#0b0f14;color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:56px 20px;">
+  <h2 style="margin-bottom:10px;">Đang quay lại Cua Vietsub...</h2>
+  <p style="color:#9ca3af;font-size:14px;">Nếu ứng dụng chưa tự mở, hãy bấm nút bên dưới.</p>
+  <a id="openBtn" href="#" style="display:inline-block;margin-top:18px;padding:13px 26px;background:#fe2c55;color:#ffffff;border-radius:12px;text-decoration:none;font-weight:700;">Mở Cua Vietsub</a>
   <script>
-    var t = "cuavietsub://tiktok/callback" + window.location.search;
-    document.getElementById("b").href = t;
-    window.location.replace(t);
+    (function() {
+      var target = "cuavietsub://tiktok/callback" + window.location.search;
+      var btn = document.getElementById("openBtn");
+      if (btn) btn.href = target;
+      window.location.replace(target);
+    })();
   </script>
-</body></html>
+</body>
+</html>
