@@ -134,6 +134,7 @@ final class VideoProcessingEngine: ObservableObject {
                             self.progress = baseProgress * 0.94 + chunkWeight * (0.28 + frac * 0.14)
                         }
                     }
+                    translated = Self.splitLongTranslatedSegments(translated)
 
                     try Task.checkCancellation()
 
@@ -257,9 +258,10 @@ final class VideoProcessingEngine: ObservableObject {
 
             // Vision regionOfInterest uses bottom-left origin (0,0 = bottom-left, 1,1 = top-right)
             // Our subtitle bar is at topRatio (from top) with heightRatio -> bottomY = 1 - (topRatio + heightRatio)
-            let roiY = max(0.0, 1.0 - (blurTopRatio + blurHeightRatio) - 0.02)
-            let roiH = min(1.0 - roiY, blurHeightRatio + 0.04)
-            let roi = CGRect(x: 0.05, y: roiY, width: 0.90, height: roiH)
+            // Strictly scan ONLY the bottom subtitle strip so UI/chat popups above never pollute subtitles
+            let roiY = max(0.0, 1.0 - (blurTopRatio + blurHeightRatio))
+            let roiH = min(1.0 - roiY, blurHeightRatio + 0.01)
+            let roi = CGRect(x: 0.08, y: roiY, width: 0.84, height: roiH)
 
             let langs: [String]
             if sourceLang.hasPrefix("zh") {
@@ -272,7 +274,7 @@ final class VideoProcessingEngine: ObservableObject {
                 langs = ["en-US", "zh-Hans"]
             }
 
-            let sampleInterval = 0.50 // 2 samples/sec -> catches every single subtitle line cleanly!
+            let sampleInterval = 0.35 // ~3 samples/sec -> catches fast subtitle transitions accurately!
             var nextSampleTime = chunkStart
             var rawHits: [(time: Double, text: String)] = []
 
@@ -351,17 +353,25 @@ final class VideoProcessingEngine: ObservableObject {
             vietnameseText: ""
         ))
 
-        // Group very short rapid lines (< 2.0s) into natural 2.5-4.5s sentences so dubbing flows smoothly!
+        // Keep each on-screen subtitle line short & 1-to-1 timed!
+        // Only merge tiny orphan fragments (<= 4 chars) so subtitles never turn into long paragraphs.
         var grouped: [SubtitleSegment] = []
         for seg in segments {
             if let last = grouped.last,
-               (seg.start - last.end) <= 0.45,
-               (seg.end - last.start) <= 4.2,
-               (last.sourceText.count + seg.sourceText.count) <= 28 {
+               last.sourceText.count <= 4,
+               (seg.start - last.end) <= 0.30,
+               (seg.end - last.start) <= 2.0,
+               (last.sourceText.count + seg.sourceText.count) <= 12 {
                 grouped[grouped.count - 1].end = seg.end
                 grouped[grouped.count - 1].sourceText += "，" + seg.sourceText
             } else {
                 grouped.append(seg)
+            }
+        }
+        // Guarantee strictly non-overlapping timestamps between consecutive subtitles
+        for i in 0..<(max(0, grouped.count - 1)) {
+            if grouped[i].end > grouped[i + 1].start - 0.04 {
+                grouped[i].end = max(grouped[i].start + 0.35, grouped[i + 1].start - 0.04)
             }
         }
         return grouped
@@ -584,6 +594,54 @@ final class VideoProcessingEngine: ObservableObject {
         return output
     }
 
+    /// Splits any overly long translated Vietnamese line (> 62 chars & >= 2.1s) into 2 crisp timed lines
+    /// so subtitles stay short on screen and voice dubbing stays tightly synced!
+    nonisolated private static func splitLongTranslatedSegments(_ segments: [SubtitleSegment]) -> [SubtitleSegment] {
+        var result: [SubtitleSegment] = []
+        for seg in segments {
+            let clean = seg.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dur = seg.end - seg.start
+            if clean.count > 62 && dur >= 2.1 {
+                let words = clean.split(separator: " ").map(String.init)
+                if words.count >= 8 {
+                    let midTarget = clean.count / 2
+                    var bestSplitIdx = words.count / 2
+                    var bestDist = Int.max
+                    var running = 0
+                    for idx in 2..<(words.count - 2) {
+                        running += words[idx - 1].count + 1
+                        let prevWord = words[idx - 1]
+                        let isPunct = prevWord.hasSuffix(",") || prevWord.hasSuffix(".") || prevWord.hasSuffix("!") || prevWord.hasSuffix("?") || prevWord.hasSuffix(";")
+                        let dist = abs(running - midTarget) - (isPunct ? 18 : 0)
+                        if dist < bestDist {
+                            bestDist = dist
+                            bestSplitIdx = idx
+                        }
+                    }
+                    let part1 = words[0..<bestSplitIdx].joined(separator: " ")
+                    let part2 = words[bestSplitIdx...].joined(separator: " ")
+                    let ratio = Double(part1.count) / Double(max(1, part1.count + part2.count))
+                    let splitTime = seg.start + dur * min(0.72, max(0.28, ratio))
+                    result.append(SubtitleSegment(
+                        start: seg.start,
+                        end: max(seg.start + 0.5, splitTime - 0.04),
+                        sourceText: seg.sourceText,
+                        vietnameseText: part1
+                    ))
+                    result.append(SubtitleSegment(
+                        start: splitTime,
+                        end: max(splitTime + 0.5, seg.end),
+                        sourceText: "",
+                        vietnameseText: part2
+                    ))
+                    continue
+                }
+            }
+            result.append(seg)
+        }
+        return result
+    }
+
     nonisolated private static func translateBatchFree(lines: [String]) async -> [String] {
         // Pack 15 lines in 1 single request using a clean separator -> 15x faster!
         let joined = lines.joined(separator: "\n")
@@ -685,13 +743,20 @@ final class VideoProcessingEngine: ObservableObject {
 
         await withTaskGroup(of: (Int, String?).self) { group in
             var nextIdx = 0
+            func slotWindow(for idx: Int) -> Double {
+                let seg = segments[idx]
+                let nextStart = (idx + 1 < segments.count) ? segments[idx + 1].start : (seg.end + 0.4)
+                return max(0.75, min(seg.end - seg.start + 0.25, nextStart - seg.start - 0.04))
+            }
+
             while nextIdx < min(maxConcurrent, segments.count) {
                 let i = nextIdx
                 nextIdx += 1
                 let text = segments[i].vietnameseText
+                let slot = slotWindow(for: i)
                 let outURL = chunkDir.appendingPathComponent("tts_\(i).caf")
                 group.addTask {
-                    let ok = await Self.synthesizeOne(text: text, outputURL: outURL, rate: rate, voiceIdentifier: voiceIdentifier)
+                    let ok = await Self.synthesizeOne(text: text, outputURL: outURL, baseRate: rate, slotDuration: slot, voiceIdentifier: voiceIdentifier)
                     return (i, ok ? outURL.lastPathComponent : nil)
                 }
             }
@@ -703,9 +768,10 @@ final class VideoProcessingEngine: ObservableObject {
                     let j = nextIdx
                     nextIdx += 1
                     let text = segments[j].vietnameseText
+                    let slot = slotWindow(for: j)
                     let outURL = chunkDir.appendingPathComponent("tts_\(j).caf")
                     group.addTask {
-                        let ok = await Self.synthesizeOne(text: text, outputURL: outURL, rate: rate, voiceIdentifier: voiceIdentifier)
+                        let ok = await Self.synthesizeOne(text: text, outputURL: outURL, baseRate: rate, slotDuration: slot, voiceIdentifier: voiceIdentifier)
                         return (j, ok ? outURL.lastPathComponent : nil)
                     }
                 }
@@ -714,9 +780,18 @@ final class VideoProcessingEngine: ObservableObject {
         return output
     }
 
-    nonisolated private static func synthesizeOne(text: String, outputURL: URL, rate: Float, voiceIdentifier: String) async -> Bool {
+    nonisolated private static func synthesizeOne(text: String, outputURL: URL, baseRate: Float, slotDuration: Double, voiceIdentifier: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+
+        // Auto-adaptive TTS rate: briskly speeds up only when a line has many words for its time window
+        let wordCount = max(1, trimmed.split(separator: " ").count)
+        let neededWps = Double(wordCount) / max(0.7, slotDuration)
+        var adaptiveRate = baseRate
+        if neededWps > 3.6 {
+            let extra = Float(min(0.10, (neededWps - 3.6) * 0.022))
+            adaptiveRate = min(0.63, baseRate + extra)
+        }
 
         return await withCheckedContinuation { cont in
             let synth = AVSpeechSynthesizer()
@@ -726,8 +801,8 @@ final class VideoProcessingEngine: ObservableObject {
             } else {
                 utterance.voice = AVSpeechSynthesisVoice(language: "vi-VN")
             }
-            utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
-            utterance.pitchMultiplier = 1.04
+            utterance.rate = min(max(adaptiveRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+            utterance.pitchMultiplier = 1.03
 
             let lock = NSLock()
             var audioFile: AVAudioFile?
@@ -815,6 +890,9 @@ final class VideoProcessingEngine: ObservableObject {
 
         if !segments.isEmpty,
            let dubTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            // Strict monotonic cursor prevents insertTimeRange from splitting/pushing prior audio!
+            var dubCursor: Double = 0.0
+
             for (idx, seg) in segments.enumerated() {
                 guard let fname = seg.audioFileName else { continue }
                 let clipURL = chunkDir.appendingPathComponent(fname)
@@ -824,16 +902,28 @@ final class VideoProcessingEngine: ObservableObject {
                 let clipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
                 guard clipDur > 0.05 else { continue }
 
-                let nextStart = (idx + 1 < segments.count) ? segments[idx + 1].start : chunkDuration
-                let maxSlot = max(0.55, min(seg.end - seg.start + 0.35, nextStart - seg.start - 0.05))
-                let insertAt = CMTime(seconds: max(0, seg.start), preferredTimescale: 600)
-                let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: clipDur, preferredTimescale: 600))
+                let slotStart = max(seg.start, dubCursor + 0.02)
+                if slotStart >= chunkDuration - 0.15 { break }
+
+                let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
+                let maxAllowedDur = max(0.32, min(chunkDuration - slotStart, nextStart - slotStart - 0.03))
+                if maxAllowedDur <= 0.15 { continue }
+
+                let insertAt = CMTime(seconds: slotStart, preferredTimescale: 600)
 
                 do {
-                    try dubTrack.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
-                    if clipDur > maxSlot {
-                        let targetDur = CMTime(seconds: max(clipDur / 1.48, maxSlot), preferredTimescale: 600)
+                    if clipDur <= maxAllowedDur {
+                        let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: clipDur, preferredTimescale: 600))
+                        try dubTrack.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
+                        dubCursor = slotStart + clipDur
+                    } else {
+                        // Fit cleanly inside maxAllowedDur (up to 1.38x speed, hard-clamped so it NEVER overflows!)
+                        let maxReadableSrc = min(clipDur, maxAllowedDur * 1.38)
+                        let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxReadableSrc, preferredTimescale: 600))
+                        try dubTrack.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
+                        let targetDur = CMTime(seconds: maxAllowedDur, preferredTimescale: 600)
                         dubTrack.scaleTimeRange(CMTimeRange(start: insertAt, duration: srcRange.duration), toDuration: targetDur)
+                        dubCursor = slotStart + maxAllowedDur
                     }
                 } catch {}
             }
@@ -912,6 +1002,7 @@ final class VideoProcessingEngine: ObservableObject {
         exporter.outputURL = outputURL
         exporter.outputFileType = .mp4
         exporter.shouldOptimizeForNetworkUse = true
+        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: chunkDuration, preferredTimescale: 600))
         exporter.videoComposition = videoComp
         exporter.audioMix = audioMix
 
@@ -1041,10 +1132,10 @@ final class VideoProcessingEngine: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        let fontSize = max(19, size.height * 0.042)
-        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: .heavy)
-        let italicDesc = baseFont.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic])
-        let font = italicDesc.map { UIFont(descriptor: $0, size: fontSize) } ?? baseFont
+        let boxW = size.width * 0.78
+        let boxH = size.height * heightRatio
+        let boxX = size.width * 0.11
+        let boxY = size.height * topRatio
 
         let img = renderer.image { _ in
             let para = NSMutableParagraphStyle()
@@ -1056,28 +1147,37 @@ final class VideoProcessingEngine: ObservableObject {
             shadow.shadowOffset = CGSize(width: 1.8, height: 1.8)
             shadow.shadowBlurRadius = 2.5
 
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: UIColor.white,
-                .strokeColor: UIColor.black,
-                .strokeWidth: -5.5,
-                .paragraphStyle: para,
-                .shadow: shadow
-            ]
-
-            let boxW = size.width * 0.78
-            let boxH = size.height * heightRatio
-            let boxX = size.width * 0.11
-            let boxY = size.height * topRatio
             let nsStr = NSString(string: text)
-            let measured = nsStr.boundingRect(
-                with: CGSize(width: boxW, height: boxH),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attrs,
-                context: nil
-            )
+            var fontSize = max(18, size.height * 0.041)
+            var finalAttrs: [NSAttributedString.Key: Any] = [:]
+            var measured = CGRect.zero
+
+            for _ in 0..<4 {
+                let baseFont = UIFont.systemFont(ofSize: fontSize, weight: .heavy)
+                let italicDesc = baseFont.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic])
+                let font = italicDesc.map { UIFont(descriptor: $0, size: fontSize) } ?? baseFont
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: UIColor.white,
+                    .strokeColor: UIColor.black,
+                    .strokeWidth: -5.2,
+                    .paragraphStyle: para,
+                    .shadow: shadow
+                ]
+                let rect = nsStr.boundingRect(
+                    with: CGSize(width: boxW, height: boxH * 2.0),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: attrs,
+                    context: nil
+                )
+                finalAttrs = attrs
+                measured = rect
+                if rect.height <= boxH * 0.96 || fontSize <= 14 { break }
+                fontSize *= 0.88
+            }
+
             let drawY = boxY + max(0, (boxH - measured.height) / 2.0)
-            nsStr.draw(in: CGRect(x: boxX, y: drawY, width: boxW, height: boxH), withAttributes: attrs)
+            nsStr.draw(in: CGRect(x: boxX, y: drawY, width: boxW, height: boxH), withAttributes: finalAttrs)
         }
         return CIImage(image: img) ?? CIImage.empty()
     }
