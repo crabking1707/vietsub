@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import SwiftUI
 import PhotosUI
 import AVFoundation
@@ -90,5 +91,59 @@ enum ThumbnailHelper {
             }
             return nil
         }.value
+    }
+}
+
+struct VideoDocumentPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    var onError: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .audiovisualContent, .item]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        let onError: (String) -> Void
+
+        init(onPick: @escaping (URL) -> Void, onError: @escaping (String) -> Void) {
+            self.onPick = onPick
+            self.onError = onError
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let picked = urls.first else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let accessed = picked.startAccessingSecurityScopedResource()
+                defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+
+                let fm = FileManager.default
+                let tempDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    .appendingPathComponent("Tạm", isDirectory: true)
+                try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+                let ext = picked.pathExtension.isEmpty ? "mp4" : picked.pathExtension
+                let safeBase = picked.deletingPathExtension().lastPathComponent
+                let dest = tempDir.appendingPathComponent("input_\(UUID().uuidString.prefix(6))_\(safeBase).\(ext)")
+                do {
+                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                    try fm.copyItem(at: picked, to: dest)
+                    DispatchQueue.main.async { self.onPick(dest) }
+                } catch {
+                    DispatchQueue.main.async { self.onError("Không thể đọc tệp video: \(error.localizedDescription)") }
+                }
+            }
+        }
     }
 }

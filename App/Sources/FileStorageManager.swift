@@ -8,6 +8,7 @@ final class FileStorageManager: ObservableObject {
     static let shared = FileStorageManager()
 
     @Published var completedVideos: [SavedMediaItem] = []
+    @Published var downloadedVideos: [SavedMediaItem] = []
     @Published var subtitleFiles: [SavedMediaItem] = []
     @Published var totalUsedBytes: Int64 = 0
     @Published var tempCacheBytes: Int64 = 0
@@ -47,16 +48,19 @@ final class FileStorageManager: ObservableObject {
     func refresh() {
         ensureFoldersExist()
         let compURL = completedFolderURL
+        let dlURL = douyinFolderURL
         let subURL = subtitlesFolderURL
         let tmpURL = tempFolderURL
         Task.detached(priority: .userInitiated) {
             let videos = Self.scanFolder(compURL, folder: .completed)
+            let downloads = Self.scanFolder(dlURL, folder: .downloaded)
             let subs = Self.scanFolder(subURL, folder: .subtitles)
             let tempBytes = Self.folderSize(tmpURL)
-            let totalBytes = videos.reduce(0) { $0 + $1.sizeBytes } + subs.reduce(0) { $0 + $1.sizeBytes } + tempBytes
+            let totalBytes = videos.reduce(0) { $0 + $1.sizeBytes } + downloads.reduce(0) { $0 + $1.sizeBytes } + subs.reduce(0) { $0 + $1.sizeBytes } + tempBytes
 
             await MainActor.run {
                 self.completedVideos = videos
+                self.downloadedVideos = downloads
                 self.subtitleFiles = subs
                 self.tempCacheBytes = tempBytes
                 self.totalUsedBytes = totalBytes
@@ -79,7 +83,7 @@ final class FileStorageManager: ObservableObject {
             let size = Int64(values?.fileSize ?? 0)
             let date = values?.creationDate ?? Date()
             var duration: Double = 0
-            if folder == .completed {
+            if folder == .completed || folder == .downloaded {
                 let asset = AVURLAsset(url: url)
                 let cm = asset.duration
                 if cm.isNumeric && cm.seconds.isFinite {

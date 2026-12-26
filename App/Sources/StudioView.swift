@@ -13,6 +13,11 @@ struct StudioView: View {
     @State private var videoSizeText = ""
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
+    @State private var showDownloadedPicker = false
+    @State private var isDropTargeted = false
+    @State private var showThumbPreview = false
+    @State private var previewThumbImage: UIImage?
+    @State private var isGeneratingPreviewThumb = false
     @State private var showPlayer = false
     @State private var showShare = false
 
@@ -42,10 +47,13 @@ struct StudioView: View {
                     // Unified Preview & Drop Card (16:9 Real Thumbnail + Live Watermark & Blur Bar!)
                     ZStack {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .fill(Color(UIColor.secondarySystemBackground))
+                            .fill(isDropTargeted ? Color.cyan.opacity(0.14) : Color(UIColor.secondarySystemBackground))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .stroke(selectedVideoURL != nil ? Color.cyan.opacity(0.65) : Color.gray.opacity(0.25), lineWidth: 1.5)
+                                    .stroke(
+                                        isDropTargeted ? Color.cyan : (selectedVideoURL != nil ? Color.cyan.opacity(0.65) : Color.gray.opacity(0.25)),
+                                        style: StrokeStyle(lineWidth: isDropTargeted ? 3 : 1.5, dash: isDropTargeted ? [8, 6] : [])
+                                    )
                             )
 
                         if let thumb = videoThumbnail {
@@ -63,7 +71,7 @@ struct StudioView: View {
                                     .foregroundColor(.cyan)
                                 Text("Chọn video để tự động làm hết")
                                     .font(.headline)
-                                Text("Hỗ trợ mượt video dài 1 – 2+ tiếng")
+                                Text(isDropTargeted ? "Thả video vào đây ngay!" : "Kéo thả video vào đây hoặc chọn bên dưới")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -71,6 +79,9 @@ struct StudioView: View {
                         }
                     }
                     .frame(height: 196)
+                    .onDrop(of: [UTType.movie, UTType.video, UTType.mpeg4Movie, UTType.quickTimeMovie, UTType.fileURL, UTType.item], isTargeted: $isDropTargeted) { providers in
+                        handleDroppedProviders(providers)
+                    }
 
                     // Selected Video Info Pill
                     if let url = selectedVideoURL {
@@ -102,12 +113,12 @@ struct StudioView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
 
-                    // Two Crisp Pick Buttons
-                    HStack(spacing: 12) {
+                    // Three Crisp Pick Buttons: Từ Ảnh | Từ Tệp | Đã Tải
+                    HStack(spacing: 10) {
                         Button {
                             showPhotoPicker = true
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Image(systemName: "photo.on.rectangle.angled")
                                 Text("Từ Ảnh")
                                     .fontWeight(.semibold)
@@ -124,7 +135,7 @@ struct StudioView: View {
                         Button {
                             showFileImporter = true
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Image(systemName: "folder.fill")
                                 Text("Từ Tệp")
                                     .fontWeight(.semibold)
@@ -134,6 +145,24 @@ struct StudioView: View {
                             .padding(.vertical, 13)
                             .background(Color.purple.opacity(0.20))
                             .foregroundColor(.purple)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .disabled(engine.isProcessing)
+
+                        Button {
+                            storage.refresh()
+                            showDownloadedPicker = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                Text("Đã Tải")
+                                    .fontWeight(.semibold)
+                            }
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Color.green.opacity(0.18))
+                            .foregroundColor(.green)
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .disabled(engine.isProcessing)
@@ -152,6 +181,7 @@ struct StudioView: View {
                                 Picker("Kiểu ảnh bìa", selection: $settings.thumbnailStyle) {
                                     Text("Đỏ Hồng").tag(ThumbnailStyle.crimsonPink.rawValue)
                                     Text("Xanh Ngọc").tag(ThumbnailStyle.neonEmerald.rawValue)
+                                    Text("Vàng Lửa").tag(ThumbnailStyle.goldenFlame.rawValue)
                                 }
                                 .pickerStyle(.menu)
                                 .font(.caption.weight(.semibold))
@@ -175,10 +205,34 @@ struct StudioView: View {
                             let epPreview = settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines)
                             let namePreview = settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tự tạo theo nội dung video" : settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                             let brandPreview = settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cua vietsub" : settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Text("Mẫu: Tập \(epPreview) | \(namePreview) | \(brandPreview)")
-                                .font(.caption2)
-                                .foregroundColor(.cyan)
-                                .lineLimit(1)
+                            HStack(spacing: 8) {
+                                Text("Mẫu: Tập \(epPreview) | \(namePreview) | \(brandPreview)")
+                                    .font(.caption2)
+                                    .foregroundColor(.cyan)
+                                    .lineLimit(1)
+                                Spacer()
+                                if selectedVideoURL != nil {
+                                    Button {
+                                        generateLiveThumbnailPreview()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if isGeneratingPreviewThumb {
+                                                ProgressView().scaleEffect(0.7)
+                                            } else {
+                                                Image(systemName: "eye.fill")
+                                            }
+                                            Text("Xem bìa")
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(Color.cyan.opacity(0.18))
+                                        .foregroundColor(.cyan)
+                                        .clipShape(Capsule())
+                                    }
+                                    .disabled(isGeneratingPreviewThumb)
+                                }
+                            }
                         }
                         .padding(12)
                         .background(Color(UIColor.secondarySystemBackground))
@@ -328,10 +382,42 @@ struct StudioView: View {
                     onError: { msg in engine.errorMessage = msg }
                 )
             }
-            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie]) { result in
-                if case .success(let url) = result {
-                    copyFileToTemp(url: url)
+            .sheet(isPresented: $showFileImporter) {
+                VideoDocumentPicker(
+                    onPick: { url in handlePickedVideo(url) },
+                    onError: { msg in engine.errorMessage = msg }
+                )
+            }
+            .sheet(isPresented: $showDownloadedPicker) {
+                downloadedVideoPickerSheet
+            }
+            .sheet(isPresented: $showThumbPreview) {
+                NavigationView {
+                    VStack(spacing: 16) {
+                        if let img = previewThumbImage {
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .shadow(radius: 10)
+                            Text("Ảnh bìa YouTube 1280×720 sẽ tự động tạo & đăng kèm video")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            ProgressView("Đang dựng ảnh bìa...")
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+                    .navigationTitle("Xem trước Thumbnail")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button("Đóng") { showThumbPreview = false }
+                        }
+                    }
                 }
+                .navigationViewStyle(.stack)
             }
             .sheet(isPresented: $showPlayer) {
                 if let outURL = engine.lastOutputURL {
@@ -431,6 +517,133 @@ struct StudioView: View {
                 self.videoThumbnail = thumb
                 self.videoDurationText = durStr
                 self.videoSizeText = sizeStr
+            }
+        }
+    }
+
+    private var downloadedVideoPickerSheet: some View {
+        NavigationView {
+            Group {
+                if storage.downloadedVideos.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 46))
+                            .foregroundColor(.secondary)
+                        Text("Chưa có video nào trong mục Đã Tải")
+                            .font(.headline)
+                        Text("Vào tab Douyin để tìm và tải video (hoặc ghép nhiều tập), video sẽ hiện ngay ở đây.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                } else {
+                    List {
+                        ForEach(storage.downloadedVideos) { item in
+                            Button {
+                                showDownloadedPicker = false
+                                handlePickedVideo(item.url)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "film.fill")
+                                        .font(.title3)
+                                        .foregroundColor(.green)
+                                        .frame(width: 36, height: 36)
+                                        .background(Color.green.opacity(0.16))
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(2)
+                                        Text("\(item.formattedDuration) • \(item.formattedSize)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Video Đã Tải (\(storage.downloadedVideos.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { showDownloadedPicker = false }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        let videoTypes = [UTType.movie.identifier, UTType.mpeg4Movie.identifier, UTType.quickTimeMovie.identifier, UTType.video.identifier]
+        for typeId in videoTypes where provider.hasItemConformingToTypeIdentifier(typeId) {
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, error in
+                if let error {
+                    DispatchQueue.main.async { self.engine.errorMessage = "Lỗi thả video: \(error.localizedDescription)" }
+                    return
+                }
+                guard let url else { return }
+                let dest = FileStorageManager.shared.tempFolderURL
+                    .appendingPathComponent("drop_\(UUID().uuidString.prefix(6))_\(url.lastPathComponent)")
+                do {
+                    if FileManager.default.fileExists(atPath: dest.path) { try FileManager.default.removeItem(at: dest) }
+                    try FileManager.default.copyItem(at: url, to: dest)
+                    DispatchQueue.main.async { self.handlePickedVideo(dest) }
+                } catch {
+                    DispatchQueue.main.async { self.engine.errorMessage = "Không thể lưu video thả vào: \(error.localizedDescription)" }
+                }
+            }
+            return true
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    DispatchQueue.main.async { self.copyFileToTemp(url: url) }
+                } else if let url = item as? URL {
+                    DispatchQueue.main.async { self.copyFileToTemp(url: url) }
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    private func generateLiveThumbnailPreview() {
+        guard let url = selectedVideoURL else { return }
+        isGeneratingPreviewThumb = true
+        let ep = settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : settings.youtubeEpisode
+        let title = settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? YouTubeManager.inferSmartSeriesTitle(segments: [], fallbackBaseName: url.deletingPathExtension().lastPathComponent)
+            : settings.youtubeSeriesTitle
+        let brand = settings.watermarkText.isEmpty ? "Cua vietsub" : settings.watermarkText
+        let style = settings.thumbnailStyle
+
+        Task {
+            let outURL = FileStorageManager.shared.tempFolderURL.appendingPathComponent("preview_thumb_\(Int(Date().timeIntervalSince1970)).jpg")
+            let thumbURL = await YouTubeManager.generateThumbnail(
+                videoURL: url,
+                headline: "Tập \(ep) | \(title) | \(brand)",
+                episodeText: ep,
+                badgeText: brand,
+                styleRaw: style,
+                outputURL: outURL
+            )
+            let img = thumbURL.flatMap { UIImage(contentsOfFile: $0.path) }
+            await MainActor.run {
+                self.isGeneratingPreviewThumb = false
+                if let img {
+                    self.previewThumbImage = img
+                    self.showThumbPreview = true
+                }
             }
         }
     }

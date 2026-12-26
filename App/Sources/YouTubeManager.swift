@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import CoreImage
 import AVFoundation
 import AuthenticationServices
 import CryptoKit
@@ -270,8 +271,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         }
 
         if coreTitle.isEmpty {
-            let firstHook = segments.first(where: { $0.vietnameseText.count >= 12 })?.vietnameseText ?? fallbackBaseName
-            coreTitle = String(firstHook.prefix(48)).capitalized
+            coreTitle = Self.inferSmartSeriesTitle(segments: segments, fallbackBaseName: fallbackBaseName)
         }
         if descSummary.isEmpty {
             descSummary = segments.prefix(6).map(\.vietnameseText).joined(separator: " ")
@@ -351,7 +351,52 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         return (core.uppercased(), brand.uppercased())
     }
 
-    // MARK: - Auto 1280x720 Cinematic YouTube Thumbnail Generator (2 Viral Styles)
+    // MARK: - Smart Series Title Synthesizer (Works even WITHOUT Gemini API Key!)
+    nonisolated static func inferSmartSeriesTitle(segments: [SubtitleSegment], fallbackBaseName: String) -> String {
+        let joined = segments.prefix(60).map(\.vietnameseText).joined(separator: " ").lowercased()
+        let lowerFile = fallbackBaseName.lowercased()
+        let haystack = joined + " " + lowerFile
+
+        // Detect iconic themes & characters to craft a punchy viral Vietnamese series title
+        let hasHanBeta = haystack.contains("hàn beta") || haystack.contains("han beita") || haystack.contains("hàn bái") || haystack.contains("韩贝塔")
+        let hasKyTucXa = haystack.contains("ký túc xá") || haystack.contains("宿舍")
+        let hasSinhTon = haystack.contains("sinh tồn") || haystack.contains("生存")
+        let hasQuaiDam = haystack.contains("quy tắc") || haystack.contains("quái đàm") || haystack.contains("phó bản") || haystack.contains("规则怪谈")
+        let hasSonHai = haystack.contains("sơn hải") || haystack.contains("huyền vũ") || haystack.contains("tứ tượng") || haystack.contains("山海经")
+        let hasMatThe = haystack.contains("mạt thế") || haystack.contains("tận thế") || haystack.contains("zombie") || haystack.contains("末世")
+        let hasHocDuong = haystack.contains("học sinh") || haystack.contains("học đường") || haystack.contains("lớp học") || haystack.contains("trường học") || haystack.contains("校园")
+        let hasTinhYeu = haystack.contains("tình yêu") || haystack.contains("yêu") || haystack.contains("hôn") || haystack.contains("bạn gái") || haystack.contains("恋爱")
+        let hasXuyenKhong = haystack.contains("xuyên không") || haystack.contains("trọng sinh") || haystack.contains("hệ thống") || haystack.contains("穿越") || haystack.contains("重生")
+        let hasTuTien = haystack.contains("tu tiên") || haystack.contains("cảnh giới") || haystack.contains("tông môn") || haystack.contains("linh khí") || haystack.contains("修仙")
+
+        if hasHanBeta && hasKyTucXa { return "Sinh Tồn Ký Túc Xá Cùng Hàn Beta" }
+        if hasHanBeta && hasQuaiDam { return "Phá Đảo Quy Tắc Quái Đàm Cùng Hàn Beta" }
+        if hasHanBeta { return "Hành Trình Sinh Tồn Đỉnh Cao Cùng Hàn Beta" }
+        if hasSonHai { return "Huyền Vũ Tứ Tượng - Khôi Phục Trật Tự Sơn Hải" }
+        if hasKyTucXa && (hasSinhTon || hasQuaiDam) { return "Sinh Tồn Ký Túc Xá - Phó Bản Quỷ Dị" }
+        if hasQuaiDam { return "Giải Mã Quy Tắc Quái Đàm - Sinh Tồn Phó Bản" }
+        if hasMatThe && hasXuyenKhong { return "Trọng Sinh Mạt Thế - Thức Tỉnh Hệ Thống Tối Cường" }
+        if hasMatThe { return "Sinh Tồn Mạt Thế - Đế Chế Kẻ Mạnh Nhất" }
+        if hasHocDuong && hasTinhYeu { return "Chuyện Tình Học Đường Ngọt Ngào Khó Đỡ" }
+        if hasHocDuong { return "Bá Chủ Học Đường - Màn Phản Công Cực Gắt" }
+        if hasTuTien { return "Phế Vật Nghịch Thiên - Đỉnh Cao Tu Tiên Giới" }
+        if hasXuyenKhong { return "Xuyên Không Thức Tỉnh Hệ Thống Vô Địch" }
+
+        // Clean fallback from filename if meaningful, otherwise best dramatic sentence
+        let cleanedFile = fallbackBaseName
+            .replacingOccurrences(of: #"input_[A-Za-z0-9]+_"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"Douyin_Ghep_\d+_Tap_\d+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"Video_\d+_\d+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if cleanedFile.count >= 6 && !cleanedFile.allSatisfy({ $0.isNumber || $0 == " " }) {
+            return String(cleanedFile.prefix(44)).capitalized
+        }
+        return "Siêu Phẩm Hoạt Hình Trung Quốc Cực Cuốn"
+    }
+
+    // MARK: - Pro 1280x720 Cinematic YouTube Thumbnail Generator (Best-Frame + Color-Pop + Double-Pass Typography)
     nonisolated static func generateThumbnail(
         videoURL: URL,
         headline: String,
@@ -361,21 +406,41 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         outputURL: URL
     ) async -> URL? {
         let asset = AVURLAsset(url: videoURL)
-        let dur = (try? await asset.load(.duration).seconds) ?? 10.0
-        let grabSec = min(max(1.5, dur * 0.24), max(1.5, dur - 1.0))
+        let dur = max(2.0, (try? await asset.load(.duration).seconds) ?? 10.0)
 
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 1280, height: 720)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
 
-        guard let cgImg = try? gen.copyCGImage(at: CMTime(seconds: grabSec, preferredTimescale: 600), actualTime: nil) else {
-            return nil
+        // Smart Best-Frame Picker: sample 5 moments & choose the brightest, sharpest, non-black frame!
+        let sampleFractions: [Double] = [0.12, 0.25, 0.40, 0.58, 0.74]
+        var bestCG: CGImage?
+        var bestScore: Double = -1.0
+        for frac in sampleFractions {
+            let sec = min(max(1.0, dur * frac), max(1.0, dur - 0.8))
+            if let cg = try? gen.copyCGImage(at: CMTime(seconds: sec, preferredTimescale: 600), actualTime: nil) {
+                let score = Self.scoreThumbnailFrame(cg)
+                if score > bestScore {
+                    bestScore = score
+                    bestCG = cg
+                }
+            }
         }
+        if bestCG == nil {
+            bestCG = try? gen.copyCGImage(at: CMTime(seconds: min(1.0, dur * 0.5), preferredTimescale: 600), actualTime: nil)
+        }
+        guard let rawCG = bestCG else { return nil }
+
+        // Color-Pop Enhancement (vibrant saturation + crisp contrast so anime pops on YouTube!)
+        let enhancedCG = Self.enhanceFrameColorPop(rawCG) ?? rawCG
 
         let brand = badgeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cua vietsub" : badgeText.trimmingCharacters(in: .whitespacesAndNewlines)
         let epNum = Self.resolveEpisodeString(episodeInput: episodeText, fallbackName: headline)
         let split = Self.splitHeadlineTwoParts(headline, brand: brand)
         let isEmerald = (styleRaw == ThumbnailStyle.neonEmerald.rawValue)
+        let isGolden = (styleRaw == ThumbnailStyle.goldenFlame.rawValue)
 
         let size = CGSize(width: 1280, height: 720)
         let format = UIGraphicsImageRendererFormat()
@@ -384,158 +449,274 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
 
         let thumbImg = renderer.image { ctx in
             let cg = ctx.cgContext
-            // 1. Aspect-fill video frame
-            let srcW = CGFloat(cgImg.width)
-            let srcH = CGFloat(cgImg.height)
-            let scale = max(size.width / max(1, srcW), size.height / max(1, srcH))
+
+            // 1. Aspect-fill with slight 1.07x zoom shifted upward to crop out bottom Chinese hardsubs!
+            let srcW = CGFloat(enhancedCG.width)
+            let srcH = CGFloat(enhancedCG.height)
+            let scale = max(size.width / max(1, srcW), size.height / max(1, srcH)) * 1.07
             let drawW = srcW * scale
             let drawH = srcH * scale
-            UIImage(cgImage: cgImg).draw(in: CGRect(x: (size.width - drawW) / 2, y: (size.height - drawH) / 2, width: drawW, height: drawH))
+            UIImage(cgImage: enhancedCG).draw(in: CGRect(
+                x: (size.width - drawW) / 2,
+                y: (size.height - drawH) / 2 + 16,
+                width: drawW,
+                height: drawH
+            ))
 
-            // 2. Top + Bottom cinematic dark gradients so typography pops cleanly
-            let topGradColors = [UIColor.black.withAlphaComponent(0.78).cgColor, UIColor.clear.cgColor] as CFArray
-            if let gTop = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: topGradColors, locations: [0.0, 0.36]) {
+            // 2. Cinematic Top + Bottom Vignette Gradients
+            let topGrad = [UIColor.black.withAlphaComponent(0.84).cgColor, UIColor.clear.cgColor] as CFArray
+            if let gTop = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: topGrad, locations: [0.0, 0.36]) {
                 cg.drawLinearGradient(gTop, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size.height), options: [])
             }
-            let botGradColors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.84).cgColor] as CFArray
-            if let gBot = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: botGradColors, locations: [0.52, 1.0]) {
+            let botGrad = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.88).cgColor] as CFArray
+            if let gBot = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: botGrad, locations: [0.54, 1.0]) {
                 cg.drawLinearGradient(gBot, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size.height), options: [])
             }
 
-            let centerPara = NSMutableParagraphStyle()
-            centerPara.alignment = .center
-            centerPara.lineBreakMode = .byTruncatingTail
+            // Helper for razor-sharp Double-Pass Stroke + Glow text (outer thick outline first, solid fill second!)
+            func drawViralText(
+                _ text: String,
+                in rect: CGRect,
+                font: UIFont,
+                fillColor: UIColor,
+                strokeColor: UIColor,
+                strokeWidth: CGFloat,
+                glowColor: UIColor,
+                glowBlur: CGFloat,
+                alignment: NSTextAlignment
+            ) {
+                let para = NSMutableParagraphStyle()
+                para.alignment = alignment
+                para.lineBreakMode = .byTruncatingTail
+
+                // Pass 1: Thick outer stroke + colored glow
+                let glow = NSShadow()
+                glow.shadowColor = glowColor
+                glow.shadowOffset = .zero
+                glow.shadowBlurRadius = glowBlur
+
+                let strokeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .strokeColor: strokeColor,
+                    .strokeWidth: strokeWidth,
+                    .paragraphStyle: para,
+                    .shadow: glow
+                ]
+                NSString(string: text).draw(in: rect, withAttributes: strokeAttrs)
+
+                // Pass 2: Clean vibrant fill on top
+                let fillAttrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: fillColor,
+                    .paragraphStyle: para
+                ]
+                NSString(string: text).draw(in: rect, withAttributes: fillAttrs)
+            }
 
             if isEmerald {
                 // STYLE 2: Xanh Ngọc Huyền Ảo (giống Huyền Vũ Tứ Tượng - Khôi Phục Sơn Hải)
-                let greenTint = [UIColor(red: 0.04, green: 0.28, blue: 0.10, alpha: 0.35).cgColor, UIColor.clear.cgColor] as CFArray
-                if let gTint = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: greenTint, locations: [0.0, 0.6]) {
+                let greenTint = [UIColor(red: 0.02, green: 0.34, blue: 0.12, alpha: 0.36).cgColor, UIColor.clear.cgColor] as CFArray
+                if let gTint = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: greenTint, locations: [0.0, 0.58]) {
                     cg.drawLinearGradient(gTint, start: CGPoint(x: 0, y: size.height), end: CGPoint(x: 0, y: 0), options: [])
                 }
 
-                // Top bold dual-color headline: Neon Green part1 + Crisp White part2
                 let fullTop = "\(split.top) - \(split.bottom)"
-                var topFontSize: CGFloat = 78
-                if fullTop.count > 26 { topFontSize = 62 }
-                if fullTop.count > 36 { topFontSize = 52 }
-                let baseTopFont = UIFont.systemFont(ofSize: topFontSize, weight: .black)
-                let italicTop = baseTopFont.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: topFontSize) } ?? baseTopFont
+                var topFontSize: CGFloat = 82
+                if fullTop.count > 24 { topFontSize = 66 }
+                if fullTop.count > 34 { topFontSize = 54 }
+                let baseF = UIFont.systemFont(ofSize: topFontSize, weight: .black)
+                let italicF = baseF.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: topFontSize) } ?? baseF
 
-                let greenGlow = NSShadow()
-                greenGlow.shadowColor = UIColor(red: 0.25, green: 1.0, blue: 0.20, alpha: 0.95)
-                greenGlow.shadowOffset = .zero
-                greenGlow.shadowBlurRadius = 18
+                drawViralText(
+                    fullTop,
+                    in: CGRect(x: 28, y: 20, width: size.width - 56, height: 150),
+                    font: italicF,
+                    fillColor: UIColor(red: 0.56, green: 1.0, blue: 0.24, alpha: 1.0),
+                    strokeColor: .black,
+                    strokeWidth: 14.0,
+                    glowColor: UIColor(red: 0.20, green: 1.0, blue: 0.25, alpha: 0.95),
+                    glowBlur: 20,
+                    alignment: .center
+                )
 
-                let attrFull = NSMutableAttributedString(string: "\(split.top) ", attributes: [
-                    .font: italicTop,
-                    .foregroundColor: UIColor(red: 0.56, green: 1.0, blue: 0.22, alpha: 1.0),
-                    .strokeColor: UIColor.black,
-                    .strokeWidth: -5.5,
-                    .paragraphStyle: centerPara,
-                    .shadow: greenGlow
-                ])
-                attrFull.append(NSAttributedString(string: "- \(split.bottom)", attributes: [
-                    .font: italicTop,
-                    .foregroundColor: UIColor.white,
-                    .strokeColor: UIColor.black,
-                    .strokeWidth: -5.5,
-                    .paragraphStyle: centerPara,
-                    .shadow: greenGlow
-                ]))
-                attrFull.draw(in: CGRect(x: 30, y: 24, width: size.width - 60, height: 150))
+                let thBase = UIFont.systemFont(ofSize: 44, weight: .black)
+                let thFont = thBase.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: 44) } ?? thBase
+                drawViralText(
+                    "TỔNG HỢP",
+                    in: CGRect(x: 48, y: 495, width: 420, height: 60),
+                    font: thFont,
+                    fillColor: .white,
+                    strokeColor: .black,
+                    strokeWidth: 11.0,
+                    glowColor: .black,
+                    glowBlur: 8,
+                    alignment: .left
+                )
 
-                // Bottom-left: "TỔNG HỢP" + HUGE Neon Green episode range + "── cua vietsub ──"
-                let leftPara = NSMutableParagraphStyle()
-                leftPara.alignment = .left
-                let thFont = UIFont.systemFont(ofSize: 44, weight: .black)
-                let thItalic = thFont.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: 44) } ?? thFont
-                NSString(string: "TỔNG HỢP").draw(at: CGPoint(x: 52, y: 510), withAttributes: [
-                    .font: thItalic,
-                    .foregroundColor: UIColor.white,
-                    .strokeColor: UIColor.black,
-                    .strokeWidth: -5.0
-                ])
+                let epBase = UIFont.systemFont(ofSize: 108, weight: .black)
+                let epFont = epBase.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: 108) } ?? epBase
+                drawViralText(
+                    epNum,
+                    in: CGRect(x: 44, y: 540, width: 640, height: 130),
+                    font: epFont,
+                    fillColor: UIColor(red: 0.56, green: 1.0, blue: 0.24, alpha: 1.0),
+                    strokeColor: .black,
+                    strokeWidth: 16.0,
+                    glowColor: UIColor(red: 0.15, green: 1.0, blue: 0.20, alpha: 0.95),
+                    glowBlur: 22,
+                    alignment: .left
+                )
 
-                let epFont = UIFont.systemFont(ofSize: 98, weight: .black)
-                let epItalic = epFont.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: 98) } ?? epFont
-                NSString(string: epNum).draw(at: CGPoint(x: 46, y: 552), withAttributes: [
-                    .font: epItalic,
-                    .foregroundColor: UIColor(red: 0.52, green: 1.0, blue: 0.22, alpha: 1.0),
-                    .strokeColor: UIColor.black,
-                    .strokeWidth: -6.0,
-                    .shadow: greenGlow
-                ])
+                let brandFont = UIFont.systemFont(ofSize: 30, weight: .bold)
+                drawViralText(
+                    "── \(brand.lowercased()) ──",
+                    in: CGRect(x: 48, y: 662, width: 520, height: 42),
+                    font: brandFont,
+                    fillColor: UIColor(white: 0.95, alpha: 0.95),
+                    strokeColor: .black,
+                    strokeWidth: 7.0,
+                    glowColor: .black,
+                    glowBlur: 5,
+                    alignment: .left
+                )
+            } else if isGolden {
+                // STYLE 3: Vàng Lửa Kịch Tính (Hành Động / Tu Tiên / Mạt Thế)
+                var topSize: CGFloat = 94
+                if split.top.count > 16 { topSize = 78 }
+                if split.top.count > 24 { topSize = 62 }
+                let topF = UIFont.systemFont(ofSize: topSize, weight: .black)
+                drawViralText(
+                    split.top,
+                    in: CGRect(x: 28, y: 18, width: size.width - 56, height: 145),
+                    font: topF,
+                    fillColor: UIColor(red: 1.0, green: 0.88, blue: 0.18, alpha: 1.0),
+                    strokeColor: UIColor(red: 0.55, green: 0.08, blue: 0.02, alpha: 1.0),
+                    strokeWidth: 16.0,
+                    glowColor: UIColor(red: 1.0, green: 0.45, blue: 0.0, alpha: 0.95),
+                    glowBlur: 22,
+                    alignment: .center
+                )
 
-                NSString(string: "── \(brand.lowercased()) ──").draw(at: CGPoint(x: 60, y: 668), withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 28, weight: .bold),
-                    .foregroundColor: UIColor.white.withAlphaComponent(0.92),
-                    .strokeColor: UIColor.black,
-                    .strokeWidth: -3.0
-                ])
+                let epF = UIFont.systemFont(ofSize: 94, weight: .black)
+                drawViralText(
+                    "TẬP \(epNum)",
+                    in: CGRect(x: 44, y: 260, width: 540, height: 120),
+                    font: epF,
+                    fillColor: .white,
+                    strokeColor: .black,
+                    strokeWidth: 14.0,
+                    glowColor: UIColor.orange,
+                    glowBlur: 18,
+                    alignment: .left
+                )
+
+                var botSize: CGFloat = 92
+                if split.bottom.count > 14 { botSize = 74 }
+                if split.bottom.count > 22 { botSize = 58 }
+                let botF = UIFont.systemFont(ofSize: botSize, weight: .black)
+                drawViralText(
+                    split.bottom,
+                    in: CGRect(x: 28, y: 572, width: size.width - 56, height: 132),
+                    font: botF,
+                    fillColor: .white,
+                    strokeColor: UIColor(red: 0.88, green: 0.25, blue: 0.0, alpha: 1.0),
+                    strokeWidth: 16.0,
+                    glowColor: UIColor.black,
+                    glowBlur: 16,
+                    alignment: .center
+                )
             } else {
-                // STYLE 1: Đỏ Hồng Kinh Dị (giống Sinh Tồn Ký Túc Xá 1-21 Cùng Hàn Beta)
-                let redGlow = NSShadow()
-                redGlow.shadowColor = UIColor(red: 0.95, green: 0.08, blue: 0.08, alpha: 1.0)
-                redGlow.shadowOffset = .zero
-                redGlow.shadowBlurRadius = 22
+                // STYLE 1: Đỏ Hồng Viral (giống SINH TỒN KÝ TÚC XÁ / 1-21 / CÙNG HÀN BETA)
+                var topSize: CGFloat = 96
+                if split.top.count > 16 { topSize = 80 }
+                if split.top.count > 24 { topSize = 64 }
+                let topBase = UIFont.systemFont(ofSize: topSize, weight: .black)
+                let topFont = topBase.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]).map { UIFont(descriptor: $0, size: topSize) } ?? topBase
 
-                var topSize: CGFloat = 104
-                if split.top.count > 18 { topSize = 84 }
-                if split.top.count > 26 { topSize = 68 }
-                let topFont = UIFont.systemFont(ofSize: topSize, weight: .black)
+                drawViralText(
+                    split.top,
+                    in: CGRect(x: 28, y: 18, width: size.width - 56, height: 150),
+                    font: topFont,
+                    fillColor: .white,
+                    strokeColor: UIColor(red: 0.85, green: 0.05, blue: 0.05, alpha: 1.0),
+                    strokeWidth: 16.0,
+                    glowColor: UIColor(red: 1.0, green: 0.08, blue: 0.08, alpha: 0.98),
+                    glowBlur: 24,
+                    alignment: .center
+                )
 
-                // Outer crimson glow stroke + bright red-white horror fill
-                NSString(string: split.top).draw(in: CGRect(x: 28, y: 22, width: size.width - 56, height: 155), withAttributes: [
-                    .font: topFont,
-                    .foregroundColor: UIColor(red: 1.0, green: 0.22, blue: 0.22, alpha: 1.0),
-                    .strokeColor: UIColor(red: 0.55, green: 0.0, blue: 0.0, alpha: 1.0),
-                    .strokeWidth: -7.5,
-                    .paragraphStyle: centerPara,
-                    .shadow: redGlow
-                ])
+                // Mid-left BIG Episode number (1-21) with white fill + crisp pink/black outline
+                let epFont = UIFont.systemFont(ofSize: 96, weight: .black)
+                drawViralText(
+                    epNum,
+                    in: CGRect(x: 48, y: 240, width: 460, height: 130),
+                    font: epFont,
+                    fillColor: UIColor(red: 1.0, green: 0.92, blue: 0.96, alpha: 1.0),
+                    strokeColor: UIColor(red: 0.22, green: 0.05, blue: 0.14, alpha: 1.0),
+                    strokeWidth: 14.0,
+                    glowColor: UIColor(red: 1.0, green: 0.35, blue: 0.70, alpha: 0.90),
+                    glowBlur: 16,
+                    alignment: .left
+                )
 
-                // Left episode number badge (e.g. "1-21") in crisp white-pink with bold dark outline
-                let epShadow = NSShadow()
-                epShadow.shadowColor = UIColor.black
-                epShadow.shadowOffset = CGSize(width: 4, height: 4)
-                epShadow.shadowBlurRadius = 6
-                NSString(string: epNum).draw(at: CGPoint(x: 58, y: 228), withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 88, weight: .black),
-                    .foregroundColor: UIColor(red: 1.0, green: 0.90, blue: 0.94, alpha: 1.0),
-                    .strokeColor: UIColor(red: 0.18, green: 0.05, blue: 0.12, alpha: 1.0),
-                    .strokeWidth: -6.5,
-                    .shadow: epShadow
-                ])
-
-                // Bottom HUGE White-to-Pink headline with thick hot-pink outline (e.g. "CÙNG HÀN BETA")
-                let pinkGlow = NSShadow()
-                pinkGlow.shadowColor = UIColor(red: 0.92, green: 0.16, blue: 0.52, alpha: 0.95)
-                pinkGlow.shadowOffset = CGSize(width: 0, height: 4)
-                pinkGlow.shadowBlurRadius = 16
-
-                var botSize: CGFloat = 104
-                if split.bottom.count > 15 { botSize = 84 }
-                if split.bottom.count > 22 { botSize = 68 }
+                // Bottom HUGE White text with vibrant Pink outline (CÙNG HÀN BETA)
+                var botSize: CGFloat = 96
+                if split.bottom.count > 14 { botSize = 78 }
+                if split.bottom.count > 22 { botSize = 62 }
                 let botFont = UIFont.systemFont(ofSize: botSize, weight: .black)
-
-                NSString(string: split.bottom).draw(in: CGRect(x: 32, y: size.height - 155, width: size.width - 64, height: 140), withAttributes: [
-                    .font: botFont,
-                    .foregroundColor: UIColor(red: 1.0, green: 0.94, blue: 0.97, alpha: 1.0),
-                    .strokeColor: UIColor(red: 0.85, green: 0.15, blue: 0.48, alpha: 1.0),
-                    .strokeWidth: -7.5,
-                    .paragraphStyle: centerPara,
-                    .shadow: pinkGlow
-                ])
+                drawViralText(
+                    split.bottom,
+                    in: CGRect(x: 28, y: 572, width: size.width - 56, height: 132),
+                    font: botFont,
+                    fillColor: .white,
+                    strokeColor: UIColor(red: 0.94, green: 0.20, blue: 0.62, alpha: 1.0),
+                    strokeWidth: 17.0,
+                    glowColor: UIColor(red: 0.96, green: 0.15, blue: 0.58, alpha: 0.90),
+                    glowBlur: 18,
+                    alignment: .center
+                )
             }
         }
 
-        guard let jpegData = thumbImg.jpegData(compressionQuality: 0.90) else { return nil }
+        guard let jpegData = thumbImg.jpegData(compressionQuality: 0.92) else { return nil }
         do {
             try jpegData.write(to: outputURL, options: .atomic)
             return outputURL
         } catch {
             return nil
         }
+    }
+
+    nonisolated private static func scoreThumbnailFrame(_ cgImage: CGImage) -> Double {
+        let ci = CIImage(cgImage: cgImage)
+        let extent = ci.extent
+        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        guard let avgFilter = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: ci,
+            kCIInputExtentKey: CIVector(cgRect: extent)
+        ]), let out = avgFilter.outputImage else { return 0.5 }
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        ctx.render(out, toBitmap: &bitmap, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let r = Double(bitmap[0]) / 255.0
+        let g = Double(bitmap[1]) / 255.0
+        let b = Double(bitmap[2]) / 255.0
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b
+        let colorfulness = max(r, g, b) - min(r, g, b)
+        // Prefer well-lit colorful scenes (luma ~0.35..0.75), penalize near-black or washed-out white frames
+        let lumaScore = 1.0 - abs(luma - 0.52) * 1.8
+        return max(0.0, lumaScore) + colorfulness * 1.4
+    }
+
+    nonisolated private static func enhanceFrameColorPop(_ cgImage: CGImage) -> CGImage? {
+        let ci = CIImage(cgImage: cgImage)
+        guard let color = CIFilter(name: "CIColorControls") else { return nil }
+        color.setValue(ci, forKey: kCIInputImageKey)
+        color.setValue(1.22, forKey: kCIInputSaturationKey)
+        color.setValue(1.12, forKey: kCIInputContrastKey)
+        color.setValue(0.02, forKey: kCIInputBrightnessKey)
+        guard let out = color.outputImage else { return nil }
+        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        return ctx.createCGImage(out, from: ci.extent)
     }
 
     // MARK: - Resumable Video Upload + Public Publish + Auto Thumbnail Set

@@ -21,6 +21,7 @@ struct SubtitleSegment: Identifiable, Codable {
 
 enum LibraryFolder: String, CaseIterable, Identifiable {
     case completed = "Video Đã Xong"
+    case downloaded = "Đã Tải"
     case subtitles = "Phụ Đề SRT"
 
     var id: String { rawValue }
@@ -28,6 +29,7 @@ enum LibraryFolder: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .completed: return "film.stack.fill"
+        case .downloaded: return "arrow.down.circle.fill"
         case .subtitles: return "captions.bubble.fill"
         }
     }
@@ -98,6 +100,7 @@ enum ProcessingStage: String {
 enum ThumbnailStyle: String, CaseIterable, Identifiable {
     case crimsonPink = "Đỏ Hồng (Sinh Tồn / Kinh Dị)"
     case neonEmerald = "Xanh Ngọc (Huyền Ảo / Sơn Hải)"
+    case goldenFlame = "Vàng Lửa (Hành Động / Tu Tiên)"
     var id: String { rawValue }
 }
 
@@ -116,7 +119,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("bgmVolume") var bgmVolume: Double = 0.16
     @AppStorage("blurTopRatio") var blurTopRatio: Double = 0.79
     @AppStorage("blurHeightRatio") var blurHeightRatio: Double = 0.145
-    @AppStorage("chunkMinutes") var chunkMinutes: Int = 10
+    @AppStorage("chunkMinutes_v2") var chunkMinutes: Int = 5
     @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""

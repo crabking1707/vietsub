@@ -14,7 +14,12 @@ struct LibraryView: View {
     @State private var toastMessage: String?
 
     var filteredItems: [SavedMediaItem] {
-        let base = selectedFolder == .completed ? storage.completedVideos : storage.subtitleFiles
+        let base: [SavedMediaItem]
+        switch selectedFolder {
+        case .completed: base = storage.completedVideos
+        case .downloaded: base = storage.downloadedVideos
+        case .subtitles: base = storage.subtitleFiles
+        }
         if searchText.isEmpty { return base }
         return base.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
     }
@@ -153,7 +158,7 @@ struct LibraryView: View {
                                 if isSelecting {
                                     if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) }
                                     else { selectedIDs.insert(item.id) }
-                                } else if item.folder == .completed {
+                                } else if item.folder == .completed || item.folder == .downloaded {
                                     playingItem = item
                                 }
                             }
@@ -302,7 +307,7 @@ struct MediaRowCard: View {
         }
         .padding(.vertical, 4)
         .contextMenu {
-            if item.folder == .completed {
+            if item.folder == .completed || item.folder == .downloaded {
                 Button(action: onPlay) { Label("Xem video", systemImage: "play.fill") }
                 Button(action: onSavePhotos) { Label("Lưu vào Ảnh", systemImage: "square.and.arrow.down") }
             }
