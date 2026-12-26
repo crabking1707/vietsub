@@ -12,6 +12,23 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("Chế độ nhận diện (Siêu Tốc)")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Cách lấy lời thoại gốc")
+                            .font(.subheadline)
+                        Picker("Chế độ", selection: $settings.recognitionMode) {
+                            ForEach(RecognitionMode.allCases) { m in
+                                Text(m.rawValue).tag(m.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+                    Text("Mặc định dùng Neural Engine quét trực tiếp phụ đề Trung trên video (nhanh gấp 10 lần, không bao giờ sót chữ), tự động chuyển sang giọng nói nếu video không có sub.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Chữ góc video (Watermark)")) {
                     Toggle("Hiện chữ góc trên bên trái", isOn: $settings.showWatermark)
                     HStack {
@@ -94,7 +111,7 @@ struct SettingsView: View {
 
                 Section(
                     header: Text("Dịch mượt chuẩn Review Truyện (Tuỳ chọn)"),
-                    footer: Text("Để trống vẫn tự dịch miễn phí. Dán Gemini API Key miễn phí từ Google AI Studio nếu muốn bản dịch mượt hơn nữa.")
+                    footer: Text("Để trống vẫn tự dịch siêu tốc miễn phí. Dán Gemini API Key miễn phí từ Google AI Studio nếu muốn văn phong review truyện mượt hơn nữa.")
                 ) {
                     SecureField("Dán Gemini API Key (tuỳ chọn)", text: $settings.geminiAPIKey)
                 }

@@ -56,14 +56,21 @@ struct SavedMediaItem: Identifiable, Hashable {
     }
 }
 
+enum RecognitionMode: String, CaseIterable, Identifiable {
+    case autoTurbo = "Tự động Siêu Tốc (Quét sub + Giọng)"
+    case ocrOnly = "Chỉ quét sub gốc (Nhanh nhất cho phim Trung)"
+    case speechOnly = "Chỉ nhận diện giọng nói (Video không có sub)"
+    var id: String { rawValue }
+}
+
 enum ProcessingStage: String {
     case idle = "Sẵn sàng"
     case preparing = "Đang phân tích video..."
-    case transcribing = "Bước 1/4: Tách lời thoại"
-    case translating = "Bước 2/4: Dịch tiếng Việt"
-    case dubbing = "Bước 3/4: Lồng tiếng AI"
-    case rendering = "Bước 4/4: Dựng video GPU"
-    case merging = "Đang ghép các đoạn video..."
+    case transcribing = "Bước 1/4: Quét sub / tách thoại"
+    case translating = "Bước 2/4: Dịch siêu tốc tiếng Việt"
+    case dubbing = "Bước 3/4: Lồng tiếng AI đa luồng"
+    case rendering = "Bước 4/4: Xuất GPU siêu tốc"
+    case merging = "Đang ghép video hoàn chỉnh..."
     case completed = "Hoàn tất!"
     case failed = "Có lỗi xảy ra"
     case cancelled = "Đã dừng"
@@ -80,7 +87,7 @@ enum ProcessingStage: String {
 }
 
 enum ExportResolution: String, CaseIterable, Identifiable {
-    case hd720 = "720p (Nhanh - Video dài)"
+    case hd720 = "720p (Siêu nhanh - Video 1-2 tiếng)"
     case fullHD = "1080p (Nét cao)"
     var id: String { rawValue }
 }
@@ -89,11 +96,12 @@ final class AppSettings: ObservableObject {
     @AppStorage("watermarkText") var watermarkText: String = "Cua vietsub"
     @AppStorage("showWatermark") var showWatermark: Bool = true
     @AppStorage("sourceLanguage") var sourceLanguage: String = "zh-CN"
-    @AppStorage("speechRate") var speechRate: Double = 0.56
+    @AppStorage("recognitionMode") var recognitionMode: String = RecognitionMode.autoTurbo.rawValue
+    @AppStorage("speechRate") var speechRate: Double = 0.57
     @AppStorage("bgmVolume") var bgmVolume: Double = 0.16
     @AppStorage("blurTopRatio") var blurTopRatio: Double = 0.79
     @AppStorage("blurHeightRatio") var blurHeightRatio: Double = 0.145
-    @AppStorage("chunkMinutes") var chunkMinutes: Int = 8
+    @AppStorage("chunkMinutes") var chunkMinutes: Int = 10
     @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
