@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var storage: FileStorageManager
     @ObservedObject private var yt = YouTubeManager.shared
+    @ObservedObject private var tt = TikTokManager.shared
 
     @State private var serverCheckStatus: String = ""
     @State private var serverCheckSuccess: Bool = false
@@ -202,6 +203,102 @@ struct SettingsView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
+                    }
+                }
+
+                Section(
+                    header: Text("Tự động cắt ghép Outro & Đăng TikTok (Công khai)"),
+                    footer: Text("Dùng chung Thumbnail & Tiêu đề với YouTube. Video ≤ 10 phút đăng FULL; > 10 phút tự cắt từ đầu tới đoạn cao trào hay nhất (video 2-3 tiếng cắt tối đa 20-30 phút) rồi tự ghép Outro @CUAVIETSUB-1707 ở cuối tất cả video. Nếu chưa nhập Client Key, app vẫn tự cắt ghép Outro + copy tiêu đề để đăng 1 chạm.")
+                ) {
+                    Toggle("Tự cắt highlight, ghép Outro & đăng TikTok", isOn: $settings.autoUploadTikTok)
+                        .tint(.pink)
+
+                    HStack {
+                        Text("Gmail TikTok")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        TextField("hieumc.17072009@gmail.com", text: $settings.tiktokAccountEmail)
+                            .keyboardType(.emailAddress)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .multilineTextAlignment(.trailing)
+                            .font(.subheadline)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("TikTok Client Key (developers.tiktok.com • Redirect: cuavietsub://tiktok/callback)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        TextField("Nhập Client Key để tự đăng thẳng lên TikTok", text: $settings.tiktokClientKey)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("TikTok Client Secret (tùy chọn)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        SecureField("Client Secret", text: $settings.tiktokClientSecret)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    if tt.isSignedIn {
+                        HStack {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundColor(.green)
+                            Text(tt.displayName.isEmpty ? "Đã kết nối TikTok (\(settings.tiktokAccountEmail))" : "TikTok: \(tt.displayName)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("Ngắt", role: .destructive) {
+                                tt.signOut()
+                            }
+                            .font(.caption)
+                        }
+                    } else {
+                        Button {
+                            tt.signIn(
+                                clientKey: settings.tiktokClientKey,
+                                clientSecret: settings.tiktokClientSecret,
+                                accountEmail: settings.tiktokAccountEmail
+                            )
+                        } label: {
+                            HStack {
+                                Image(systemName: "music.note.tv.fill")
+                                    .foregroundColor(.pink)
+                                Text(tt.isBusy ? "Đang mở đăng nhập TikTok..." : "Kết nối TikTok (\(settings.tiktokAccountEmail))")
+                            }
+                        }
+                        .disabled(tt.isBusy)
+                    }
+
+                    if !tt.statusText.isEmpty {
+                        Text(tt.statusText)
+                            .font(.caption)
+                            .foregroundColor(tt.isSignedIn ? .green : .orange)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Chế độ đăng TikTok")
+                            .font(.subheadline)
+                        Picker("Chế độ đăng TikTok", selection: $settings.tiktokPrivacyLevel) {
+                            Text("Công khai (Mọi người)").tag("PUBLIC_TO_EVERYONE")
+                            Text("Bạn bè (Friends)").tag("MUTUAL_FOLLOW_FRIENDS")
+                            Text("Chỉ mình tôi (Private)").tag("SELF_ONLY")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "film.stack")
+                            .foregroundColor(.pink)
+                        Text("Outro mặc định: @CUAVIETSUB-1707 (đã tích hợp sẵn, tự ghép cuối mọi video TikTok)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
                 }
 

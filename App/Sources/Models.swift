@@ -21,6 +21,7 @@ struct SubtitleSegment: Identifiable, Codable {
 
 enum LibraryFolder: String, CaseIterable, Identifiable {
     case completed = "Video Đã Xong"
+    case tiktok = "TikTok"
     case downloaded = "Đã Tải"
     case subtitles = "Phụ Đề SRT"
 
@@ -29,6 +30,7 @@ enum LibraryFolder: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .completed: return "film.stack.fill"
+        case .tiktok: return "music.note.tv.fill"
         case .downloaded: return "arrow.down.circle.fill"
         case .subtitles: return "captions.bubble.fill"
         }
@@ -82,6 +84,7 @@ enum ProcessingStage: String {
     case rendering = "Bước 4/4: Đồng bộ & Xuất GPU siêu tốc"
     case merging = "Đang ghép video hoàn chỉnh..."
     case publishingYouTube = "Đang tạo Thumbnail & đăng YouTube..."
+    case publishingTikTok = "Đang cắt ghép Outro & đăng TikTok..."
     case completed = "Hoàn tất!"
     case failed = "Có lỗi xảy ra"
     case cancelled = "Đã dừng"
@@ -91,7 +94,7 @@ enum ProcessingStage: String {
         case .transcribing: return 1
         case .translating: return 2
         case .dubbing: return 3
-        case .rendering, .merging, .publishingYouTube, .completed: return 4
+        case .rendering, .merging, .publishingYouTube, .publishingTikTok, .completed: return 4
         default: return 0
         }
     }
@@ -141,4 +144,11 @@ final class AppSettings: ObservableObject {
     @AppStorage("youtubeEpisode") var youtubeEpisode: String = "1-21"
     @AppStorage("youtubeSeriesTitle") var youtubeSeriesTitle: String = ""
     @AppStorage("thumbnailStyle") var thumbnailStyle: String = ThumbnailStyle.crimsonPink.rawValue
+
+    // TikTok Auto-Cut + Default Outro + Shared YouTube Title/Thumbnail + Public Auto-Publish
+    @AppStorage("autoUploadTikTok") var autoUploadTikTok: Bool = true
+    @AppStorage("tiktokAccountEmail") var tiktokAccountEmail: String = "hieumc.17072009@gmail.com"
+    @AppStorage("tiktokClientKey") var tiktokClientKey: String = ""
+    @AppStorage("tiktokClientSecret") var tiktokClientSecret: String = ""
+    @AppStorage("tiktokPrivacyLevel") var tiktokPrivacyLevel: String = "PUBLIC_TO_EVERYONE"
 }

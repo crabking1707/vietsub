@@ -51,6 +51,8 @@ final class VideoProcessingEngine: ObservableObject {
     @Published var statusDetail: String = ""
     @Published var currentChunkInfo: String = ""
     @Published var lastOutputURL: URL?
+    @Published var lastTikTokOutputURL: URL?
+    @Published var lastSharedCaption: String = ""
     @Published var errorMessage: String?
 
     private var currentTask: Task<Void, Never>?
@@ -95,6 +97,8 @@ final class VideoProcessingEngine: ObservableObject {
         beginBackgroundGuard()
         errorMessage = nil
         lastOutputURL = nil
+        lastTikTokOutputURL = nil
+        lastSharedCaption = ""
         currentChunkInfo = ""
         progress = 0.01
         stage = .preparing
@@ -126,6 +130,10 @@ final class VideoProcessingEngine: ObservableObject {
         let ytEpisode = settings.youtubeEpisode
         let ytSeriesTitle = settings.youtubeSeriesTitle
         let ytThumbStyle = settings.thumbnailStyle
+        let autoTikTok = settings.autoUploadTikTok
+        let ttClientKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttPrivacy = settings.tiktokPrivacyLevel
 
         currentTask = Task {
             // Clean any stale job_* temp folders from prior runs before allocating new space
@@ -323,9 +331,12 @@ final class VideoProcessingEngine: ObservableObject {
                 try writeSRT(segments: allGlobalSegments, to: srtURL)
 
                 var finalMsg = "Xong! Đã dịch & lồng tiếng \(allGlobalSegments.count) câu → Trên iPhone → Cua Vietsub"
-                if autoYT {
+                var sharedMeta: YouTubeMetadata? = nil
+                var sharedThumbURL: URL? = nil
+
+                if autoYT || autoTikTok {
                     stage = .publishingYouTube
-                    statusDetail = "Đang tự tạo Tiêu đề, Mô tả & Thumbnail 1280x720..."
+                    statusDetail = "Đang tạo Tiêu đề & Thumbnail 1280x720 dùng chung YouTube + TikTok..."
                     let meta = await YouTubeManager.generateMetadata(
                         segments: allGlobalSegments,
                         watermarkText: watermarkText,
@@ -345,23 +356,84 @@ final class VideoProcessingEngine: ObservableObject {
                         frameOffsetSeed: thumbnailFrameSeed,
                         customBackgroundImage: customThumbnailImage
                     )
+                    sharedMeta = meta
+                    sharedThumbURL = thumbURL
+                    lastSharedCaption = TikTokManager.buildSharedCaption(title: meta.title)
+                }
+
+                var statusParts: [String] = []
+                if autoYT, let meta = sharedMeta {
                     if YouTubeManager.shared.isSignedIn && !ytClientID.isEmpty {
                         statusDetail = "Đang tự động đăng lên YouTube (\(ytPrivacy))..."
                         do {
                             let ytLink = try await YouTubeManager.shared.uploadAndPublish(
                                 videoURL: finalVideoURL,
-                                thumbnailURL: thumbURL,
+                                thumbnailURL: sharedThumbURL,
                                 metadata: meta,
                                 privacyStatus: ytPrivacy,
                                 clientID: ytClientID
                             )
-                            finalMsg = "Xong & đã đăng YouTube: \(ytLink)"
+                            statusParts.append("YouTube: \(ytLink)")
                         } catch {
-                            finalMsg = "Đã lưu video & Thumbnail (lỗi đăng YT: \(error.localizedDescription))"
+                            statusParts.append("Lỗi đăng YT: \(error.localizedDescription)")
                         }
                     } else {
-                        finalMsg = "Đã lưu video & Thumbnail! Hãy đăng nhập YouTube trong Cài đặt để tự đăng."
+                        statusParts.append("Đã tạo Thumbnail YouTube")
                     }
+                }
+
+                if autoTikTok {
+                    stage = .publishingTikTok
+                    let finalDur = max(globalOutputCursor, totalDuration)
+                    statusDetail = finalDur <= 600.0
+                        ? "Video ≤ 10 phút → giữ FULL & ghép Outro @CUAVIETSUB-1707 cho TikTok..."
+                        : "Đang chọn đoạn cao trào hay nhất & ghép Outro @CUAVIETSUB-1707 cho TikTok..."
+
+                    let cutInfo = await TikTokManager.computeSmartCutDuration(
+                        totalDuration: finalDur,
+                        segments: allGlobalSegments,
+                        geminiAPIKey: geminiKey
+                    )
+                    let ttBaseName = cutInfo.isFullVideo ? "\(baseName)_TikTok_Full" : "\(baseName)_TikTok_Cut"
+                    let ttOutURL = FileStorageManager.shared.uniqueOutputURL(baseName: ttBaseName, ext: "mp4", in: .tiktok)
+                    do {
+                        let builtURL = try await TikTokManager.buildTikTokVideo(
+                            sourceVideoURL: finalVideoURL,
+                            cutDuration: cutInfo.cutDuration,
+                            thumbnailURL: sharedThumbURL,
+                            outputURL: ttOutURL
+                        )
+                        lastTikTokOutputURL = builtURL
+                        let cutLabel = cutInfo.isFullVideo ? "FULL" : "cắt \(Self.formatClock(cutInfo.cutDuration))"
+                        let titleForTT = sharedMeta?.title ?? baseName
+                        lastSharedCaption = TikTokManager.buildSharedCaption(title: titleForTT)
+
+                        if TikTokManager.shared.isSignedIn && !ttClientKey.isEmpty {
+                            statusDetail = "Đang tự động đăng TikTok (\(cutLabel) + Outro, Công khai)..."
+                            do {
+                                let mode = try await TikTokManager.shared.uploadAndPublishPublic(
+                                    videoURL: builtURL,
+                                    sharedTitle: titleForTT,
+                                    privacyLevel: ttPrivacy,
+                                    clientKey: ttClientKey,
+                                    clientSecret: ttClientSecret
+                                )
+                                statusParts.append("TikTok (\(cutLabel) + Outro): \(mode)")
+                            } catch {
+                                UIPasteboard.general.string = lastSharedCaption
+                                statusParts.append("TikTok đã xuất (\(cutLabel) + Outro), lỗi auto-upload: \(error.localizedDescription)")
+                            }
+                        } else {
+                            UIPasteboard.general.string = lastSharedCaption
+                            statusParts.append("TikTok đã xuất (\(cutLabel) + Outro + copy tiêu đề) → bấm Đăng TikTok")
+                        }
+                    } catch {
+                        statusParts.append("Lỗi ghép TikTok: \(error.localizedDescription)")
+                    }
+                }
+
+                if !statusParts.isEmpty {
+                    finalMsg = "Xong! " + statusParts.joined(separator: " • ")
                 }
 
                 progress = 1.0

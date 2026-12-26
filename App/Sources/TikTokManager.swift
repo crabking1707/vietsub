@@ -1,0 +1,580 @@
+import Foundation
+import UIKit
+import AVFoundation
+import CoreImage
+import AuthenticationServices
+import CryptoKit
+
+@MainActor
+final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = TikTokManager()
+
+    @Published var isSignedIn: Bool = false
+    @Published var displayName: String = ""
+    @Published var statusText: String = ""
+    @Published var isBusy: Bool = false
+
+    static let defaultAccountEmail = "hieumc.17072009@gmail.com"
+    static let callbackScheme = "cuavietsub"
+    static let redirectURI = "cuavietsub://tiktok/callback"
+
+    private let defaults = UserDefaults.standard
+    private let kAccessToken = "tt_access_token_v1"
+    private let kRefreshToken = "tt_refresh_token_v1"
+    private let kExpiresAt = "tt_expires_at_v1"
+    private let kDisplayName = "tt_display_name_v1"
+    private var authSession: ASWebAuthenticationSession?
+
+    private override init() {
+        super.init()
+        let rt = defaults.string(forKey: kRefreshToken) ?? ""
+        let at = defaults.string(forKey: kAccessToken) ?? ""
+        self.isSignedIn = !rt.isEmpty || !at.isEmpty
+        self.displayName = defaults.string(forKey: kDisplayName) ?? ""
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let key = scenes.flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) {
+            return key
+        }
+        return scenes.first?.windows.first ?? ASPresentationAnchor()
+    }
+
+    func signOut() {
+        defaults.removeObject(forKey: kAccessToken)
+        defaults.removeObject(forKey: kRefreshToken)
+        defaults.removeObject(forKey: kExpiresAt)
+        defaults.removeObject(forKey: kDisplayName)
+        isSignedIn = false
+        displayName = ""
+        statusText = "Đã ngắt kết nối TikTok."
+    }
+
+    /// Official TikTok OAuth 2.0 PKCE Sign-In (user signs in with Google hieumc.17072009@gmail.com on TikTok's official page)
+    func signIn(clientKey: String, clientSecret: String, accountEmail: String) {
+        let cleanKey = clientKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            statusText = "Hãy nhập TikTok Client Key (từ developers.tiktok.com) để tự đăng trực tiếp. App vẫn tự cắt ghép Outro & chia sẻ 1 chạm không cần Key!"
+            return
+        }
+
+        let verifier = Self.randomPKCEVerifier()
+        let challenge = Self.sha256Hex(verifier)
+        let state = String(UUID().uuidString.prefix(12))
+
+        var comps = URLComponents(string: "https://www.tiktok.com/v2/auth/authorize/")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_key", value: cleanKey),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: "user.info.basic,video.publish,video.upload"),
+            URLQueryItem(name: "redirect_uri", value: Self.redirectURI),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256")
+        ]
+        guard let authURL = comps.url else { return }
+
+        isBusy = true
+        let hintEmail = accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.defaultAccountEmail : accountEmail
+        statusText = "Đang mở đăng nhập TikTok (chọn đăng nhập Google \(hintEmail))..."
+
+        let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: Self.callbackScheme) { [weak self] callbackURL, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.authSession = nil
+                if let error {
+                    self.isBusy = false
+                    self.statusText = "Đã hủy hoặc lỗi đăng nhập TikTok: \(error.localizedDescription)"
+                    return
+                }
+                guard let callbackURL,
+                      let urlComps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+                      let code = urlComps.queryItems?.first(where: { $0.name == "code" })?.value else {
+                    self.isBusy = false
+                    self.statusText = "Không nhận được mã xác thực từ TikTok."
+                    return
+                }
+                await self.exchangeCodeForToken(code: code, clientKey: cleanKey, clientSecret: cleanSecret, verifier: verifier)
+            }
+        }
+        session.presentationContextProvider = self
+        session.prefersEphemeralWebBrowserSession = false
+        self.authSession = session
+        session.start()
+    }
+
+    private func exchangeCodeForToken(code: String, clientKey: String, clientSecret: String, verifier: String) async {
+        guard let url = URL(string: "https://open.tiktokapis.com/v2/oauth/token/") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        var params: [String: String] = [
+            "client_key": clientKey,
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": Self.redirectURI,
+            "code_verifier": verifier
+        ]
+        if !clientSecret.isEmpty {
+            params["client_secret"] = clientSecret
+        }
+        req.httpBody = Self.formEncode(params).data(using: .utf8)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard codeStatus == 200,
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let access = json["access_token"] as? String else {
+                let errTxt = String(data: data, encoding: .utf8) ?? ""
+                isBusy = false
+                statusText = "Lỗi lấy token TikTok (\(codeStatus)): \(errTxt.prefix(120))"
+                return
+            }
+            let expiresIn = (json["expires_in"] as? Double) ?? 80000
+            defaults.set(access, forKey: kAccessToken)
+            defaults.set(Date().timeIntervalSince1970 + expiresIn - 120, forKey: kExpiresAt)
+            if let refresh = json["refresh_token"] as? String, !refresh.isEmpty {
+                defaults.set(refresh, forKey: kRefreshToken)
+            }
+            isSignedIn = true
+            await fetchUserDisplayName(accessToken: access)
+            isBusy = false
+            statusText = displayName.isEmpty ? "✅ Đã kết nối TikTok!" : "✅ Đã kết nối TikTok: \(displayName)"
+        } catch {
+            isBusy = false
+            statusText = "Lỗi mạng khi kết nối TikTok: \(error.localizedDescription)"
+        }
+    }
+
+    private func fetchUserDisplayName(accessToken: String) async {
+        guard let url = URL(string: "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        if let (data, _) = try? await URLSession.shared.data(for: req),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let dataObj = json["data"] as? [String: Any],
+           let user = dataObj["user"] as? [String: Any],
+           let name = user["display_name"] as? String, !name.isEmpty {
+            defaults.set(name, forKey: kDisplayName)
+            self.displayName = name
+        }
+    }
+
+    func validAccessToken(clientKey: String, clientSecret: String) async throws -> String {
+        let now = Date().timeIntervalSince1970
+        let exp = defaults.double(forKey: kExpiresAt)
+        if let current = defaults.string(forKey: kAccessToken), !current.isEmpty, now < exp {
+            return current
+        }
+        guard let refresh = defaults.string(forKey: kRefreshToken), !refresh.isEmpty else {
+            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa đăng nhập TikTok trong Cài đặt."])
+        }
+        guard let url = URL(string: "https://open.tiktokapis.com/v2/oauth/token/") else {
+            throw NSError(domain: "TikTok", code: 400, userInfo: [NSLocalizedDescriptionKey: "URL token TikTok lỗi."])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var params: [String: String] = [
+            "client_key": clientKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            "grant_type": "refresh_token",
+            "refresh_token": refresh
+        ]
+        let cleanSec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSec.isEmpty { params["client_secret"] = cleanSec }
+        req.httpBody = Self.formEncode(params).data(using: .utf8)
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let newAccess = json["access_token"] as? String else {
+            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên đăng nhập TikTok hết hạn. Hãy đăng nhập lại trong Cài đặt."])
+        }
+        let expiresIn = (json["expires_in"] as? Double) ?? 80000
+        defaults.set(newAccess, forKey: kAccessToken)
+        defaults.set(Date().timeIntervalSince1970 + expiresIn - 120, forKey: kExpiresAt)
+        if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
+            defaults.set(newRefresh, forKey: kRefreshToken)
+        }
+        return newAccess
+    }
+
+    // MARK: - Smart TikTok Highlight Cut-Point Finder
+    /// Rules:
+    /// - <= 10 min (<= 600s): Keep 100% FULL video
+    /// - 10 min .. 90 min: Cut from 00:00 to the best climax/cliffhanger moment inside ~6..9.5 min
+    /// - >= 90 min (2–3+ hours): Scale up to 15..29 min (max 30 min = 1800s) ending cleanly on a climax sentence!
+    nonisolated static func computeSmartCutDuration(
+        totalDuration: Double,
+        segments: [SubtitleSegment],
+        geminiAPIKey: String
+    ) async -> (cutDuration: Double, isFullVideo: Bool) {
+        if totalDuration <= 600.0 {
+            return (totalDuration, true)
+        }
+
+        // Determine ideal highlight window based on video length
+        let minCut: Double
+        let maxCut: Double
+        if totalDuration < 1800.0 {
+            // 10–30 min video -> cut ~5.5–9.2 min at peak climax
+            minCut = min(totalDuration * 0.45, 330.0)
+            maxCut = min(totalDuration - 20.0, 555.0)
+        } else if totalDuration < 5400.0 {
+            // 30–90 min video -> cut ~7–9.5 min at peak climax
+            minCut = 420.0
+            maxCut = min(totalDuration - 30.0, 580.0)
+        } else if totalDuration < 7200.0 {
+            // 90–120 min video -> cut ~15–20 min
+            minCut = 900.0
+            maxCut = min(totalDuration - 60.0, 1200.0)
+        } else {
+            // 2–3+ hour video -> cut ~20–29 min (strictly capped at 30 min max!)
+            minCut = 1200.0
+            maxCut = min(totalDuration - 60.0, 1785.0)
+        }
+
+        let safeMin = max(60.0, min(minCut, maxCut - 10.0))
+        let safeMax = min(totalDuration, max(safeMin + 10.0, maxCut))
+        let candidates = segments.filter { $0.end >= safeMin && $0.end <= safeMax }
+
+        // Optional Gemini AI highlight climax selector when API key is available
+        if !geminiAPIKey.isEmpty && candidates.count >= 6,
+           let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(geminiAPIKey)") {
+            let step = max(1, candidates.count / 35)
+            let sampled = stride(from: 0, to: candidates.count, by: step).map { idx -> String in
+                let s = candidates[idx]
+                return "[\(Int(s.end))s] \(s.vietnameseText)"
+            }.joined(separator: "\n")
+
+            let prompt = """
+            Chọn ĐÚNG 1 mốc giây hay nhất, kịch tính/gây tò mò nhất (cliffhanger để người xem TikTok muốn qua YouTube xem tiếp) trong danh sách câu thoại sau. Chỉ trả về DUY NHẤT 1 số nguyên là số giây (ví dụ: 482), không giải thích:
+            \(sampled)
+            """
+            let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 15
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let cands = json["candidates"] as? [[String: Any]],
+               let content = cands.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]],
+               let txt = parts.first?["text"] as? String {
+                let digits = txt.filter { $0.isNumber }
+                if let sec = Double(digits), sec >= safeMin && sec <= safeMax {
+                    // Snap to exact end of nearest subtitle so it never cuts mid-sentence
+                    if let nearest = candidates.min(by: { abs($0.end - sec) < abs($1.end - sec) }) {
+                        return (min(totalDuration, nearest.end + 0.12), false)
+                    }
+                    return (sec, false)
+                }
+            }
+        }
+
+        // Local Climax / Cliffhanger Scorer (zero API key needed!)
+        if !candidates.isEmpty {
+            let dramaticWords = [
+                "bất ngờ", "kinh hoàng", "chết", "chí mạng", "sốc", "bí mật", "hóa ra",
+                "phản công", "lập tức", "đáng sợ", "quái vật", "hệ thống", "không ngờ",
+                "nguy hiểm", "bùng nổ", "sự thật", "cảnh báo", "tuyệt đối", "kết thúc", "trời ơi"
+            ]
+            var bestSeg = candidates.last!
+            var bestScore = -1.0
+            for (i, seg) in candidates.enumerated() {
+                let low = seg.vietnameseText.lowercased()
+                var score = 0.0
+                for kw in dramaticWords where low.contains(kw) {
+                    score += 3.0
+                }
+                if low.contains("!") || low.contains("?") { score += 2.0 }
+                // Prefer natural pause after sentence
+                if i + 1 < candidates.count {
+                    let gap = candidates[i + 1].start - seg.end
+                    if gap >= 0.45 { score += 2.5 }
+                }
+                // Slight preference toward the richer 70%–92% mark of the window
+                let posRatio = (seg.end - safeMin) / max(1.0, safeMax - safeMin)
+                score += (1.0 - abs(posRatio - 0.80)) * 2.0
+                if score > bestScore {
+                    bestScore = score
+                    bestSeg = seg
+                }
+            }
+            return (min(totalDuration, bestSeg.end + 0.15), false)
+        }
+
+        return (min(totalDuration, (safeMin + safeMax) * 0.5), false)
+    }
+
+    // MARK: - Build TikTok Video (Cut [0..cutDuration] + YouTube Thumbnail Cover Flash + Bundled @CUAVIETSUB-1707 Outro!)
+    nonisolated static func bundledOutroURL() -> URL? {
+        Bundle.main.url(forResource: "TikTokOutro", withExtension: "mp4")
+    }
+
+    nonisolated static func buildTikTokVideo(
+        sourceVideoURL: URL,
+        cutDuration: Double,
+        thumbnailURL: URL?,
+        outputURL: URL
+    ) async throws -> URL {
+        let srcAsset = AVURLAsset(url: sourceVideoURL)
+        let fullDur = max(0.5, (try? await srcAsset.load(.duration).seconds) ?? cutDuration)
+        let actualCut = min(fullDur, max(1.0, cutDuration))
+
+        let comp = AVMutableComposition()
+        guard let srcV = try await srcAsset.loadTracks(withMediaType: .video).first,
+              let compV = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw NSError(domain: "TikTok", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy track video gốc."])
+        }
+        let srcTransform = (try? await srcV.load(.preferredTransform)) ?? .identity
+        let srcNatural = (try? await srcV.load(.naturalSize)) ?? CGSize(width: 1280, height: 720)
+        let transformed = srcNatural.applying(srcTransform)
+        let renderSize = CGSize(
+            width: max(320, CGFloat(Int(abs(transformed.width).rounded()) & ~1)),
+            height: max(240, CGFloat(Int(abs(transformed.height).rounded()) & ~1))
+        )
+        compV.preferredTransform = srcTransform
+
+        let compA = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        let cutCM = CMTime(seconds: actualCut, preferredTimescale: 600)
+        let cutRange = CMTimeRange(start: .zero, duration: cutCM)
+
+        try compV.insertTimeRange(cutRange, of: srcV, at: .zero)
+        if let srcA = try? await srcAsset.loadTracks(withMediaType: .audio).first, let ca = compA {
+            try? ca.insertTimeRange(cutRange, of: srcA, at: .zero)
+        }
+
+        // Always append the default bundled @CUAVIETSUB-1707 outro clip at the end!
+        var totalDur = actualCut
+        if let outroURL = bundledOutroURL() {
+            let outroAsset = AVURLAsset(url: outroURL)
+            if let outroDur = try? await outroAsset.load(.duration), outroDur.seconds > 0.2 {
+                let outroRange = CMTimeRange(start: .zero, duration: outroDur)
+                if let ov = try? await outroAsset.loadTracks(withMediaType: .video).first {
+                    try? compV.insertTimeRange(outroRange, of: ov, at: cutCM)
+                }
+                if let oa = try? await outroAsset.loadTracks(withMediaType: .audio).first, let ca = compA {
+                    try? ca.insertTimeRange(outroRange, of: oa, at: cutCM)
+                }
+                totalDur += outroDur.seconds
+            }
+        }
+
+        // Optional 0.12s YouTube Thumbnail cover overlay at t = 0 so TikTok's cover frame matches YouTube Thumbnail 1-to-1!
+        var coverCI: CIImage? = nil
+        if let thumbURL = thumbnailURL,
+           let thumbUI = UIImage(contentsOfFile: thumbURL.path),
+           let rawCI = CIImage(image: thumbUI) {
+            let sx = renderSize.width / max(1, rawCI.extent.width)
+            let sy = renderSize.height / max(1, rawCI.extent.height)
+            let scale = max(sx, sy)
+            let scaled = rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let dx = (renderSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
+            let dy = (renderSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
+            coverCI = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+                .cropped(to: CGRect(origin: .zero, size: renderSize))
+        }
+
+        let ciCtx = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+        let videoComp = AVMutableVideoComposition(asset: comp) { req in
+            autoreleasepool {
+                let t = req.compositionTime.seconds
+                var img = req.sourceImage
+                // Normalize outro frame aspect-fit to renderSize cleanly
+                if abs(img.extent.width - renderSize.width) > 2 || abs(img.extent.height - renderSize.height) > 2 {
+                    let s = min(renderSize.width / max(1, img.extent.width), renderSize.height / max(1, img.extent.height))
+                    let scaled = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+                    let dx = (renderSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
+                    let dy = (renderSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
+                    let bg = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: renderSize))
+                    img = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy)).composited(over: bg)
+                }
+                if t < 0.12, let cover = coverCI {
+                    img = cover
+                }
+                req.finish(with: img.cropped(to: CGRect(origin: .zero, size: renderSize)), context: ciCtx)
+            }
+        }
+        videoComp.renderSize = renderSize
+
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+
+        let preset = AVAssetExportPresetHEVC1920x1080
+        let chosenPreset = AVAssetExportSession.exportPresets(compatibleWith: comp).contains(preset)
+            ? preset
+            : AVAssetExportPreset1280x720
+
+        guard let exporter = AVAssetExportSession(asset: comp, presetName: chosenPreset) else {
+            throw NSError(domain: "TikTok", code: 11, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất video TikTok."])
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mp4
+        exporter.shouldOptimizeForNetworkUse = false
+        exporter.videoComposition = videoComp
+        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: totalDur, preferredTimescale: 600))
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously { cont.resume() }
+        }
+        guard exporter.status == .completed else {
+            throw exporter.error ?? NSError(domain: "TikTok", code: 12, userInfo: [NSLocalizedDescriptionKey: "Xuất video TikTok thất bại."])
+        }
+        return outputURL
+    }
+
+    // MARK: - Direct Public Auto-Publish via TikTok Content Posting API v2
+    func uploadAndPublishPublic(
+        videoURL: URL,
+        sharedTitle: String,
+        privacyLevel: String,
+        clientKey: String,
+        clientSecret: String
+    ) async throws -> String {
+        let token = try await validAccessToken(clientKey: clientKey, clientSecret: clientSecret)
+        let attrs = try FileManager.default.attributesOfItem(atPath: videoURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 1024 else {
+            throw NSError(domain: "TikTok", code: 20, userInfo: [NSLocalizedDescriptionKey: "File video TikTok không hợp lệ."])
+        }
+
+        // TikTok chunk rules: single chunk if <= 64 MB, else 10 MB chunks
+        let maxSingleChunk: Int64 = 64 * 1024 * 1024
+        let chunkSize: Int64 = fileSize <= maxSingleChunk ? fileSize : (10 * 1024 * 1024)
+        let totalChunks = Int((fileSize + chunkSize - 1) / chunkSize)
+        let caption = Self.buildSharedCaption(title: sharedTitle)
+
+        func initUpload(endpoint: String, includePostInfo: Bool, privacy: String) async throws -> (uploadURL: URL, publishID: String) {
+            guard let url = URL(string: endpoint) else {
+                throw NSError(domain: "TikTok", code: 21, userInfo: [NSLocalizedDescriptionKey: "URL TikTok API lỗi."])
+            }
+            var body: [String: Any] = [
+                "source_info": [
+                    "source": "FILE_UPLOAD",
+                    "video_size": fileSize,
+                    "chunk_size": chunkSize,
+                    "total_chunk_count": totalChunks
+                ]
+            ]
+            if includePostInfo {
+                body["post_info"] = [
+                    "title": caption,
+                    "privacy_level": privacy,
+                    "video_cover_timestamp_ms": 40,
+                    "disable_duet": false,
+                    "disable_comment": false,
+                    "disable_stitch": false
+                ]
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let dataObj = json["data"] as? [String: Any],
+               let upStr = dataObj["upload_url"] as? String,
+               let upURL = URL(string: upStr),
+               (200...299).contains(code) {
+                let pubID = (dataObj["publish_id"] as? String) ?? ""
+                return (upURL, pubID)
+            }
+            let errMsg = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
+            throw NSError(domain: "TikTok", code: code, userInfo: [NSLocalizedDescriptionKey: errMsg])
+        }
+
+        // Try Direct Public Post first; if app is unaudited, fall back to TikTok Inbox Upload automatically!
+        var uploadInfo: (uploadURL: URL, publishID: String)
+        var postedMode = "Công khai"
+        do {
+            uploadInfo = try await initUpload(
+                endpoint: "https://open.tiktokapis.com/v2/post/publish/video/init/",
+                includePostInfo: true,
+                privacy: privacyLevel
+            )
+        } catch {
+            let msg = error.localizedDescription.lowercased()
+            if msg.contains("unaudited") || msg.contains("private") || msg.contains("scope") {
+                uploadInfo = try await initUpload(
+                    endpoint: "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/",
+                    includePostInfo: false,
+                    privacy: "SELF_ONLY"
+                )
+                postedMode = "Hộp thư nháp TikTok (chờ duyệt Public)"
+            } else {
+                throw error
+            }
+        }
+
+        // Stream chunks directly from disk (ultra-low RAM!)
+        let handle = try FileHandle(forReadingFrom: videoURL)
+        defer { try? handle.close() }
+
+        for chunkIdx in 0..<totalChunks {
+            let offset = Int64(chunkIdx) * chunkSize
+            let remaining = fileSize - offset
+            let len = Int(min(chunkSize, remaining))
+            try handle.seek(toOffset: UInt64(offset))
+            guard let chunkData = try handle.read(upToCount: len), !chunkData.isEmpty else { break }
+
+            let endByte = offset + Int64(chunkData.count) - 1
+            var putReq = URLRequest(url: uploadInfo.uploadURL)
+            putReq.httpMethod = "PUT"
+            putReq.timeoutInterval = 600
+            putReq.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+            putReq.setValue("\(chunkData.count)", forHTTPHeaderField: "Content-Length")
+            putReq.setValue("bytes \(offset)-\(endByte)/\(fileSize)", forHTTPHeaderField: "Content-Range")
+            putReq.httpBody = chunkData
+
+            let (_, putResp) = try await URLSession.shared.data(for: putReq)
+            let putCode = (putResp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(putCode) else {
+                throw NSError(domain: "TikTok", code: putCode, userInfo: [NSLocalizedDescriptionKey: "Lỗi tải phần \(chunkIdx + 1)/\(totalChunks) lên TikTok (HTTP \(putCode))."])
+            }
+        }
+
+        return postedMode
+    }
+
+    // MARK: - PKCE & Encoding Helpers
+    private static func randomPKCEVerifier() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func sha256Hex(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func buildSharedCaption(title: String) -> String {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String("\(clean) #cuavietsub #reviewtruyen #hoathinh #xuhuong".prefix(2200))
+    }
+
+    private static func formEncode(_ params: [String: String]) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return params.map { k, v in
+            let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
+            let ev = v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+    }
+}

@@ -23,6 +23,7 @@ struct StudioView: View {
     @State private var showThumbPhotoPicker = false
     @State private var showPlayer = false
     @State private var showShare = false
+    @State private var showTikTokShare = false
 
     var body: some View {
         NavigationView {
@@ -177,7 +178,7 @@ struct StudioView: View {
                             HStack {
                                 Image(systemName: "play.rectangle.fill")
                                     .foregroundColor(.red)
-                                Text("Tiêu đề & Thumbnail YouTube")
+                                Text("Tiêu đề & Thumbnail (YouTube + TikTok)")
                                     .font(.caption.weight(.bold))
                                     .foregroundColor(.secondary)
                                 Spacer()
@@ -358,6 +359,22 @@ struct StudioView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                 }
                             }
+                            if engine.lastTikTokOutputURL != nil {
+                                Button {
+                                    if !engine.lastSharedCaption.isEmpty {
+                                        UIPasteboard.general.string = engine.lastSharedCaption
+                                    }
+                                    showTikTokShare = true
+                                } label: {
+                                    Label("Đăng TikTok (đã ghép Outro + copy tiêu đề)", systemImage: "music.note.tv.fill")
+                                        .font(.subheadline.weight(.bold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(Color.pink.opacity(0.22))
+                                        .foregroundColor(.pink)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
                         }
                         .padding(14)
                         .background(Color.green.opacity(0.12))
@@ -511,6 +528,11 @@ struct StudioView: View {
             .sheet(isPresented: $showShare) {
                 if let outURL = engine.lastOutputURL {
                     ShareSheet(items: [outURL])
+                }
+            }
+            .sheet(isPresented: $showTikTokShare) {
+                if let ttURL = engine.lastTikTokOutputURL {
+                    ShareSheet(items: [ttURL])
                 }
             }
         }
