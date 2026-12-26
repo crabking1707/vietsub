@@ -58,6 +58,9 @@ final class VideoProcessingEngine: ObservableObject {
         let autoYT = settings.autoUploadYouTube
         let ytClientID = settings.youtubeOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let ytPrivacy = settings.youtubePrivacyStatus
+        let ytEpisode = settings.youtubeEpisode
+        let ytSeriesTitle = settings.youtubeSeriesTitle
+        let ytThumbStyle = settings.thumbnailStyle
 
         currentTask = Task {
             let jobTempDir = FileStorageManager.shared.tempFolderURL
@@ -245,6 +248,8 @@ final class VideoProcessingEngine: ObservableObject {
                     let meta = await YouTubeManager.generateMetadata(
                         segments: allGlobalSegments,
                         watermarkText: watermarkText,
+                        episodeInput: ytEpisode,
+                        seriesTitleInput: ytSeriesTitle,
                         fallbackBaseName: baseName,
                         geminiAPIKey: geminiKey
                     )
@@ -252,7 +257,9 @@ final class VideoProcessingEngine: ObservableObject {
                     let thumbURL = await YouTubeManager.generateThumbnail(
                         videoURL: finalVideoURL,
                         headline: meta.title,
+                        episodeText: ytEpisode,
                         badgeText: watermarkText,
+                        styleRaw: ytThumbStyle,
                         outputURL: thumbPath
                     )
                     if YouTubeManager.shared.isSignedIn && !ytClientID.isEmpty {

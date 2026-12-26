@@ -94,6 +94,12 @@ enum ProcessingStage: String {
     }
 }
 
+enum ThumbnailStyle: String, CaseIterable, Identifiable {
+    case crimsonPink = "Đỏ Hồng (Sinh Tồn / Kinh Dị)"
+    case neonEmerald = "Xanh Ngọc (Huyền Ảo / Sơn Hải)"
+    var id: String { rawValue }
+}
+
 enum ExportResolution: String, CaseIterable, Identifiable {
     case hd720 = "720p (Siêu nhanh - Video 1-2 tiếng)"
     case fullHD = "1080p (Nét cao)"
@@ -128,4 +134,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("autoUploadYouTube") var autoUploadYouTube: Bool = true
     @AppStorage("youtubeOAuthClientID") var youtubeOAuthClientID: String = "525660306074-igoq14001guqdrcrjjmpt67m3r43b9j1.apps.googleusercontent.com"
     @AppStorage("youtubePrivacyStatus") var youtubePrivacyStatus: String = "public"
+    @AppStorage("youtubeEpisode") var youtubeEpisode: String = "1-21"
+    @AppStorage("youtubeSeriesTitle") var youtubeSeriesTitle: String = ""
+    @AppStorage("thumbnailStyle") var thumbnailStyle: String = ThumbnailStyle.crimsonPink.rawValue
 }

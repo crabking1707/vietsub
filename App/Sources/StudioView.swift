@@ -139,6 +139,52 @@ struct StudioView: View {
                         .disabled(engine.isProcessing)
                     }
 
+                    // Quick YouTube Title & Thumbnail Card (Tập X | Tên Truyện | Cua vietsub)
+                    if !engine.isProcessing {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Image(systemName: "play.rectangle.fill")
+                                    .foregroundColor(.red)
+                                Text("Tiêu đề & Thumbnail YouTube")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Picker("Kiểu ảnh bìa", selection: $settings.thumbnailStyle) {
+                                    Text("Đỏ Hồng").tag(ThumbnailStyle.crimsonPink.rawValue)
+                                    Text("Xanh Ngọc").tag(ThumbnailStyle.neonEmerald.rawValue)
+                                }
+                                .pickerStyle(.menu)
+                                .font(.caption.weight(.semibold))
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("Số tập (VD: 1-21)", text: $settings.youtubeEpisode)
+                                    .font(.subheadline)
+                                    .padding(9)
+                                    .background(Color(UIColor.tertiarySystemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .frame(width: 120)
+
+                                TextField("Tên truyện (để trống = tự tạo)", text: $settings.youtubeSeriesTitle)
+                                    .font(.subheadline)
+                                    .padding(9)
+                                    .background(Color(UIColor.tertiarySystemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+
+                            let epPreview = settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let namePreview = settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tự tạo theo nội dung video" : settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let brandPreview = settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cua vietsub" : settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Text("Mẫu: Tập \(epPreview) | \(namePreview) | \(brandPreview)")
+                                .font(.caption2)
+                                .foregroundColor(.cyan)
+                                .lineLimit(1)
+                        }
+                        .padding(12)
+                        .background(Color(UIColor.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+
                     // Main Action OR Live Progress Card
                     if engine.isProcessing {
                         VStack(spacing: 12) {
