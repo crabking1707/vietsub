@@ -5,6 +5,27 @@ import Speech
 import Vision
 import UIKit
 
+private final class LazySubtitleFrameCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastIdx: Int = -1
+    private var lastImg: CIImage?
+
+    func image(for idx: Int, text: String, size: CGSize, topRatio: Double, heightRatio: Double, stripRect: CGRect) -> CIImage {
+        lock.lock()
+        defer { lock.unlock() }
+        if idx == lastIdx, let cached = lastImg { return cached }
+        let img = VideoProcessingEngine.makeSubtitleCIImage(
+            size: size,
+            text: text,
+            topRatio: topRatio,
+            heightRatio: heightRatio
+        ).cropped(to: stripRect)
+        lastIdx = idx
+        lastImg = img
+        return img
+    }
+}
+
 @MainActor
 final class VideoProcessingEngine: ObservableObject {
     @Published var isProcessing: Bool = false
@@ -1324,26 +1345,7 @@ final class VideoProcessingEngine: ObservableObject {
         let ends = mappedSegments.map(\.end)
         let texts = mappedSegments.map { $0.vietnameseText.uppercased() }
         let renderCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
-        final class LazySubCache {
-            private let lock = NSLock()
-            private var lastIdx: Int = -1
-            private var lastImg: CIImage?
-            func image(for idx: Int, text: String, size: CGSize, topRatio: Double, heightRatio: Double, stripRect: CGRect) -> CIImage {
-                lock.lock()
-                defer { lock.unlock() }
-                if idx == lastIdx, let cached = lastImg { return cached }
-                let img = VideoProcessingEngine.makeSubtitleCIImage(
-                    size: size,
-                    text: text,
-                    topRatio: topRatio,
-                    heightRatio: heightRatio
-                ).cropped(to: stripRect)
-                lastIdx = idx
-                lastImg = img
-                return img
-            }
-        }
-        let subCache = LazySubCache()
+        let subCache = LazySubtitleFrameCache()
 
         let preset = useFullHD ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720
         var lastExportError: Error?
@@ -1535,7 +1537,7 @@ final class VideoProcessingEngine: ObservableObject {
         return CIImage(image: img) ?? CIImage.empty()
     }
 
-    private static func makeSubtitleCIImage(size: CGSize, text: String, topRatio: Double, heightRatio: Double) -> CIImage {
+    nonisolated static func makeSubtitleCIImage(size: CGSize, text: String, topRatio: Double, heightRatio: Double) -> CIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
