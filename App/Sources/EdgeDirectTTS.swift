@@ -24,9 +24,9 @@ enum EdgeDirectTTS {
         let neededWps = Double(words) / max(0.65, slotDuration)
         // Normal Vietnamese Edge Neural speed is ~3.3 words/sec
         if neededWps <= 3.3 { return 10 }
-        let ratio = (neededWps / 3.3) - 1.0
+        let ratio = (neededWps / 3.2) - 1.0
         let pct = Int((ratio * 100.0).rounded())
-        return min(45, max(12, pct + 6))
+        return min(65, max(12, pct + 10))
     }
 
     /// Primary entry point: tries Edge Neural WS -> Google Translate MP3 -> Serial iOS WAV.

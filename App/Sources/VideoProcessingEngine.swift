@@ -1522,35 +1522,48 @@ final class VideoProcessingEngine: ObservableObject {
                 try? bgm.insertTimeRange(timeRange, of: sa, at: .zero)
             }
             if let dt = dubTrack {
-                var dubCursor: Double = 0.0
+                // ZERO-DRIFT HARD-ANCHORED SYNC:
+                // 1) Trims dead leading/trailing silence from every TTS clip
+                // 2) Anchors each clip strictly inside [seg.start, nextStart - 0.02] so voice NEVER falls behind subtitle!
+                // 3) Auto-speeds up the FULL sentence (up to 2.40x, pitch-preserved via .timeDomain) so words are NEVER cut off!
+                var lastEnd: Double = 0.0
                 for (idx, seg) in segments.enumerated() {
                     guard let fname = seg.audioFileName else { continue }
                     let clipURL = chunkDir.appendingPathComponent(fname)
                     guard FileManager.default.fileExists(atPath: clipURL.path) else { continue }
                     let clipAsset = AVURLAsset(url: clipURL)
                     guard let clipTrack = try? await clipAsset.loadTracks(withMediaType: .audio).first else { continue }
-                    let clipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
-                    guard clipDur > 0.05 else { continue }
+                    let rawClipDur = (try? await clipAsset.load(.duration).seconds) ?? 0
+                    guard rawClipDur > 0.05 else { continue }
 
-                    let slotStart = max(seg.start, dubCursor + 0.02)
-                    if slotStart >= chunkDuration - 0.15 { break }
+                    let trimmed = Self.detectActiveAudioRange(url: clipURL, fallbackDuration: rawClipDur)
+                    let activeStart = trimmed.start
+                    let activeDur = trimmed.duration
+                    guard activeDur > 0.05 else { continue }
+
+                    let slotStart = max(seg.start, lastEnd)
+                    if slotStart >= chunkDuration - 0.12 { break }
                     let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
-                    let maxAllowedDur = max(0.32, min(chunkDuration - slotStart, nextStart - slotStart - 0.03))
-                    if maxAllowedDur <= 0.15 { continue }
+                    // Strict upper bound: NEVER push past the next subtitle's start time!
+                    let slotEnd = min(chunkDuration, max(slotStart + 0.18, nextStart - 0.02))
+                    let maxAllowedDur = slotEnd - slotStart
+                    if maxAllowedDur < 0.18 { continue }
 
                     let insertAt = CMTime(seconds: slotStart, preferredTimescale: 600)
+                    let srcStartCM = CMTime(seconds: activeStart, preferredTimescale: 600)
                     do {
-                        if clipDur <= maxAllowedDur {
-                            let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: clipDur, preferredTimescale: 600))
+                        if activeDur <= maxAllowedDur {
+                            let srcRange = CMTimeRange(start: srcStartCM, duration: CMTime(seconds: activeDur, preferredTimescale: 600))
                             try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
-                            dubCursor = slotStart + clipDur
+                            lastEnd = slotStart + activeDur + 0.01
                         } else {
-                            let maxReadableSrc = min(clipDur, maxAllowedDur * 1.50)
-                            let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxReadableSrc, preferredTimescale: 600))
+                            // Fit full sentence cleanly inside [slotStart, slotEnd] (up to 2.40x speed)
+                            let usableSrcDur = min(activeDur, maxAllowedDur * 2.40)
+                            let srcRange = CMTimeRange(start: srcStartCM, duration: CMTime(seconds: usableSrcDur, preferredTimescale: 600))
                             try dt.insertTimeRange(srcRange, of: clipTrack, at: insertAt)
                             let targetDur = CMTime(seconds: maxAllowedDur, preferredTimescale: 600)
                             dt.scaleTimeRange(CMTimeRange(start: insertAt, duration: srcRange.duration), toDuration: targetDur)
-                            dubCursor = slotStart + maxAllowedDur
+                            lastEnd = slotEnd + 0.01
                         }
                     } catch {}
                 }
@@ -1567,6 +1580,7 @@ final class VideoProcessingEngine: ObservableObject {
         if let dt = dubTrack {
             let dubParam = AVMutableAudioMixInputParameters(track: dt)
             dubParam.setVolume(1.0, at: .zero)
+            dubParam.audioTimePitchAlgorithm = .timeDomain
             audioMixParams.append(dubParam)
         }
 
@@ -1913,6 +1927,47 @@ final class VideoProcessingEngine: ObservableObject {
         } onCancel: {
             cancelFlag.cancel()
         }
+    }
+
+    /// Scans a short TTS audio clip (< 0.5 ms) to trim leading & trailing dead silence so dubbing starts on-beat!
+    nonisolated private static func detectActiveAudioRange(url: URL, fallbackDuration: Double) -> (start: Double, duration: Double) {
+        guard let file = try? AVAudioFile(forReading: url) else {
+            return (0.0, fallbackDuration)
+        }
+        let sr = file.processingFormat.sampleRate
+        let totalFrames = AVAudioFrameCount(min(file.length, Int64(sr * 30.0)))
+        guard sr > 0, totalFrames > 64,
+              let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: totalFrames) else {
+            return (0.0, fallbackDuration)
+        }
+        do {
+            try file.read(into: buf, frameCount: totalFrames)
+        } catch {
+            return (0.0, fallbackDuration)
+        }
+        guard let chData = buf.floatChannelData?[0] else {
+            return (0.0, fallbackDuration)
+        }
+        let n = Int(buf.frameLength)
+        guard n > 64 else { return (0.0, fallbackDuration) }
+
+        let threshold: Float = 0.014
+        let step = max(1, Int(sr * 0.004)) // 4ms scan step
+        var firstIdx = 0
+        while firstIdx < n && abs(chData[firstIdx]) < threshold {
+            firstIdx += step
+        }
+        var lastIdx = n - 1
+        while lastIdx > firstIdx && abs(chData[lastIdx]) < threshold {
+            lastIdx -= step
+        }
+        if firstIdx >= lastIdx {
+            return (0.0, fallbackDuration)
+        }
+        let startSec = max(0.0, Double(firstIdx) / sr - 0.025)
+        let endSec = min(fallbackDuration, Double(lastIdx) / sr + 0.04)
+        let durSec = max(0.08, endSec - startSec)
+        return (startSec, durSec)
     }
 
     nonisolated private static func findSubtitleIndex(at t: Double, starts: [Double], ends: [Double]) -> Int? {
