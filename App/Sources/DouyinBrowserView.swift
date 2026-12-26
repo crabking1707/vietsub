@@ -22,6 +22,33 @@ struct DouyinTopicChip: Identifiable {
     let zhQuery: String
 }
 
+enum DouyinSearchStyle: String, CaseIterable, Identifiable {
+    case chibiShadiao = "Kiểu Hàn Beta (2D)"
+    case manhua2D = "Truyện 2D (Manhua)"
+    case anime3D = "Hoạt Hình 3D"
+    case rawFree = "Tìm Tự Do"
+
+    var id: String { rawValue }
+
+    var zhSuffix: String {
+        switch self {
+        case .chibiShadiao: return "沙雕动画"
+        case .manhua2D: return "动态漫画 漫剧"
+        case .anime3D: return "国漫3D 动漫解说"
+        case .rawFree: return ""
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .chibiShadiao: return "Kiểu Hàn Beta"
+        case .manhua2D: return "Truyện 2D"
+        case .anime3D: return "3D Trung"
+        case .rawFree: return "Tự Do"
+        }
+    }
+}
+
 final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     @Published var currentPageURL: String = "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video"
     @Published var detectedVideoURL: String = ""
@@ -98,6 +125,23 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
             self.canGoBack = webView.canGoBack
             if let u = webView.url?.absoluteString {
                 self.currentPageURL = u
+                if u.contains("so.douyin.com") && !u.contains("tab=video") {
+                    let clickVideoTabJS = """
+                    (function() {
+                        if (window.__cuaClickedVideoTab) return;
+                        var els = Array.from(document.querySelectorAll('a, div, span, li'));
+                        for (var i = 0; i < els.length; i++) {
+                            var t = (els[i].innerText || '').trim();
+                            if (t === '视频' && els[i].getBoundingClientRect().top > 40 && els[i].getBoundingClientRect().top < 220) {
+                                window.__cuaClickedVideoTab = true;
+                                els[i].click();
+                                break;
+                            }
+                        }
+                    })();
+                    """
+                    webView.evaluateJavaScript(clickVideoTabJS, completionHandler: nil)
+                }
             }
             self.scanActiveVideoNow()
         }
@@ -166,6 +210,8 @@ struct DouyinBrowserView: View {
     @StateObject private var web = DouyinWebController()
 
     @State private var searchText: String = ""
+    @State private var selectedStyle: DouyinSearchStyle = .chibiShadiao
+    @State private var lastBuiltZhQuery: String = ""
     @State private var isTranslatingSearch: Bool = false
     @State private var isDownloading: Bool = false
     @State private var downloadMessage: String = ""
@@ -177,12 +223,14 @@ struct DouyinBrowserView: View {
     @State private var mergeProgressText: String = ""
 
     private let topics: [DouyinTopicChip] = [
-        DouyinTopicChip(label: "Hài Chibi (Hàn Beta)", zhQuery: "沙雕动画"),
-        DouyinTopicChip(label: "Quy Tắc Quái Đàm", zhQuery: "规则怪谈动画"),
-        DouyinTopicChip(label: "Sơn Hải Kinh", zhQuery: "山海经动画"),
-        DouyinTopicChip(label: "Mạt Thế Sinh Tồn", zhQuery: "末世生存动画"),
-        DouyinTopicChip(label: "Tu Tiên / Huyền Huyễn", zhQuery: "玄幻动漫解说"),
-        DouyinTopicChip(label: "Hoạt Hình 3D", zhQuery: "国漫3D解说")
+        DouyinTopicChip(label: "Hàn Beta / Chibi", zhQuery: "沙雕动画 合集"),
+        DouyinTopicChip(label: "Học Đường Tình Yêu", zhQuery: "沙雕动画 校园 恋爱 甜宠"),
+        DouyinTopicChip(label: "Ký Túc Xá Sinh Tồn", zhQuery: "沙雕动画 宿舍 生存"),
+        DouyinTopicChip(label: "Quy Tắc Quái Đàm", zhQuery: "沙雕动画 规则怪谈 合集"),
+        DouyinTopicChip(label: "Sơn Hải Kinh", zhQuery: "山海经 沙雕动画 合集"),
+        DouyinTopicChip(label: "Mạt Thế / Xuyên Không", zhQuery: "沙雕动画 末世 重生"),
+        DouyinTopicChip(label: "Truyện 2D Ngôn Tình", zhQuery: "动态漫画 校园 恋爱"),
+        DouyinTopicChip(label: "Tu Tiên / Hệ Thống", zhQuery: "沙雕动画 修仙 系统")
     ]
 
     var body: some View {
@@ -207,7 +255,7 @@ struct DouyinBrowserView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass")
                                 .foregroundColor(.secondary)
-                            TextField("Tìm phim hoạt hình (VD: sinh tồn ký túc xá...)", text: $searchText)
+                            TextField("Gõ chủ đề (VD: học sinh tình yêu, ký túc xá...)", text: $searchText)
                                 .font(.subheadline)
                                 .submitLabel(.search)
                                 .onSubmit { performSearch() }
@@ -238,6 +286,37 @@ struct DouyinBrowserView: View {
                                     .padding(.vertical, 8)
                                     .background(Color.cyan)
                                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        }
+                    }
+
+                    // Auto Style Booster (locks Douyin results to sample video genre!)
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                            .foregroundColor(.yellow)
+                        Text("Lọc mẫu:")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(DouyinSearchStyle.allCases) { style in
+                                    let active = (selectedStyle == style)
+                                    Button {
+                                        selectedStyle = style
+                                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            performSearch()
+                                        }
+                                    } label: {
+                                        Text(style.shortLabel)
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(active ? Color.yellow : Color(UIColor.tertiarySystemBackground))
+                                            .foregroundColor(active ? .black : .primary)
+                                            .clipShape(Capsule())
+                                    }
+                                }
                             }
                         }
                     }
@@ -546,24 +625,122 @@ struct DouyinBrowserView: View {
     }
 
     private func openDouyinSearch(zhQuery: String) {
+        lastBuiltZhQuery = zhQuery
         let encoded = zhQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? zhQuery
         web.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
     }
 
     private func translateVietnameseToChinese(_ text: String) async -> String {
-        guard let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=\(encoded)") else {
-            return text
+        let style = selectedStyle
+        let lower = text.lowercased()
+
+        // 1. Auto-detect if user explicitly mentioned 2D chibi / 3D / manhua, and strip generic filler words
+        //    that make Google Translate output "二维卡通" (which returns 3D Pixar AI slop on Douyin!)
+        var cleaned = lower
+        let fillerPhrases = [
+            "phim hoạt hình 2d", "phim hoat hinh 2d",
+            "phim hoạt hình 3d", "phim hoat hinh 3d",
+            "hoạt hình 2d", "hoat hinh 2d",
+            "hoạt hình 3d", "hoat hinh 3d",
+            "phim hoạt hình trung quốc", "hoạt hình trung quốc",
+            "phim hoạt hình", "phim hoat hinh",
+            "hoạt hình", "hoat hinh",
+            "trung quốc", "trung quoc",
+            "review phim", "vietsub", "video", "phim", "2d", "3d"
+        ]
+        for f in fillerPhrases {
+            cleaned = cleaned.replacingOccurrences(of: f, with: " ")
         }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            if let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
-               let first = arr.first as? [Any] {
-                let zh = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
-                if !zh.isEmpty { return zh + " 动画" }
+
+        // 2. Map common Vietnamese anime/storytelling terms to REAL Douyin Chinese tags
+        let douyinGlossary: [(String, String)] = [
+            ("hàn beta", "韩贝塔"),
+            ("han beta", "韩贝塔"),
+            ("ký túc xá", "宿舍"),
+            ("ky tuc xa", "宿舍"),
+            ("sinh tồn", "生存"),
+            ("sinh ton", "生存"),
+            ("quy tắc quái đàm", "规则怪谈"),
+            ("quy tac quai dam", "规则怪谈"),
+            ("quy tắc", "规则怪谈"),
+            ("quái đàm", "规则怪谈"),
+            ("sơn hải kinh", "山海经"),
+            ("son hai kinh", "山海经"),
+            ("huyền vũ tứ tượng", "玄武 四象 山海经"),
+            ("học sinh", "校园"),
+            ("hoc sinh", "校园"),
+            ("học đường", "校园"),
+            ("hoc duong", "校园"),
+            ("trường học", "校园"),
+            ("tình yêu", "恋爱 甜宠"),
+            ("tinh yeu", "恋爱 甜宠"),
+            ("ngôn tình", "恋爱 甜宠"),
+            ("yêu đương", "恋爱"),
+            ("mạt thế", "末世"),
+            ("mat the", "末世"),
+            ("tận thế", "末世"),
+            ("xuyên không", "穿越"),
+            ("xuyen khong", "穿越"),
+            ("trọng sinh", "重生"),
+            ("trong sinh", "重生"),
+            ("tu tiên", "修仙"),
+            ("tu tien", "修仙"),
+            ("huyền huyễn", "玄幻"),
+            ("hệ thống", "系统"),
+            ("he thong", "系统"),
+            ("tổng tài", "霸总"),
+            ("vả mặt", "打脸 逆袭"),
+            ("phản công", "逆袭"),
+            ("kinh dị", "恐怖 灵异"),
+            ("kinh di", "恐怖 灵异"),
+            ("hài hước", "搞笑"),
+            ("hài", "搞笑"),
+            ("tổng hợp", "合集"),
+            ("full", "合集")
+        ]
+
+        var matchedTags: [String] = []
+        for (vi, zh) in douyinGlossary {
+            if cleaned.contains(vi) {
+                if !matchedTags.contains(zh) {
+                    matchedTags.append(zh)
+                }
+                cleaned = cleaned.replacingOccurrences(of: vi, with: " ")
             }
-        } catch {}
-        return text
+        }
+
+        // Clean leftover whitespace
+        let leftover = cleaned
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        var translatedLeftover = ""
+        if !leftover.isEmpty,
+           let encoded = leftover.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=vi&tl=zh-CN&dt=t&q=\(encoded)") {
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                if let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
+                   let first = arr.first as? [Any] {
+                    translatedLeftover = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } catch {}
+        }
+
+        // 3. Assemble crisp Douyin-native query: [Style Tag] + [Matched Niche Tags] + [Translated Topic]
+        var parts: [String] = []
+        if !style.zhSuffix.isEmpty {
+            parts.append(style.zhSuffix)
+        }
+        parts.append(contentsOf: matchedTags)
+        if !translatedLeftover.isEmpty {
+            parts.append(translatedLeftover)
+        }
+
+        let finalQuery = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalQuery.isEmpty ? (style.zhSuffix.isEmpty ? text : style.zhSuffix) : finalQuery
     }
 
     // MARK: - Download Current Sniffed Video Stream OR Page Link
