@@ -31,6 +31,7 @@ struct SettingsView: View {
             Form {
                 Group {
                     cloudTurboSection
+                    aiTranslationStyleSection
                     Section(
                         header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện"),
                     footer: Text("Hỗ trợ giọng Cô Gái Hoạt Ngôn (CapCut/TikTok gốc như Linh Meow Vietsub) qua đăng nhập TikTok 1 chạm, cộng thêm Edge Neural v2 (Hoài My / Nam Minh) đã sửa lỗi 403 nên không còn rơi về giọng Google.")
@@ -669,6 +670,57 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var aiTranslationStyleSection: some View {
+        Section(
+            header: Text("✨ AI Dịch Tiếng Việt Tự Nhiên (Chuẩn CapCut)"),
+            footer: Text("Dịch theo lô 25 câu kèm ngữ cảnh trượt 4 câu trước, gửi kèm thời lượng từng câu để siết độ dài (~15–20 ký tự/giây) và chống lặp từ đệm dịch máy.")
+        ) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Phong cách dịch")
+                    .font(.subheadline)
+                Picker("Phong cách dịch", selection: $settings.aiTranslateStyle) {
+                    ForEach(AITranslationStyle.allCases) { st in
+                        Text(st.rawValue).tag(st.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Xưng hô & bối cảnh (tùy chọn)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextField("VD: Mình - các bạn, Ta - ngươi, Anh - em...", text: $settings.aiTranslatePronouns)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(["Mình - các bạn", "Tui - mấy bà", "Anh - em", "Ta - ngươi", "Tự động"], id: \.self) { chip in
+                            Button {
+                                settings.aiTranslatePronouns = (chip == "Tự động") ? "" : chip
+                            } label: {
+                                Text(chip)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.indigo.opacity(0.18))
+                                    .foregroundColor(.indigo)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            Toggle("Siết độ dài theo thời lượng gốc (~15–20 kt/s)", isOn: $settings.aiTightDuration)
+                .tint(.indigo)
+            Toggle("Chống lặp từ & câu cực mạnh (ngữ cảnh 4 câu)", isOn: $settings.aiAntiRepeat)
+                .tint(.indigo)
         }
     }
 

@@ -164,6 +164,27 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
 }
 
 
+enum AITranslationStyle: String, CaseIterable, Identifiable, Sendable {
+    case storytelling = "Kể chuyện, review mượt mà (Storytelling)"
+    case casual = "Gần gũi, đời thường (TikTok / Vlog / Reels)"
+    case podcast = "Chia sẻ kiến thức, podcast thân thiện"
+    case genz = "Hài hước, trẻ trung (Gen Z)"
+    var id: String { rawValue }
+
+    var promptDescription: String {
+        switch self {
+        case .casual:
+            return "Gần gũi, đời thường như người Việt nói chuyện ngoài đời trên TikTok/Vlog/Reels. Tự nhiên, ấm áp, dễ nghe, không kiểu cách sách vở."
+        case .storytelling:
+            return "Kể chuyện, review mượt mà, giàu cảm xúc, nhịp câu uyển chuyển và cuốn hút người xem."
+        case .podcast:
+            return "Chia sẻ kiến thức thân thiện, điềm đạm, mạch lạc như cuộc trò chuyện podcast chuyên nghiệp nhưng vẫn gần gũi."
+        case .genz:
+            return "Trẻ trung, hài hước, bắt trend nhẹ nhàng đúng chất Gen Z Việt Nam nhưng vẫn dễ hiểu, không lố hay gượng gạo."
+        }
+    }
+}
+
 enum CloudTurboMode: String, CaseIterable, Identifiable, Sendable {
     case fullCloudGPU = "Full Cloud GPU (Server T4 trọn gói 15–20×)"
     case hybridAudio = "Lai Máy + Cloud (Server tách thoại & giọng, iPhone dựng)"
@@ -186,6 +207,11 @@ final class AppSettings: ObservableObject {
     @AppStorage("turboRenderMode_v3") var turboRenderMode: Bool = true
     @AppStorage("cloudTurboServerURL_v3") var cloudTurboServerURL: String = ""
     @AppStorage("cloudTurboMode_v3") var cloudTurboMode: String = CloudTurboMode.off.rawValue
+    // AI Dich Tieng Viet Tu Nhien (tich hop tu engine CapCut AI Sliding-Context)
+    @AppStorage("aiTranslateStyle_v3") var aiTranslateStyle: String = AITranslationStyle.storytelling.rawValue
+    @AppStorage("aiTranslatePronouns_v3") var aiTranslatePronouns: String = ""
+    @AppStorage("aiTightDuration_v3") var aiTightDuration: Bool = true
+    @AppStorage("aiAntiRepeat_v3") var aiAntiRepeat: Bool = true
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
 

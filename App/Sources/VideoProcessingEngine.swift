@@ -44,13 +44,6 @@ private final class LazySubtitleFrameCache: @unchecked Sendable {
     }
 }
 
-private struct ChunkOutcome: Sendable {
-    let idx: Int
-    let outURL: URL
-    let segments: [SubtitleSegment]
-    let duration: Double
-}
-
 @MainActor
 final class VideoProcessingEngine: ObservableObject {
     @Published var isProcessing: Bool = false
@@ -190,6 +183,10 @@ final class VideoProcessingEngine: ObservableObject {
         let customMusicURLs = settings.resolvedCustomMusicURLs()
         let customMusicVolume = Float(settings.customMusicVolume)
         let turboRenderMode = settings.turboRenderMode
+        let aiStyle = AITranslationStyle(rawValue: settings.aiTranslateStyle) ?? .storytelling
+        let aiPronouns = settings.aiTranslatePronouns.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aiTightDuration = settings.aiTightDuration
+        let aiAntiRepeat = settings.aiAntiRepeat
         let cloudMode = CloudTurboMode(rawValue: settings.cloudTurboMode) ?? .off
         let cleanCloudURL: String = {
             var s = settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -313,9 +310,10 @@ final class VideoProcessingEngine: ObservableObject {
                     }
 
                     // =========================================================================
-                    // FAST PATH C: ON-DEVICE HYPER-TURBO (5-8x Faster + Cross-Chunk Pipelining!)
+                    // FAST PATH C: ON-DEVICE ULTRA-TURBO (Single Dedicated HW H.264 720p 30fps
+                    //              + Separate-Asset Background Prefetch -> Zero VideoToolbox Stall!)
                     // =========================================================================
-                    let effectiveChunkMins = turboRenderMode ? (isLowRAM ? 5 : 10) : chunkMinutes
+                    let effectiveChunkMins = turboRenderMode ? 5 : chunkMinutes
                     let chunkLen = Double(effectiveChunkMins * 60)
                     let totalChunks = max(1, Int(ceil(totalDuration / chunkLen)))
                     var exportedChunkURLs: [URL] = []
@@ -327,159 +325,98 @@ final class VideoProcessingEngine: ObservableObject {
                     let prebuiltSegments: [SubtitleSegment]? = hybridPrebuiltSegments
                     let hasPrebuiltAudio = (prebuiltSegments != nil)
 
-                    // =========================================================================
-                    // ULTRA-TURBO DUAL-STREAM PARALLEL ENGINE (2x Hardware VideoToolbox on iPhone 11+!)
-                    // Runs 2 full chunk pipelines simultaneously (OCR + Translate + 16x TTS + H.264 720p 30fps)!
-                    // On < 3GB RAM devices (iPhone 7), uses 1 GPU render stream + pipelined prefetch to keep RAM safe.
-                    // =========================================================================
-                    let canDualRender = turboRenderMode && !isLowRAM && totalChunks > 1 && !slowDownVideo && customMusicURLs.isEmpty
+                    var prefetchedTask: Task<[SubtitleSegment], Error>? = nil
+                    var prefetchedDir: URL? = nil
 
-                    if canDualRender {
-                        var resultsByIdx: [Int: ChunkOutcome] = [:]
-                        var completedCount = 0
-                        let maxParallelChunks = 2
+                    for chunkIdx in 0..<totalChunks {
+                        try Task.checkCancellation()
+                        let chunkStart = Double(chunkIdx) * chunkLen
+                        let chunkEnd = min(totalDuration, chunkStart + chunkLen)
+                        let chunkDur = chunkEnd - chunkStart
+                        let baseProgress = Double(chunkIdx) / Double(totalChunks)
+                        let chunkWeight = 0.94 / Double(totalChunks)
 
-                        try await withThrowingTaskGroup(of: ChunkOutcome.self) { group in
-                            var nextIdx = 0
-                            while nextIdx < min(maxParallelChunks, totalChunks) {
-                                let cIdx = nextIdx
-                                nextIdx += 1
-                                group.addTask {
-                                    try await self.runDualStreamChunk(
-                                        cIdx: cIdx,
-                                        totalChunks: totalChunks,
-                                        chunkLen: chunkLen,
-                                        totalDuration: totalDuration,
-                                        hasPrebuiltAudio: hasPrebuiltAudio,
-                                        hybridAudioDir: hybridAudioDir,
-                                        jobTempDir: jobTempDir,
-                                        asset: asset,
-                                        prebuiltSegments: prebuiltSegments,
-                                        recogMode: recogMode,
-                                        sourceLang: sourceLang,
-                                        blurTopRatio: blurTopRatio,
-                                        blurHeightRatio: blurHeightRatio,
-                                        turboRenderMode: turboRenderMode,
-                                        geminiKey: geminiKey,
-                                        speechRate: speechRate,
-                                        voiceId: voiceId,
-                                        useEdgeDirect: useEdgeDirect,
-                                        voiceEngineMode: voiceEngineMode,
-                                        useReviewServer: useReviewServer,
-                                        cleanVoiceServerURL: cleanVoiceServerURL,
-                                        reviewNeuralVoice: reviewNeuralVoice,
-                                        reviewPitchHz: reviewPitchHz,
-                                        useGeminiTTS: useGeminiTTS,
-                                        geminiTTSVoice: geminiTTSVoice,
-                                        ttsWorkers: ttsWorkers,
-                                        watermarkText: showWatermark ? watermarkText : "",
-                                        bgmVolume: bgmVolume,
-                                        useFullHD: useFullHD
-                                    )
-                                }
-                            }
+                        currentChunkInfo = totalChunks > 1
+                            ? "⚡ Đoạn \(chunkIdx + 1)/\(totalChunks) (\(Self.formatClock(chunkStart)) – \(Self.formatClock(chunkEnd)))"
+                            : "Thời lượng: \(Self.formatClock(totalDuration))"
 
-                            for try await outcome in group {
-                                resultsByIdx[outcome.idx] = outcome
-                                completedCount += 1
-                                self.progress = max(self.progress, min(0.94, Double(completedCount) / Double(totalChunks) * 0.94))
-                                self.currentChunkInfo = "⚡ Đã xong \(completedCount)/\(totalChunks) đoạn (2 luồng GPU song song)"
-                                if nextIdx < totalChunks {
-                                    let cIdx = nextIdx
-                                    nextIdx += 1
-                                    group.addTask {
-                                        try await self.runDualStreamChunk(
-                                            cIdx: cIdx,
-                                            totalChunks: totalChunks,
-                                            chunkLen: chunkLen,
-                                            totalDuration: totalDuration,
-                                            hasPrebuiltAudio: hasPrebuiltAudio,
-                                            hybridAudioDir: hybridAudioDir,
-                                            jobTempDir: jobTempDir,
-                                            asset: asset,
-                                            prebuiltSegments: prebuiltSegments,
-                                            recogMode: recogMode,
-                                            sourceLang: sourceLang,
-                                            blurTopRatio: blurTopRatio,
-                                            blurHeightRatio: blurHeightRatio,
-                                            turboRenderMode: turboRenderMode,
-                                            geminiKey: geminiKey,
-                                            speechRate: speechRate,
-                                            voiceId: voiceId,
-                                            useEdgeDirect: useEdgeDirect,
-                                            voiceEngineMode: voiceEngineMode,
-                                            useReviewServer: useReviewServer,
-                                            cleanVoiceServerURL: cleanVoiceServerURL,
-                                            reviewNeuralVoice: reviewNeuralVoice,
-                                            reviewPitchHz: reviewPitchHz,
-                                            useGeminiTTS: useGeminiTTS,
-                                            geminiTTSVoice: geminiTTSVoice,
-                                            ttsWorkers: ttsWorkers,
-                                            watermarkText: showWatermark ? watermarkText : "",
-                                            bgmVolume: bgmVolume,
-                                            useFullHD: useFullHD
-                                        )
-                                    }
-                                }
-                            }
+                        let chunkDir: URL
+                        let translated: [SubtitleSegment]
+
+                        if let pending = prefetchedTask, let pDir = prefetchedDir {
+                            chunkDir = pDir
+                            prefetchedTask = nil
+                            prefetchedDir = nil
+                            translated = try await pending.value
+                        } else {
+                            chunkDir = hasPrebuiltAudio
+                                ? hybridAudioDir
+                                : jobTempDir.appendingPathComponent("chunk_\(chunkIdx)", isDirectory: true)
+                            try? FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
+                            let prepAsset = AVURLAsset(url: videoURL)
+                            translated = try await self.prepareChunkData(
+                                asset: prepAsset,
+                                idx: chunkIdx,
+                                totalChunks: totalChunks,
+                                cStart: chunkStart,
+                                cDur: chunkDur,
+                                cDir: chunkDir,
+                                prebuiltSegments: prebuiltSegments,
+                                recogMode: recogMode,
+                                sourceLang: sourceLang,
+                                blurTopRatio: blurTopRatio,
+                                blurHeightRatio: blurHeightRatio,
+                                turboRenderMode: turboRenderMode,
+                                geminiKey: geminiKey,
+                                aiStyle: aiStyle,
+                                aiPronouns: aiPronouns,
+                                aiTightDuration: aiTightDuration,
+                                aiAntiRepeat: aiAntiRepeat,
+                                speechRate: speechRate,
+                                voiceId: voiceId,
+                                useEdgeDirect: useEdgeDirect,
+                                voiceEngineMode: voiceEngineMode,
+                                useReviewServer: useReviewServer,
+                                cleanVoiceServerURL: cleanVoiceServerURL,
+                                reviewNeuralVoice: reviewNeuralVoice,
+                                reviewPitchHz: reviewPitchHz,
+                                useGeminiTTS: useGeminiTTS,
+                                geminiTTSVoice: geminiTTSVoice,
+                                slowDownVideo: slowDownVideo,
+                                ttsWorkers: ttsWorkers,
+                                reportUI: true
+                            )
                         }
 
-                        for cIdx in 0..<totalChunks {
-                            guard let res = resultsByIdx[cIdx] else { continue }
-                            for seg in res.segments {
-                                allGlobalSegments.append(SubtitleSegment(
-                                    start: seg.start + globalOutputCursor,
-                                    end: seg.end + globalOutputCursor,
-                                    sourceText: seg.sourceText,
-                                    vietnameseText: seg.vietnameseText
-                                ))
-                            }
-                            globalOutputCursor += res.duration
-                            exportedChunkURLs.append(res.outURL)
-                        }
-                    } else {
-                        var prefetchedTask: Task<[SubtitleSegment], Error>? = nil
-                        var prefetchedDir: URL? = nil
-
-                        for chunkIdx in 0..<totalChunks {
-                            try Task.checkCancellation()
-                            let chunkStart = Double(chunkIdx) * chunkLen
-                            let chunkEnd = min(totalDuration, chunkStart + chunkLen)
-                            let chunkDur = chunkEnd - chunkStart
-                            let baseProgress = Double(chunkIdx) / Double(totalChunks)
-                            let chunkWeight = 0.94 / Double(totalChunks)
-
-                            currentChunkInfo = totalChunks > 1
-                                ? "⚡ Đoạn \(chunkIdx + 1)/\(totalChunks) (\(Self.formatClock(chunkStart)) – \(Self.formatClock(chunkEnd)))"
-                                : "Thời lượng: \(Self.formatClock(totalDuration))"
-
-                            let chunkDir: URL
-                            let translated: [SubtitleSegment]
-
-                            if let pending = prefetchedTask, let pDir = prefetchedDir {
-                                chunkDir = pDir
-                                prefetchedTask = nil
-                                prefetchedDir = nil
-                                translated = try await pending.value
-                            } else {
-                                chunkDir = hasPrebuiltAudio
-                                    ? hybridAudioDir
-                                    : jobTempDir.appendingPathComponent("chunk_\(chunkIdx)", isDirectory: true)
-                                try? FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
-                                translated = try await self.prepareChunkData(
-                                    asset: asset,
-                                    idx: chunkIdx,
+                        // Prefetch next chunk (OCR + AI Translate + 16x TTS) on a SEPARATE AVURLAsset
+                        // while the GPU/VideoToolbox encoder renders the current chunk at 100% speed!
+                        if turboRenderMode && !hasPrebuiltAudio && (chunkIdx + 1) < totalChunks {
+                            let nextIdx = chunkIdx + 1
+                            let nextStart = Double(nextIdx) * chunkLen
+                            let nextDur = min(totalDuration, nextStart + chunkLen) - nextStart
+                            let nextDir = jobTempDir.appendingPathComponent("chunk_\(nextIdx)", isDirectory: true)
+                            try? FileManager.default.createDirectory(at: nextDir, withIntermediateDirectories: true)
+                            prefetchedDir = nextDir
+                            prefetchedTask = Task {
+                                let nextAsset = AVURLAsset(url: videoURL)
+                                return try await self.prepareChunkData(
+                                    asset: nextAsset,
+                                    idx: nextIdx,
                                     totalChunks: totalChunks,
-                                    cStart: chunkStart,
-                                    cDur: chunkDur,
-                                    cDir: chunkDir,
-                                    prebuiltSegments: prebuiltSegments,
+                                    cStart: nextStart,
+                                    cDur: nextDur,
+                                    cDir: nextDir,
+                                    prebuiltSegments: nil,
                                     recogMode: recogMode,
                                     sourceLang: sourceLang,
                                     blurTopRatio: blurTopRatio,
                                     blurHeightRatio: blurHeightRatio,
                                     turboRenderMode: turboRenderMode,
                                     geminiKey: geminiKey,
+                                    aiStyle: aiStyle,
+                                    aiPronouns: aiPronouns,
+                                    aiTightDuration: aiTightDuration,
+                                    aiAntiRepeat: aiAntiRepeat,
                                     speechRate: speechRate,
                                     voiceId: voiceId,
                                     useEdgeDirect: useEdgeDirect,
@@ -492,96 +429,58 @@ final class VideoProcessingEngine: ObservableObject {
                                     geminiTTSVoice: geminiTTSVoice,
                                     slowDownVideo: slowDownVideo,
                                     ttsWorkers: ttsWorkers,
-                                    reportUI: true
+                                    reportUI: false
                                 )
-                            }
-
-                            if turboRenderMode && !hasPrebuiltAudio && (chunkIdx + 1) < totalChunks {
-                                let nextIdx = chunkIdx + 1
-                                let nextStart = Double(nextIdx) * chunkLen
-                                let nextDur = min(totalDuration, nextStart + chunkLen) - nextStart
-                                let nextDir = jobTempDir.appendingPathComponent("chunk_\(nextIdx)", isDirectory: true)
-                                try? FileManager.default.createDirectory(at: nextDir, withIntermediateDirectories: true)
-                                prefetchedDir = nextDir
-                                prefetchedTask = Task {
-                                    try await self.prepareChunkData(
-                                        asset: asset,
-                                        idx: nextIdx,
-                                        totalChunks: totalChunks,
-                                        cStart: nextStart,
-                                        cDur: nextDur,
-                                        cDir: nextDir,
-                                        prebuiltSegments: nil,
-                                        recogMode: recogMode,
-                                        sourceLang: sourceLang,
-                                        blurTopRatio: blurTopRatio,
-                                        blurHeightRatio: blurHeightRatio,
-                                        turboRenderMode: turboRenderMode,
-                                        geminiKey: geminiKey,
-                                        speechRate: speechRate,
-                                        voiceId: voiceId,
-                                        useEdgeDirect: useEdgeDirect,
-                                        voiceEngineMode: voiceEngineMode,
-                                        useReviewServer: useReviewServer,
-                                        cleanVoiceServerURL: cleanVoiceServerURL,
-                                        reviewNeuralVoice: reviewNeuralVoice,
-                                        reviewPitchHz: reviewPitchHz,
-                                        useGeminiTTS: useGeminiTTS,
-                                        geminiTTSVoice: geminiTTSVoice,
-                                        slowDownVideo: slowDownVideo,
-                                        ttsWorkers: ttsWorkers,
-                                        reportUI: false
-                                    )
-                                }
-                            }
-
-                            try Task.checkCancellation()
-
-                            stage = .rendering
-                            statusDetail = turboRenderMode
-                                ? "⚡ Xuất GPU Ultra-Turbo H.264 720p 30fps (\(translated.count) câu)..."
-                                : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
-                            let chunkOutURL = jobTempDir.appendingPathComponent("rendered_\(chunkIdx).mp4")
-                            let renderResult = try await renderChunkTurbo(
-                                sourceAsset: asset,
-                                chunkStart: chunkStart,
-                                chunkDuration: chunkDur,
-                                segments: translated,
-                                chunkDir: chunkDir,
-                                outputURL: chunkOutURL,
-                                watermarkText: showWatermark ? watermarkText : "",
-                                bgmVolume: bgmVolume,
-                                blurTopRatio: blurTopRatio,
-                                blurHeightRatio: blurHeightRatio,
-                                useFullHD: useFullHD,
-                                slowDownVideoToMatchVoice: slowDownVideo,
-                                customMusicURLs: customMusicURLs,
-                                customMusicVolume: customMusicVolume,
-                                musicGlobalOffset: globalOutputCursor,
-                                turboFastRender: turboRenderMode
-                            ) { frac in
-                                Task { @MainActor in
-                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
-                                }
-                            }
-
-                            for seg in renderResult.mappedSegments {
-                                allGlobalSegments.append(SubtitleSegment(
-                                    start: seg.start + globalOutputCursor,
-                                    end: seg.end + globalOutputCursor,
-                                    sourceText: seg.sourceText,
-                                    vietnameseText: seg.vietnameseText
-                                ))
-                            }
-                            globalOutputCursor += renderResult.outputDuration
-                            exportedChunkURLs.append(chunkOutURL)
-                            if !hasPrebuiltAudio {
-                                try? FileManager.default.removeItem(at: chunkDir)
                             }
                         }
 
-                        prefetchedTask?.cancel()
+                        try Task.checkCancellation()
+
+                        stage = .rendering
+                        statusDetail = turboRenderMode
+                            ? "⚡ Đang xuất phần cứng H.264 720p 30fps (\(translated.count) câu)..."
+                            : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
+                        let chunkOutURL = jobTempDir.appendingPathComponent("rendered_\(chunkIdx).mp4")
+                        let renderAsset = AVURLAsset(url: videoURL)
+                        let renderResult = try await renderChunkTurbo(
+                            sourceAsset: renderAsset,
+                            chunkStart: chunkStart,
+                            chunkDuration: chunkDur,
+                            segments: translated,
+                            chunkDir: chunkDir,
+                            outputURL: chunkOutURL,
+                            watermarkText: showWatermark ? watermarkText : "",
+                            bgmVolume: bgmVolume,
+                            blurTopRatio: blurTopRatio,
+                            blurHeightRatio: blurHeightRatio,
+                            useFullHD: useFullHD,
+                            slowDownVideoToMatchVoice: slowDownVideo,
+                            customMusicURLs: customMusicURLs,
+                            customMusicVolume: customMusicVolume,
+                            musicGlobalOffset: globalOutputCursor,
+                            turboFastRender: turboRenderMode
+                        ) { frac in
+                            Task { @MainActor in
+                                self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                            }
+                        }
+
+                        for seg in renderResult.mappedSegments {
+                            allGlobalSegments.append(SubtitleSegment(
+                                start: seg.start + globalOutputCursor,
+                                end: seg.end + globalOutputCursor,
+                                sourceText: seg.sourceText,
+                                vietnameseText: seg.vietnameseText
+                            ))
+                        }
+                        globalOutputCursor += renderResult.outputDuration
+                        exportedChunkURLs.append(chunkOutURL)
+                        if !hasPrebuiltAudio {
+                            try? FileManager.default.removeItem(at: chunkDir)
+                        }
                     }
+
+                    prefetchedTask?.cancel()
                     try Task.checkCancellation()
 
                     // 5. Instant zero-reencode passthrough merge
@@ -744,108 +643,6 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    private func runDualStreamChunk(
-        cIdx: Int,
-        totalChunks: Int,
-        chunkLen: Double,
-        totalDuration: Double,
-        hasPrebuiltAudio: Bool,
-        hybridAudioDir: URL,
-        jobTempDir: URL,
-        asset: AVURLAsset,
-        prebuiltSegments: [SubtitleSegment]?,
-        recogMode: RecognitionMode,
-        sourceLang: String,
-        blurTopRatio: Double,
-        blurHeightRatio: Double,
-        turboRenderMode: Bool,
-        geminiKey: String,
-        speechRate: Float,
-        voiceId: String,
-        useEdgeDirect: Bool,
-        voiceEngineMode: String,
-        useReviewServer: Bool,
-        cleanVoiceServerURL: String,
-        reviewNeuralVoice: String,
-        reviewPitchHz: Int,
-        useGeminiTTS: Bool,
-        geminiTTSVoice: String,
-        ttsWorkers: Int,
-        watermarkText: String,
-        bgmVolume: Float,
-        useFullHD: Bool
-    ) async throws -> ChunkOutcome {
-        try Task.checkCancellation()
-        let cStart = Double(cIdx) * chunkLen
-        let cEnd = min(totalDuration, cStart + chunkLen)
-        let cDur = cEnd - cStart
-        let cDir = hasPrebuiltAudio
-            ? hybridAudioDir
-            : jobTempDir.appendingPathComponent("chunk_\(cIdx)", isDirectory: true)
-        let cOutURL = jobTempDir.appendingPathComponent("rendered_\(cIdx).mp4")
-        try? FileManager.default.createDirectory(at: cDir, withIntermediateDirectories: true)
-
-        self.currentChunkInfo = "⚡ Song song 2 luồng GPU — Đang xử lý đoạn \(cIdx + 1)/\(totalChunks)"
-        self.stage = .transcribing
-        self.statusDetail = "⚡ Chạy song song 2 đoạn trên iPhone (OCR + Dịch + 16 luồng giọng + H.264 720p 30fps)..."
-
-        let translated = try await self.prepareChunkData(
-            asset: asset,
-            idx: cIdx,
-            totalChunks: totalChunks,
-            cStart: cStart,
-            cDur: cDur,
-            cDir: cDir,
-            prebuiltSegments: prebuiltSegments,
-            recogMode: recogMode,
-            sourceLang: sourceLang,
-            blurTopRatio: blurTopRatio,
-            blurHeightRatio: blurHeightRatio,
-            turboRenderMode: turboRenderMode,
-            geminiKey: geminiKey,
-            speechRate: speechRate,
-            voiceId: voiceId,
-            useEdgeDirect: useEdgeDirect,
-            voiceEngineMode: voiceEngineMode,
-            useReviewServer: useReviewServer,
-            cleanVoiceServerURL: cleanVoiceServerURL,
-            reviewNeuralVoice: reviewNeuralVoice,
-            reviewPitchHz: reviewPitchHz,
-            useGeminiTTS: useGeminiTTS,
-            geminiTTSVoice: geminiTTSVoice,
-            slowDownVideo: false,
-            ttsWorkers: ttsWorkers,
-            reportUI: false
-        )
-        try Task.checkCancellation()
-
-        self.stage = .rendering
-        self.statusDetail = "⚡ Đang xuất song song 2 luồng phần cứng H.264 720p 30fps (\(translated.count) câu)..."
-
-        let renderRes = try await self.renderChunkTurbo(
-            sourceAsset: asset,
-            chunkStart: cStart,
-            chunkDuration: cDur,
-            segments: translated,
-            chunkDir: cDir,
-            outputURL: cOutURL,
-            watermarkText: watermarkText,
-            bgmVolume: bgmVolume,
-            blurTopRatio: blurTopRatio,
-            blurHeightRatio: blurHeightRatio,
-            useFullHD: useFullHD,
-            slowDownVideoToMatchVoice: false,
-            customMusicURLs: [],
-            customMusicVolume: 0,
-            musicGlobalOffset: cStart,
-            turboFastRender: true
-        ) { _ in }
-        if !hasPrebuiltAudio {
-            try? FileManager.default.removeItem(at: cDir)
-        }
-        return ChunkOutcome(idx: cIdx, outURL: cOutURL, segments: renderRes.mappedSegments, duration: renderRes.outputDuration)
-    }
-
     private func prepareChunkData(
         asset: AVURLAsset,
         idx: Int,
@@ -860,6 +657,10 @@ final class VideoProcessingEngine: ObservableObject {
         blurHeightRatio: Double,
         turboRenderMode: Bool,
         geminiKey: String,
+        aiStyle: AITranslationStyle,
+        aiPronouns: String,
+        aiTightDuration: Bool,
+        aiAntiRepeat: Bool,
         speechRate: Float,
         voiceId: String,
         useEdgeDirect: Bool,
@@ -918,18 +719,20 @@ final class VideoProcessingEngine: ObservableObject {
             if reportUI {
                 self.statusDetail = "Đang tách lời thoại từ âm thanh (đa luồng 15s)..."
             }
-            if let speechSegs = try? await self.transcribeChunkParallel(
+            let speechSegs = try? await self.transcribeChunkParallel(
                 asset: asset,
                 chunkStart: cStart,
                 chunkDuration: cDur,
                 sourceLang: sourceLang,
-                workDir: cDir
-            ) { frac in
-                guard reportUI else { return }
-                Task { @MainActor in
-                    self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.28)
+                workDir: cDir,
+                onProgress: { frac in
+                    guard reportUI else { return }
+                    Task { @MainActor in
+                        self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.28)
+                    }
                 }
-            }, speechSegs.count > rawSegments.count {
+            )
+            if let speechSegs = speechSegs, speechSegs.count > rawSegments.count {
                 rawSegments = speechSegs
             }
         }
@@ -937,12 +740,16 @@ final class VideoProcessingEngine: ObservableObject {
 
         if reportUI {
             self.stage = .translating
-            self.statusDetail = "⚡ Đang dịch nhanh \(rawSegments.count) câu (đa luồng)..."
+            self.statusDetail = "✨ AI đang dịch tự nhiên \(rawSegments.count) câu (ngữ cảnh trượt 4 câu)..."
         }
         var translated = try await Self.translateSegmentsTurbo(
             rawSegments,
             sourceLang: sourceLang,
-            geminiAPIKey: geminiKey
+            geminiAPIKey: geminiKey,
+            aiStyle: aiStyle,
+            aiPronouns: aiPronouns,
+            tightDuration: aiTightDuration,
+            antiRepeat: aiAntiRepeat
         ) { frac in
             guard reportUI else { return }
             Task { @MainActor in
@@ -1497,11 +1304,15 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    // MARK: - TURBO STAGE 2: Max-Quality Context-Aware Translation + Hán-Việt Character Glossary
+    // MARK: - TURBO STAGE 2: CapCut Natural Vietnamese AI Engine (25-Line Batch + 4-Line Sliding Context + Duration Tightening)
     nonisolated private static func translateSegmentsTurbo(
         _ segments: [SubtitleSegment],
         sourceLang: String,
         geminiAPIKey: String,
+        aiStyle: AITranslationStyle = .storytelling,
+        aiPronouns: String = "",
+        tightDuration: Bool = true,
+        antiRepeat: Bool = true,
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
         guard !segments.isEmpty else { return [] }
@@ -1515,46 +1326,79 @@ final class VideoProcessingEngine: ObservableObject {
             || fullRawScript.contains("古月")
             || fullRawScript.contains("春秋蝉")
 
-        // Pass 0: Extract Unified Story Context & Hán-Việt Character Name Glossary across entire video (1 fast Gemini call!)
-        let storyGlossary: String
+        // When Gemini API key is configured: run exact h.html sliding-context engine (batch=25, contextWindow=4, duration-aware JSON schema)
         if !geminiAPIKey.isEmpty {
-            storyGlossary = await Self.extractStoryGlossaryWithGemini(
+            let storyGlossary = await Self.extractStoryGlossaryWithGemini(
                 allLines: segments.map(\.sourceText),
                 apiKey: geminiAPIKey
             )
-        } else {
-            storyGlossary = ""
+            let batchSize = 25
+            let contextWindow = 4
+            let totalBatches = max(1, Int(ceil(Double(output.count) / Double(batchSize))))
+
+            for b in 0..<totalBatches {
+                try Task.checkCancellation()
+                let lo = b * batchSize
+                let hi = min(output.count, lo + batchSize)
+                let batchSlice = Array(output[lo..<hi])
+
+                let ctxStart = max(0, lo - contextWindow)
+                let prevTranslated: [(orig: String, vi: String)] = (ctxStart..<lo).compactMap { idx in
+                    let vi = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !vi.isEmpty else { return nil }
+                    return (orig: output[idx].sourceText, vi: vi)
+                }
+
+                let translatedMap = await Self.translateBatchCapCutAI(
+                    batch: batchSlice,
+                    baseIndex: lo,
+                    previousContext: prevTranslated,
+                    storyGlossary: storyGlossary,
+                    apiKey: geminiAPIKey,
+                    sourceLang: sourceLang,
+                    aiStyle: aiStyle,
+                    aiPronouns: aiPronouns,
+                    tightDuration: tightDuration,
+                    antiRepeat: antiRepeat,
+                    isGuZhenRen: isGuZhenRenContext
+                )
+
+                for localIdx in 0..<batchSlice.count {
+                    let globalIdx = lo + localIdx
+                    let rawVi = translatedMap[globalIdx]
+                    if let vi = rawVi, !vi.isEmpty {
+                        var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
+                        cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
+                            cleaned.removeLast()
+                        }
+                        output[globalIdx].vietnameseText = cleaned
+                    } else {
+                        let norm = Self.normalizeChineseCharacterNames(batchSlice[localIdx].sourceText, isGuZhenRen: isGuZhenRenContext)
+                        let fallback = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
+                        output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
+                    }
+                }
+                onProgress(Double(b + 1) / Double(totalBatches))
+            }
+            return output
         }
 
-        let batchSize = geminiAPIKey.isEmpty ? 30 : 48
-        let batches: [(startIdx: Int, contextBefore: [String], contextAfter: [String], lines: [String])] = stride(from: 0, to: segments.count, by: batchSize).map { lo in
+        // Free fallback (no Gemini API key): parallel batch translation
+        let batchSize = 30
+        let batches: [(startIdx: Int, lines: [String])] = stride(from: 0, to: segments.count, by: batchSize).map { lo in
             let hi = min(segments.count, lo + batchSize)
-            let ctxStart = max(0, lo - 5)
-            let ctxBefore = lo > 0 ? segments[ctxStart..<lo].map(\.sourceText) : []
-            let ctxAfterEnd = min(segments.count, hi + 2)
-            let ctxAfter = hi < ctxAfterEnd ? segments[hi..<ctxAfterEnd].map(\.sourceText) : []
-            return (lo, ctxBefore, ctxAfter, segments[lo..<hi].map(\.sourceText))
+            return (lo, segments[lo..<hi].map(\.sourceText))
         }
-
         var completedBatches = 0
         await withTaskGroup(of: (Int, [String]).self) { group in
             var nextB = 0
-            let maxWorkers = geminiAPIKey.isEmpty ? 8 : 6
+            let maxWorkers = 8
             while nextB < min(maxWorkers, batches.count) {
                 let b = batches[nextB]
                 nextB += 1
                 group.addTask {
-                    let res = geminiAPIKey.isEmpty
-                        ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRenContext)
-                        : await Self.translateBatchWithGemini(
-                            lines: b.lines,
-                            contextBefore: b.contextBefore,
-                            contextAfter: b.contextAfter,
-                            storyGlossary: storyGlossary,
-                            apiKey: geminiAPIKey,
-                            sourceLang: sourceLang,
-                            isGuZhenRen: isGuZhenRenContext
-                        )
+                    let res = await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRenContext)
                     return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0, isGuZhenRen: isGuZhenRenContext) })
                 }
             }
@@ -1568,23 +1412,178 @@ final class VideoProcessingEngine: ObservableObject {
                     let b = batches[nextB]
                     nextB += 1
                     group.addTask {
-                        let res = geminiAPIKey.isEmpty
-                            ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRenContext)
-                            : await Self.translateBatchWithGemini(
-                                lines: b.lines,
-                                contextBefore: b.contextBefore,
-                                contextAfter: b.contextAfter,
-                                storyGlossary: storyGlossary,
-                                apiKey: geminiAPIKey,
-                                sourceLang: sourceLang,
-                                isGuZhenRen: isGuZhenRenContext
-                            )
+                        let res = await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRenContext)
                         return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0, isGuZhenRen: isGuZhenRenContext) })
                     }
                 }
             }
         }
         return output
+    }
+
+    /// Exact h.html Gemini CapCut AI Engine: systemInstruction + sliding 4-line translated context + per-line duration (dur) + strict JSON responseSchema [{id, vi}] + exponential backoff
+    nonisolated private static func translateBatchCapCutAI(
+        batch: [SubtitleSegment],
+        baseIndex: Int,
+        previousContext: [(orig: String, vi: String)],
+        storyGlossary: String,
+        apiKey: String,
+        sourceLang: String,
+        aiStyle: AITranslationStyle,
+        aiPronouns: String,
+        tightDuration: Bool,
+        antiRepeat: Bool,
+        isGuZhenRen: Bool
+    ) async -> [Int: String] {
+        guard !batch.isEmpty else { return [:] }
+        let models = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.0-flash"]
+
+        let pronounRule = aiPronouns.isEmpty
+            ? "- XƯNG HÔ: Chọn cách xưng hô tiếng Việt tự nhiên, nhất quán theo ngữ cảnh nhân vật (hiện đại/vlog: 'mình - các bạn', 'anh - em', 'mày - tao'; cổ trang/tu tiên: 'ta - ngươi', 'huynh - đệ', 'ký chủ')."
+            : "- XƯNG HÔ BẮT BUỘC: Sử dụng nhất quán cặp xưng hô/bối cảnh: \"\(aiPronouns)\" xuyên suốt mọi câu phù hợp."
+
+        let durationRule = tightDuration
+            ? "- SIẾT ĐỘ DÀI THEO THỜI LƯỢNG GỐC (CỰC KỲ QUAN TRỌNG): Mỗi dòng có trường \"dur\" (giây). Hãy viết tiếng Việt súc tích, gọn ý sao cho tốc độ đọc vừa vặn khoảng 15–20 ký tự/giây (tối đa khoảng dur * 19 ký tự). Lược bỏ từ thừa rườm rà để người xem đọc kịp và lồng tiếng vừa khít đúng mốc thời gian gốc."
+            : "- Giữ độ dài câu tương đương bản gốc, gọn gàng dễ đọc trên màn hình video."
+
+        let antiRepeatRule = antiRepeat
+            ? """
+            - CHỐNG LẶP CÂU & LẶP TỪ CỰC MẠNH:
+              + Tuyệt đối KHÔNG lặp lại cùng một cấu trúc mở câu liên tiếp giữa các dòng gần nhau.
+              + KHÔNG lạm dụng các từ đệm/từ nối lặp đi lặp lại kiểu dịch máy như: "thực sự", "rất là", "vì vậy", "bạn biết đấy", "cơ bản là", "điều này", "tuy nhiên", "chính xác là", "thật ra thì".
+              + Biến hóa linh hoạt cách diễn đạt, đảo cấu trúc tự nhiên, cắt bỏ từ đệm thừa khi sang tiếng Việt.
+              + Tham khảo kỹ phần NGỮ CẢNH ĐÃ DỊCH LIỀN TRƯỚC (previousContext) để nối mạch trôi chảy và tránh lặp lại từ ngữ vừa dùng ở 4 câu trước.
+            """
+            : "- Dịch mạch lạc, tự nhiên, tránh lặp từ không cần thiết."
+
+        let glossaryRule = storyGlossary.isEmpty
+            ? ""
+            : "\n6. BẢNG THUẬT NGỮ & TÊN NHÂN VẬT HÁN-VIỆT BẮT BUỘC (KHÔNG dịch nghĩa đen tên người, sửa lỗi OCR/ASR):\n\(storyGlossary)"
+
+        let systemPrompt = """
+        Bạn là chuyên gia biên dịch phụ đề CapCut bản địa hóa sang Tiếng Việt hàng đầu.
+
+        NHIỆM VỤ:
+        Dịch danh sách các dòng phụ đề trong mảng "batch" sang Tiếng Việt tự nhiên để lồng tiếng & chèn phụ đề video.
+
+        QUY TẮC BẮT BUỘC:
+        1. PHONG CÁCH: \(aiStyle.promptDescription)
+           Tuyệt đối không dịch word-by-word cứng nhắc kiểu Google Dịch. Hãy dịch theo ý và cảm xúc sao cho người Việt đọc lên nghe giống hệt lời nói thật hàng ngày.
+        2. \(pronounRule)
+        3. \(antiRepeatRule)
+        4. \(durationRule)
+        5. BẢO TOÀN CẤU TRÚC 1-1 (KHÓA TIMELINE) & KHÔNG ĐỂ SÓT CHỮ HÁN:
+           - Trả về đúng định dạng JSON là mảng các đối tượng [{"id": number, "vi": string}].
+           - PHẢI khớp chính xác 1-1 với TẤT CẢ các "id" trong mảng "batch".
+           - KHÔNG được gộp 2 id thành 1, KHÔNG bỏ sót bất kỳ id nào, KHÔNG thêm id mới, KHÔNG dịch lại phần "previousContext".
+           - Tên nhân vật/tông môn/chiêu thức tiếng Trung phiên âm Hán-Việt chuẩn (VD: 汉北塔/韩贝塔 -> Hàn Bối Tháp, 方源 -> Phương Nguyên, 白凝冰 -> Bạch Ngưng Băng); KHÔNG để sót ký tự tiếng Trung trong "vi".\(glossaryRule)
+        """
+
+        let prevArr: [[String: Any]] = previousContext.map { ["orig": $0.orig, "vi": $0.vi] }
+        let batchArr: [[String: Any]] = batch.enumerated().map { (offset, seg) in
+            let dur = (max(0.2, seg.end - seg.start) * 100.0).rounded() / 100.0
+            return [
+                "id": baseIndex + offset,
+                "dur": dur,
+                "text": seg.sourceText
+            ]
+        }
+        let payloadInput: [String: Any] = [
+            "previousContext": prevArr,
+            "batch": batchArr
+        ]
+        guard let inputData = try? JSONSerialization.data(withJSONObject: payloadInput),
+              let inputStr = String(data: inputData, encoding: .utf8) else {
+            return [:]
+        }
+
+        let userQuery = "Dưới đây là ngữ cảnh 4 câu đã dịch liền trước (CHỈ ĐỌC ĐỂ GIỮ MẠCH VĂN VÀ TRÁNH LẶP TỪ, KHÔNG TRẢ VỀ) và danh sách \"batch\" gồm \(batch.count) dòng cần dịch sang Tiếng Việt:\n\(inputStr)"
+
+        let apiBody: [String: Any] = [
+            "contents": [["parts": [["text": userQuery]]]],
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "generationConfig": [
+                "responseMimeType": "application/json",
+                "responseSchema": [
+                    "type": "ARRAY",
+                    "items": [
+                        "type": "OBJECT",
+                        "properties": [
+                            "id": ["type": "INTEGER"],
+                            "vi": ["type": "STRING"]
+                        ],
+                        "required": ["id", "vi"]
+                    ]
+                ],
+                "temperature": 0.25
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: apiBody) else { return [:] }
+
+        let expectedIds = Set(batch.indices.map { baseIndex + $0 })
+
+        for model in models {
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
+            var backoffNs: UInt64 = 1_000_000_000
+            for attempt in 0..<3 {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 35
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = bodyData
+
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if code == 404 || code == 400 {
+                        // Model not available on this key -> immediately try next model
+                        break
+                    }
+                    if code == 429 || code >= 500 {
+                        if attempt < 2 {
+                            try? await Task.sleep(nanoseconds: backoffNs)
+                            backoffNs *= 2
+                            continue
+                        }
+                        break
+                    }
+                    if (200...299).contains(code),
+                       let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let candidates = json["candidates"] as? [[String: Any]],
+                       let content = candidates.first?["content"] as? [String: Any],
+                       let parts = content["parts"] as? [[String: Any]],
+                       let rawText = parts.first?["text"] as? String {
+                        let cleaned = rawText
+                            .replacingOccurrences(of: "```json", with: "")
+                            .replacingOccurrences(of: "```", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let arrData = cleaned.data(using: .utf8),
+                           let rows = try? JSONSerialization.jsonObject(with: arrData) as? [[String: Any]] {
+                            var resultMap: [Int: String] = [:]
+                            for row in rows {
+                                let rowId: Int? = (row["id"] as? Int) ?? (row["id"] as? NSNumber)?.intValue
+                                if let id = rowId, expectedIds.contains(id), let vi = row["vi"] as? String {
+                                    let t = vi.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !t.isEmpty && !t.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                                        resultMap[id] = t
+                                    }
+                                }
+                            }
+                            if resultMap.count == expectedIds.count || (attempt == 2 && resultMap.count >= max(1, expectedIds.count * 4 / 5)) {
+                                return resultMap
+                            }
+                        }
+                    }
+                } catch {
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: backoffNs)
+                        backoffNs *= 2
+                        continue
+                    }
+                }
+            }
+        }
+        return [:]
     }
 
     /// Pass 0: Fast full-script analysis to lock story genre, Hán-Việt character names (even OCR/ASR typos), and consistent pronoun pairs
