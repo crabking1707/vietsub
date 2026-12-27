@@ -229,6 +229,7 @@ final class VideoProcessingEngine: ObservableObject {
                 let finalVideoURL = FileStorageManager.shared.uniqueOutputURL(baseName: baseName, ext: "mp4", in: .completed)
 
                 var allGlobalSegments: [SubtitleSegment] = []
+                var globalOutputCursor: Double = 0.0
                 var completedViaFullCloud = false
 
                 // =========================================================================
@@ -318,7 +319,6 @@ final class VideoProcessingEngine: ObservableObject {
                     let chunkLen = Double(effectiveChunkMins * 60)
                     let totalChunks = max(1, Int(ceil(totalDuration / chunkLen)))
                     var exportedChunkURLs: [URL] = []
-                    var globalOutputCursor: Double = 0.0
 
                     let useEdgeDirect = (voiceEngineMode == VoiceEngineMode.edgeDirect.rawValue)
                     let useReviewServer = (voiceEngineMode == VoiceEngineMode.reviewServer.rawValue) && !cleanVoiceServerURL.isEmpty
