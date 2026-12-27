@@ -29,76 +29,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(
-                    header: Text("⚡ Tăng Tốc Siêu Tốc (Hyper-Turbo & Cloud GPU)"),
-                    footer: Text("Mặc định iPhone chạy Hyper-Turbo nhanh gấp 5–8× (quét Neural nhanh, 16 luồng giọng, dựng 2 luồng H.264 720p 30fps song song ngay trên iPhone, không cần mở web). Hoặc dán link Hugging Face Spaces 24/7 (dán 1 lần dùng mãi, không cần Colab) để tăng tốc mạnh hơn nữa.")
-                ) {
-                    Toggle("Hyper-Turbo trên iPhone (Nhanh gấp 5–8×)", isOn: $settings.turboRenderMode)
-                        .tint(.orange)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Chế độ kết hợp Máy + Cloud GPU")
-                            .font(.subheadline)
-                        Picker("Chế độ Cloud GPU", selection: $settings.cloudTurboMode) {
-                            ForEach(CloudTurboMode.allCases) { m in
-                                Text(m.rawValue).tag(m.rawValue)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                    }
-
-                    if settings.cloudTurboMode != CloudTurboMode.off.rawValue {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Link Server 24/7 (Hugging Face Spaces / Colab)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            HStack(spacing: 6) {
-                                TextField("https://ten-cua-ban-cuavietsub-turbo.hf.space", text: $settings.cloudTurboServerURL)
-                                    .autocapitalization(.none)
-                                    .disableAutocorrection(true)
-                                    .keyboardType(.URL)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.caption)
-                                Button {
-                                    if let clip = UIPasteboard.general.string {
-                                        settings.cloudTurboServerURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    }
-                                } label: {
-                                    Text("Dán")
-                                        .font(.caption.weight(.bold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color.orange.opacity(0.2))
-                                        .foregroundColor(.orange)
-                                        .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            Button {
-                                checkCloudGPUServer()
-                            } label: {
-                                HStack {
-                                    Image(systemName: isCheckingCloudGPU ? "hourglass" : "bolt.horizontal.icloud.fill")
-                                        .foregroundColor(.orange)
-                                    Text(isCheckingCloudGPU ? "Đang kiểm tra Cloud GPU..." : "Kiểm tra kết nối Cloud GPU")
-                                        .font(.subheadline.weight(.semibold))
-                                }
-                            }
-                            .disabled(isCheckingCloudGPU || settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                            if !cloudGPUStatus.isEmpty {
-                                Text(cloudGPUStatus)
-                                    .font(.caption)
-                                    .foregroundColor(cloudGPUOnline ? .green : .orange)
-                            }
-                        }
-                    }
-                }
-
-                Section(
-                    header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện"),
+                Group {
+                    cloudTurboSection
+                    Section(
+                        header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện"),
                     footer: Text("Hỗ trợ giọng Cô Gái Hoạt Ngôn (CapCut/TikTok gốc như Linh Meow Vietsub) qua đăng nhập TikTok 1 chạm, cộng thêm Edge Neural v2 (Hoài My / Nam Minh) đã sửa lỗi 403 nên không còn rơi về giọng Google.")
                 ) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -278,6 +212,7 @@ struct SettingsView: View {
                     }
                 }
 
+                }
                 Section(
                     header: Text("Đồng bộ Giọng nói & Video"),
                     footer: Text("Mặc định TẮT: Giữ nguyên 100% tốc độ & thời lượng video gốc, tự tăng tốc nhẹ giọng đọc ở các câu dài để khớp thoại mượt mà.")
@@ -731,6 +666,76 @@ struct SettingsView: View {
                     if let player = try? AVAudioPlayer(contentsOf: url) {
                         self.previewPlayer = player
                         player.play()
+                    }
+                }
+            }
+        }
+    }
+
+    private var cloudTurboSection: some View {
+        Section(
+            header: Text("⚡ Tăng Tốc Siêu Tốc (Hyper-Turbo & Cloud GPU)"),
+            footer: Text("Mặc định iPhone chạy Hyper-Turbo nhanh gấp 5–8× (quét Neural nhanh, 16 luồng giọng, dựng 2 luồng H.264 720p 30fps song song ngay trên iPhone, không cần mở web). Hoặc dán link Hugging Face Spaces 24/7 (dán 1 lần dùng mãi, không cần Colab) để tăng tốc mạnh hơn nữa.")
+        ) {
+            Toggle("Hyper-Turbo trên iPhone (Nhanh gấp 5–8×)", isOn: $settings.turboRenderMode)
+                .tint(.orange)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Chế độ kết hợp Máy + Cloud GPU")
+                    .font(.subheadline)
+                Picker("Chế độ Cloud GPU", selection: $settings.cloudTurboMode) {
+                    ForEach(CloudTurboMode.allCases) { m in
+                        Text(m.rawValue).tag(m.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+
+            if settings.cloudTurboMode != CloudTurboMode.off.rawValue {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Link Server 24/7 (Hugging Face Spaces / Colab)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 6) {
+                        TextField("https://ten-cua-ban-cuavietsub-turbo.hf.space", text: $settings.cloudTurboServerURL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .keyboardType(.URL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                settings.cloudTurboServerURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        } label: {
+                            Text("Dán")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.orange.opacity(0.2))
+                                .foregroundColor(.orange)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        checkCloudGPUServer()
+                    } label: {
+                        HStack {
+                            Image(systemName: isCheckingCloudGPU ? "hourglass" : "bolt.horizontal.icloud.fill")
+                                .foregroundColor(.orange)
+                            Text(isCheckingCloudGPU ? "Đang kiểm tra Cloud GPU..." : "Kiểm tra kết nối Cloud GPU")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .disabled(isCheckingCloudGPU || settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if !cloudGPUStatus.isEmpty {
+                        Text(cloudGPUStatus)
+                            .font(.caption)
+                            .foregroundColor(cloudGPUOnline ? .green : .orange)
                     }
                 }
             }

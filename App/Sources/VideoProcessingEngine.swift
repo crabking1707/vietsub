@@ -166,8 +166,11 @@ final class VideoProcessingEngine: ObservableObject {
         let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceId = settings.voiceIdentifier
         let voiceEngineMode = settings.voiceEngineMode
-        var cleanVoiceServerURL = settings.reviewVoiceServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanVoiceServerURL.hasSuffix("/") { cleanVoiceServerURL.removeLast() }
+        let cleanVoiceServerURL: String = {
+            var s = settings.reviewVoiceServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.hasSuffix("/") { s.removeLast() }
+            return s
+        }()
         let reviewNeuralVoice = settings.reviewNeuralVoice
         let reviewPitchHz = settings.reviewPitchHz
         let geminiTTSVoice = settings.geminiTTSVoice
@@ -187,9 +190,12 @@ final class VideoProcessingEngine: ObservableObject {
         let customMusicURLs = settings.resolvedCustomMusicURLs()
         let customMusicVolume = Float(settings.customMusicVolume)
         let turboRenderMode = settings.turboRenderMode
-        let cloudMode = CloudTurboMode(rawValue: settings.cloudTurboMode) ?? .fullCloudGPU
-        var cleanCloudURL = settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanCloudURL.hasSuffix("/") { cleanCloudURL.removeLast() }
+        let cloudMode = CloudTurboMode(rawValue: settings.cloudTurboMode) ?? .off
+        let cleanCloudURL: String = {
+            var s = settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.hasSuffix("/") { s.removeLast() }
+            return s
+        }()
 
         currentTask = Task {
             // Clean any stale job_* temp folders from prior runs before allocating new space
@@ -335,30 +341,19 @@ final class VideoProcessingEngine: ObservableObject {
 
                         try await withThrowingTaskGroup(of: ChunkOutcome.self) { group in
                             var nextIdx = 0
-
-                            func enqueueChunk(_ cIdx: Int, into grp: inout ThrowingTaskGroup<ChunkOutcome, Error>) {
-                                let cStart = Double(cIdx) * chunkLen
-                                let cEnd = min(totalDuration, cStart + chunkLen)
-                                let cDur = cEnd - cStart
-                                let cDir = hasPrebuiltAudio
-                                    ? hybridAudioDir
-                                    : jobTempDir.appendingPathComponent("chunk_\(cIdx)", isDirectory: true)
-                                let cOutURL = jobTempDir.appendingPathComponent("rendered_\(cIdx).mp4")
-                                grp.addTask {
-                                    try Task.checkCancellation()
-                                    try? FileManager.default.createDirectory(at: cDir, withIntermediateDirectories: true)
-                                    await MainActor.run {
-                                        self.currentChunkInfo = "⚡ Song song 2 luồng GPU — Đang xử lý đoạn \(cIdx + 1)/\(totalChunks)"
-                                        self.stage = .transcribing
-                                        self.statusDetail = "⚡ Chạy song song 2 đoạn trên iPhone (OCR + Dịch + 16 luồng giọng + H.264 720p 30fps)..."
-                                    }
-                                    let translated = try await self.prepareChunkData(
-                                        asset: asset,
-                                        idx: cIdx,
+                            while nextIdx < min(maxParallelChunks, totalChunks) {
+                                let cIdx = nextIdx
+                                nextIdx += 1
+                                group.addTask {
+                                    try await self.runDualStreamChunk(
+                                        cIdx: cIdx,
                                         totalChunks: totalChunks,
-                                        cStart: cStart,
-                                        cDur: cDur,
-                                        cDir: cDir,
+                                        chunkLen: chunkLen,
+                                        totalDuration: totalDuration,
+                                        hasPrebuiltAudio: hasPrebuiltAudio,
+                                        hybridAudioDir: hybridAudioDir,
+                                        jobTempDir: jobTempDir,
+                                        asset: asset,
                                         prebuiltSegments: prebuiltSegments,
                                         recogMode: recogMode,
                                         sourceLang: sourceLang,
@@ -376,55 +371,55 @@ final class VideoProcessingEngine: ObservableObject {
                                         reviewPitchHz: reviewPitchHz,
                                         useGeminiTTS: useGeminiTTS,
                                         geminiTTSVoice: geminiTTSVoice,
-                                        slowDownVideo: false,
                                         ttsWorkers: ttsWorkers,
-                                        reportUI: false
-                                    )
-                                    try Task.checkCancellation()
-                                    await MainActor.run {
-                                        self.stage = .rendering
-                                        self.statusDetail = "⚡ Đang xuất song song 2 luồng phần cứng H.264 720p 30fps (\(translated.count) câu)..."
-                                    }
-                                    let renderRes = try await self.renderChunkTurbo(
-                                        sourceAsset: asset,
-                                        chunkStart: cStart,
-                                        chunkDuration: cDur,
-                                        segments: translated,
-                                        chunkDir: cDir,
-                                        outputURL: cOutURL,
                                         watermarkText: showWatermark ? watermarkText : "",
                                         bgmVolume: bgmVolume,
-                                        blurTopRatio: blurTopRatio,
-                                        blurHeightRatio: blurHeightRatio,
-                                        useFullHD: useFullHD,
-                                        slowDownVideoToMatchVoice: false,
-                                        customMusicURLs: [],
-                                        customMusicVolume: 0,
-                                        musicGlobalOffset: cStart,
-                                        turboFastRender: true
-                                    ) { _ in }
-                                    if !hasPrebuiltAudio {
-                                        try? FileManager.default.removeItem(at: cDir)
-                                    }
-                                    return ChunkOutcome(idx: cIdx, outURL: cOutURL, segments: renderRes.mappedSegments, duration: renderRes.outputDuration)
+                                        useFullHD: useFullHD
+                                    )
                                 }
-                            }
-
-                            while nextIdx < min(maxParallelChunks, totalChunks) {
-                                enqueueChunk(nextIdx, into: &group)
-                                nextIdx += 1
                             }
 
                             for try await outcome in group {
                                 resultsByIdx[outcome.idx] = outcome
                                 completedCount += 1
-                                await MainActor.run {
-                                    self.progress = max(self.progress, min(0.94, Double(completedCount) / Double(totalChunks) * 0.94))
-                                    self.currentChunkInfo = "⚡ Đã xong \(completedCount)/\(totalChunks) đoạn (2 luồng GPU song song)"
-                                }
+                                self.progress = max(self.progress, min(0.94, Double(completedCount) / Double(totalChunks) * 0.94))
+                                self.currentChunkInfo = "⚡ Đã xong \(completedCount)/\(totalChunks) đoạn (2 luồng GPU song song)"
                                 if nextIdx < totalChunks {
-                                    enqueueChunk(nextIdx, into: &group)
+                                    let cIdx = nextIdx
                                     nextIdx += 1
+                                    group.addTask {
+                                        try await self.runDualStreamChunk(
+                                            cIdx: cIdx,
+                                            totalChunks: totalChunks,
+                                            chunkLen: chunkLen,
+                                            totalDuration: totalDuration,
+                                            hasPrebuiltAudio: hasPrebuiltAudio,
+                                            hybridAudioDir: hybridAudioDir,
+                                            jobTempDir: jobTempDir,
+                                            asset: asset,
+                                            prebuiltSegments: prebuiltSegments,
+                                            recogMode: recogMode,
+                                            sourceLang: sourceLang,
+                                            blurTopRatio: blurTopRatio,
+                                            blurHeightRatio: blurHeightRatio,
+                                            turboRenderMode: turboRenderMode,
+                                            geminiKey: geminiKey,
+                                            speechRate: speechRate,
+                                            voiceId: voiceId,
+                                            useEdgeDirect: useEdgeDirect,
+                                            voiceEngineMode: voiceEngineMode,
+                                            useReviewServer: useReviewServer,
+                                            cleanVoiceServerURL: cleanVoiceServerURL,
+                                            reviewNeuralVoice: reviewNeuralVoice,
+                                            reviewPitchHz: reviewPitchHz,
+                                            useGeminiTTS: useGeminiTTS,
+                                            geminiTTSVoice: geminiTTSVoice,
+                                            ttsWorkers: ttsWorkers,
+                                            watermarkText: showWatermark ? watermarkText : "",
+                                            bgmVolume: bgmVolume,
+                                            useFullHD: useFullHD
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -749,6 +744,108 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
+    private func runDualStreamChunk(
+        cIdx: Int,
+        totalChunks: Int,
+        chunkLen: Double,
+        totalDuration: Double,
+        hasPrebuiltAudio: Bool,
+        hybridAudioDir: URL,
+        jobTempDir: URL,
+        asset: AVURLAsset,
+        prebuiltSegments: [SubtitleSegment]?,
+        recogMode: RecognitionMode,
+        sourceLang: String,
+        blurTopRatio: Double,
+        blurHeightRatio: Double,
+        turboRenderMode: Bool,
+        geminiKey: String,
+        speechRate: Float,
+        voiceId: String,
+        useEdgeDirect: Bool,
+        voiceEngineMode: String,
+        useReviewServer: Bool,
+        cleanVoiceServerURL: String,
+        reviewNeuralVoice: String,
+        reviewPitchHz: Int,
+        useGeminiTTS: Bool,
+        geminiTTSVoice: String,
+        ttsWorkers: Int,
+        watermarkText: String,
+        bgmVolume: Float,
+        useFullHD: Bool
+    ) async throws -> ChunkOutcome {
+        try Task.checkCancellation()
+        let cStart = Double(cIdx) * chunkLen
+        let cEnd = min(totalDuration, cStart + chunkLen)
+        let cDur = cEnd - cStart
+        let cDir = hasPrebuiltAudio
+            ? hybridAudioDir
+            : jobTempDir.appendingPathComponent("chunk_\(cIdx)", isDirectory: true)
+        let cOutURL = jobTempDir.appendingPathComponent("rendered_\(cIdx).mp4")
+        try? FileManager.default.createDirectory(at: cDir, withIntermediateDirectories: true)
+
+        self.currentChunkInfo = "⚡ Song song 2 luồng GPU — Đang xử lý đoạn \(cIdx + 1)/\(totalChunks)"
+        self.stage = .transcribing
+        self.statusDetail = "⚡ Chạy song song 2 đoạn trên iPhone (OCR + Dịch + 16 luồng giọng + H.264 720p 30fps)..."
+
+        let translated = try await self.prepareChunkData(
+            asset: asset,
+            idx: cIdx,
+            totalChunks: totalChunks,
+            cStart: cStart,
+            cDur: cDur,
+            cDir: cDir,
+            prebuiltSegments: prebuiltSegments,
+            recogMode: recogMode,
+            sourceLang: sourceLang,
+            blurTopRatio: blurTopRatio,
+            blurHeightRatio: blurHeightRatio,
+            turboRenderMode: turboRenderMode,
+            geminiKey: geminiKey,
+            speechRate: speechRate,
+            voiceId: voiceId,
+            useEdgeDirect: useEdgeDirect,
+            voiceEngineMode: voiceEngineMode,
+            useReviewServer: useReviewServer,
+            cleanVoiceServerURL: cleanVoiceServerURL,
+            reviewNeuralVoice: reviewNeuralVoice,
+            reviewPitchHz: reviewPitchHz,
+            useGeminiTTS: useGeminiTTS,
+            geminiTTSVoice: geminiTTSVoice,
+            slowDownVideo: false,
+            ttsWorkers: ttsWorkers,
+            reportUI: false
+        )
+        try Task.checkCancellation()
+
+        self.stage = .rendering
+        self.statusDetail = "⚡ Đang xuất song song 2 luồng phần cứng H.264 720p 30fps (\(translated.count) câu)..."
+
+        let renderRes = try await self.renderChunkTurbo(
+            sourceAsset: asset,
+            chunkStart: cStart,
+            chunkDuration: cDur,
+            segments: translated,
+            chunkDir: cDir,
+            outputURL: cOutURL,
+            watermarkText: watermarkText,
+            bgmVolume: bgmVolume,
+            blurTopRatio: blurTopRatio,
+            blurHeightRatio: blurHeightRatio,
+            useFullHD: useFullHD,
+            slowDownVideoToMatchVoice: false,
+            customMusicURLs: [],
+            customMusicVolume: 0,
+            musicGlobalOffset: cStart,
+            turboFastRender: true
+        ) { _ in }
+        if !hasPrebuiltAudio {
+            try? FileManager.default.removeItem(at: cDir)
+        }
+        return ChunkOutcome(idx: cIdx, outURL: cOutURL, segments: renderRes.mappedSegments, duration: renderRes.outputDuration)
+    }
+
     private func prepareChunkData(
         asset: AVURLAsset,
         idx: Int,
@@ -1047,7 +1144,7 @@ final class VideoProcessingEngine: ObservableObject {
                                             var cropped = oriented.cropped(to: cropRect)
                                             var outExtent = cropRect
                                             if turboFast && cropRect.width > 560 {
-                                                let s = 560.0 / cropRect.width
+                                                let s: CGFloat = 560.0 / cropRect.width
                                                 cropped = cropped
                                                     .transformed(by: CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y))
                                                     .transformed(by: CGAffineTransform(scaleX: s, y: s))
@@ -2655,7 +2752,7 @@ final class VideoProcessingEngine: ObservableObject {
             }
             videoComp.renderSize = renderSize
             if turboFastRender {
-                // 24fps cap for 2D donghua: 20-60% fewer frames to composite & encode, silky smooth!
+                // 30fps cap for 2D donghua: smooth 30fps playback & fast hardware VideoToolbox encode
                 videoComp.frameDuration = CMTime(value: 1, timescale: 30)
             }
 
@@ -3209,10 +3306,10 @@ final class VideoProcessingEngine: ObservableObject {
         let canvasSize = CGSize(width: max(2, ceil(targetStrip.width)), height: max(2, ceil(targetStrip.height)))
         let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
         let boxW = size.width * 0.78
-        let boxH = size.height * heightRatio
+        let boxH = size.height * CGFloat(heightRatio)
         let boxX = (size.width * 0.11) - targetStrip.origin.x
         let stripTopUIKit = size.height - (targetStrip.origin.y + targetStrip.height)
-        let boxY = (size.height * topRatio) - stripTopUIKit
+        let boxY = (size.height * CGFloat(topRatio)) - stripTopUIKit
 
         let img = renderer.image { _ in
             let para = NSMutableParagraphStyle()

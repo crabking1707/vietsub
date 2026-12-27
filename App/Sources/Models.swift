@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-struct SubtitleSegment: Identifiable, Codable {
+struct SubtitleSegment: Identifiable, Codable, Sendable {
     let id: UUID
     var start: Double
     var end: Double
@@ -60,14 +60,14 @@ struct SavedMediaItem: Identifiable, Hashable {
     }
 }
 
-enum RecognitionMode: String, CaseIterable, Identifiable {
+enum RecognitionMode: String, CaseIterable, Identifiable, Sendable {
     case autoTurbo = "Tự động Siêu Tốc (Quét sub + Giọng)"
     case ocrOnly = "Chỉ quét sub gốc (Nhanh nhất cho phim Trung)"
     case speechOnly = "Chỉ nhận diện giọng nói (Video không có sub)"
     var id: String { rawValue }
 }
 
-enum VoiceEngineMode: String, CaseIterable, Identifiable {
+enum VoiceEngineMode: String, CaseIterable, Identifiable, Sendable {
     case edgeDirect = "Giọng Review Neural Trực Tiếp trên iPhone (Không cần Colab)"
     case geminiDirect = "Giọng AI Review Trực Tiếp (Gemini API Key)"
     case reviewServer = "Giọng Review qua Server Colab (Tùy chọn)"
@@ -75,7 +75,7 @@ enum VoiceEngineMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum ProcessingStage: String {
+enum ProcessingStage: String, Sendable {
     case idle = "Sẵn sàng"
     case preparing = "Đang phân tích video..."
     case transcribing = "Bước 1/4: Quét sub / tách thoại"
@@ -164,7 +164,7 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
 }
 
 
-enum CloudTurboMode: String, CaseIterable, Identifiable {
+enum CloudTurboMode: String, CaseIterable, Identifiable, Sendable {
     case fullCloudGPU = "Full Cloud GPU (Server T4 trọn gói 15–20×)"
     case hybridAudio = "Lai Máy + Cloud (Server tách thoại & giọng, iPhone dựng)"
     case off = "Chỉ dùng iPhone (Hyper-Turbo 5–8×)"
@@ -181,7 +181,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("blurTopRatio") var blurTopRatio: Double = 0.79
     @AppStorage("blurHeightRatio") var blurHeightRatio: Double = 0.145
     @AppStorage("chunkMinutes_v2") var chunkMinutes: Int = 5
-        @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
+    @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
     // Hyper-Turbo 5-8x On-Device + 15-20x Hybrid Cloud GPU (Colab T4)
     @AppStorage("turboRenderMode_v3") var turboRenderMode: Bool = true
     @AppStorage("cloudTurboServerURL_v3") var cloudTurboServerURL: String = ""
