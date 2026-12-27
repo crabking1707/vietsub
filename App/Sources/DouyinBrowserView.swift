@@ -49,7 +49,7 @@ enum DouyinSearchStyle: String, CaseIterable, Identifiable {
     }
 }
 
-final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
+final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     @Published var currentPageURL: String = "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video"
     @Published var detectedVideoURL: String = ""
     @Published var detectedTitle: String = ""
@@ -128,6 +128,88 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
         }
     }
 
+    private func isBlockedAppRedirectURL(_ url: URL) -> Bool {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+            return true
+        }
+        let host = (url.host ?? "").lowercased()
+        let full = url.absoluteString.lowercased()
+        let blockedHosts = [
+            "apps.apple.com",
+            "itunes.apple.com",
+            "d.bilibili.com",
+            "app.bilibili.com",
+            "dl.hdslb.com",
+            "ulink.bilibili.com",
+            "z.douyin.com",
+            "d.douyin.com",
+            "apps.douyin.com"
+        ]
+        if blockedHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            return true
+        }
+        if host.contains("bilibili.com") || host.contains("b23.tv") {
+            let badTokens = [
+                "/download",
+                "app-download",
+                "callapp",
+                "openapp",
+                "wakeup",
+                "blackboard/download",
+                "blackboard/activity-app",
+                "h5/download",
+                "app.html"
+            ]
+            if badTokens.contains(where: { full.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        // 1. Block all custom schemes (bilibili://, snssdk1128://, itms-apps://) & App Store / Bilibili download redirects
+        if isBlockedAppRedirectURL(url) {
+            decisionHandler(.cancel)
+            return
+        }
+        // 2. Intercept user-tapped links & target=_blank so iOS Universal Links NEVER jump out to Bilibili/Douyin app
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.navigationType == .linkActivated,
+           let host = url.host?.lowercased(),
+           (host.contains("bilibili.com") || host.contains("b23.tv") || host.contains("douyin.com")) {
+            webView.load(URLRequest(url: url))
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url, !isBlockedAppRedirectURL(url) {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         DispatchQueue.main.async {
             self.isLoading = true
@@ -202,12 +284,92 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
             }, 1200);
         })();
         """
+        let antiJumpJS = """
+        (function() {
+            var badPatterns = ['bilibili://', 'snssdk', 'itms-apps', 'apps.apple.com', 'itunes.apple.com', 'd.bilibili.com', 'app.bilibili.com', 'dl.hdslb.com', 'ulink.bilibili.com', '/download', 'callapp', 'openapp'];
+            function isBadUrl(u) {
+                if (!u || typeof u !== 'string') return false;
+                var l = u.toLowerCase();
+                for (var i = 0; i < badPatterns.length; i++) {
+                    if (l.indexOf(badPatterns[i]) !== -1) return true;
+                }
+                return false;
+            }
+            // Block window.open to App Store / Bilibili download
+            var origOpen = window.open;
+            window.open = function(url) {
+                if (isBadUrl(url)) return null;
+                if (url && typeof url === 'string' && url.indexOf('http') === 0) {
+                    window.location.href = url;
+                    return null;
+                }
+                return origOpen ? origOpen.apply(window, arguments) : null;
+            };
+            // Block hidden iframe scheme wakeups (bilibili://)
+            var origAppend = Node.prototype.appendChild;
+            Node.prototype.appendChild = function(el) {
+                try {
+                    if (el && el.tagName === 'IFRAME' && isBadUrl(el.src || el.getAttribute('src'))) {
+                        return el;
+                    }
+                } catch (e) {}
+                return origAppend.apply(this, arguments);
+            };
+            // On Bilibili mobile: hide "Mở App / Tải ứng dụng" banners & keep recommended video taps inside web
+            if (location.hostname.indexOf('bilibili.com') !== -1) {
+                var style = document.createElement('style');
+                style.textContent = [
+                    '.open-app-btn, .m-nav-openapp, .launch-app-btn, .m-video-player-app, .openapp, .call-app, .m-float-openapp, .bili-open-app, .download-app, .open-app-dialog, .v-dialog, [class*="open-app"], [class*="openapp"], [class*="OpenApp"], [class*="call-app"], [class*="launch-app"] { display: none !important; pointer-events: none !important; opacity: 0 !important; }'
+                ].join(' ');
+                (document.head || document.documentElement).appendChild(style);
+
+                document.addEventListener('click', function(e) {
+                    var el = e.target;
+                    var bvFound = null;
+                    var isAppPrompt = false;
+                    var depth = 0;
+                    while (el && depth < 7) {
+                        var href = (el.getAttribute && (el.getAttribute('href') || el.getAttribute('data-url') || el.getAttribute('data-href'))) || '';
+                        if (isBadUrl(href)) {
+                            isAppPrompt = true;
+                            break;
+                        }
+                        var m = href.match(/(BV[0-9A-Za-z]{8,14})/);
+                        if (m && !bvFound) bvFound = m[1];
+                        var cls = (el.className && typeof el.className === 'string') ? el.className.toLowerCase() : '';
+                        var txt = (el.innerText || '').trim();
+                        if (cls.indexOf('open-app') !== -1 || cls.indexOf('openapp') !== -1 || cls.indexOf('call-app') !== -1 || cls.indexOf('download') !== -1 || txt === 'Tải ứng dụng' || txt === 'Mở trong ứng dụng' || txt === 'Tải ứng dụng Bilibili' || txt.indexOf('Mở App') === 0 || txt.indexOf('Tải về') === 0) {
+                            isAppPrompt = true;
+                            break;
+                        }
+                        el = el.parentElement;
+                        depth++;
+                    }
+                    if (isAppPrompt) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        return false;
+                    }
+                    if (bvFound) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        window.location.href = 'https://m.bilibili.com/video/' + bvFound;
+                        return false;
+                    }
+                }, true);
+            }
+        })();
+        """
+        let antiJumpScript = WKUserScript(source: antiJumpJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        config.userContentController.addUserScript(antiJumpScript)
+
         let script = WKUserScript(source: snifferJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
         config.userContentController.addUserScript(script)
         config.userContentController.add(controller, name: "videoSniffer")
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = controller
+        wv.uiDelegate = controller
         wv.allowsBackForwardNavigationGestures = true
         wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         controller.webView = wv
