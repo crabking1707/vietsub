@@ -165,8 +165,9 @@ final class AppSettings: ObservableObject {
     // Pro Vietnamese Review Storytelling Voice — Direct on iPhone by default (ZERO Colab!)
     @AppStorage("voiceEngineMode_v2") var voiceEngineMode: String = VoiceEngineMode.edgeDirect.rawValue
     @AppStorage("reviewVoiceServerURL") var reviewVoiceServerURL: String = ""
-    @AppStorage("reviewNeuralVoice") var reviewNeuralVoice: String = "vi-VN-NamMinhNeural"
+    @AppStorage("reviewNeuralVoice") var reviewNeuralVoice: String = "tiktok:BV074_streaming"
     @AppStorage("reviewPitchHz") var reviewPitchHz: Int = 0
+    @AppStorage("tiktokTTSSessionID") var tiktokTTSSessionID: String = ""
     @AppStorage("geminiTTSVoice") var geminiTTSVoice: String = "Charon"
 
     // Speed up voice to fit original video duration (default FALSE = never stretch video!)

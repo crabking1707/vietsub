@@ -2,14 +2,34 @@ import Foundation
 import CryptoKit
 import AVFoundation
 
-/// Zero-Colab, 100% on-iPhone Vietnamese Review Voice Engine:
-/// 0) TikTok / CapCut TTS (BV074_streaming = Cô Gái Hoạt Ngôn, BV075_streaming = Thanh Niên Tự Tin)
-/// 1) Microsoft Edge Neural TTS (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural) directly via WebSocket
+/// Zero-Colab, 100% on-iPhone Vietnamese Review Voice Engine (v2.8.2):
+/// 0) TikTok / CapCut Direct TTS (BV074_streaming = Cô Gái Hoạt Ngôn, BV075_streaming = Thanh Niên Tự Tin)
+///    - Direct official TikTok endpoints (Asia/Singapore `alisg` first) using auto-captured `sessionid`
+///    - Plus public proxy fallback if user hasn't signed into TikTok yet
+/// 1) Microsoft Edge Neural TTS v2 (Sec-MS-GEC v2 CS64+SHA256, `2-155.0.4283.45` — zero HTTP 403!)
+///    - vi-VN-HoaiMyNeural / vi-VN-NamMinhNeural directly via WebSocket
 /// 2) Automatic fallback: Google Translate TTS MP3 (free, zero API key, always online)
 /// 3) Automatic offline fallback: Serialized iOS AVSpeechSynthesizer -> 16-bit PCM WAV
 enum EdgeDirectTTS {
     private static let trustedToken = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-    private static let secMsGecVersion = "1-130.0.2849.68"
+    private static let edgeVersion = "155.0.4283.45"
+    private static let secMsGecVersion = "2-155.0.4283.45"
+    private static let copyrightPrefix = Data("Copyright (C) Microsoft Corporation. All rights reserved.".utf8)
+
+    private static let tiktokDirectHosts: [String] = [
+        "https://api22-normal-c-alisg.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api16-normal-c-alisg.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api22-core-c-alisg.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api16-core-c-alisg.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api16-normal-v6.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api16-normal-c-useast1a.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api16-normal-useast5.us.tiktokv.com/media/api/text/speech/invoke/",
+        "https://api22-normal-c-useast2a.tiktokv.com/media/api/text/speech/invoke/"
+    ]
+
+    private static let tiktokHostLock = NSLock()
+    private static var cachedWorkingTikTokHost: String? = nil
+
     private static let sharedSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 14
@@ -18,7 +38,7 @@ enum EdgeDirectTTS {
         return URLSession(configuration: cfg)
     }()
 
-    /// Compute desired speech rate % (+8% .. +45%) so Vietnamese dub fits original video without stretching video.
+    /// Compute desired speech rate % (+8% .. +65%) so Vietnamese dub fits original video without stretching video.
     static func computeRatePercent(text: String, slotDuration: Double, naturalVoiceSpeed: Bool) -> Int {
         if naturalVoiceSpeed { return 6 }
         let words = max(1, text.split(separator: " ").count)
@@ -30,7 +50,12 @@ enum EdgeDirectTTS {
         return min(65, max(12, pct + 10))
     }
 
-    /// Primary entry point: tries Edge Neural WS -> Google Translate MP3 -> Serial iOS WAV.
+    static func savedTikTokSessionID() -> String {
+        (UserDefaults.standard.string(forKey: "tiktokTTSSessionID") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Primary entry point: tries TikTok Direct/Proxy -> Edge Neural WS v2 -> Google Translate MP3 -> Serial iOS WAV.
     static func synthesizeWithFallback(
         text: String,
         mp3URL: URL,
@@ -40,12 +65,14 @@ enum EdgeDirectTTS {
         slotDuration: Double,
         naturalVoiceSpeed: Bool,
         iosBaseRate: Float,
-        iosVoiceId: String
+        iosVoiceId: String,
+        tiktokSessionId: String? = nil
     ) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let ratePct = computeRatePercent(text: trimmed, slotDuration: slotDuration, naturalVoiceSpeed: naturalVoiceSpeed)
+        let sessionId = (tiktokSessionId ?? savedTikTokSessionID()).trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Layer 0: TikTok / CapCut Native Voices (Cô Gái Hoạt Ngôn = BV074_streaming, Thanh Niên Tự Tin = BV075_streaming)
         var effectiveEdgeVoice = neuralVoice
@@ -55,14 +82,14 @@ enum EdgeDirectTTS {
         if neuralVoice.hasPrefix("tiktok:") {
             let ttVoice = String(neuralVoice.dropFirst("tiktok:".count))
             for attempt in 1...2 {
-                if await synthesizeViaTikTokTTS(text: trimmed, outputURL: mp3URL, voice: ttVoice) {
+                if await synthesizeViaTikTokTTS(text: trimmed, outputURL: mp3URL, voice: ttVoice, sessionId: sessionId) {
                     return mp3URL.lastPathComponent
                 }
                 if attempt == 1 {
-                    try? await Task.sleep(nanoseconds: 260_000_000)
+                    try? await Task.sleep(nanoseconds: 240_000_000)
                 }
             }
-            // Seamless fallback to closest lively Edge Neural voice if TikTok TTS proxy is busy
+            // Seamless fallback to lively Edge Neural v2 voice (NOT Google!) if TikTok session is missing/expired
             if ttVoice == "BV074_streaming" {
                 effectiveEdgeVoice = "vi-VN-HoaiMyNeural"
                 effectivePitchHz = max(pitchHz, 6)
@@ -73,7 +100,7 @@ enum EdgeDirectTTS {
             }
         }
 
-        // Layer 1: Direct Microsoft Edge Neural TTS (Nam Minh / Hoai My) with 1 quick retry for 100% consistent voice!
+        // Layer 1: Direct Microsoft Edge Neural TTS v2 (Nam Minh / Hoai My) with 1 quick retry for 100% consistent voice!
         for attempt in 1...2 {
             if await synthesizeViaEdgeWebSocket(
                 text: trimmed,
@@ -85,11 +112,11 @@ enum EdgeDirectTTS {
                 return mp3URL.lastPathComponent
             }
             if attempt == 1 {
-                try? await Task.sleep(nanoseconds: 280_000_000)
+                try? await Task.sleep(nanoseconds: 260_000_000)
             }
         }
 
-        // Layer 2: Google Translate Vietnamese MP3 fallback (100% free, zero API key)
+        // Layer 2: Google Translate Vietnamese MP3 fallback (last online resort)
         if await synthesizeViaGoogleTTS(text: trimmed, outputURL: mp3URL) {
             return mp3URL.lastPathComponent
         }
@@ -109,22 +136,158 @@ enum EdgeDirectTTS {
         return nil
     }
 
-    // MARK: - Layer 1: Direct Microsoft Edge Neural TTS over WebSocket
+    // MARK: - Layer 0: TikTok / CapCut TTS (BV074_streaming = Cô Gái Hoạt Ngôn, BV075_streaming = Thanh Niên Tự Tin)
+    static func synthesizeViaTikTokTTS(
+        text: String,
+        outputURL: URL,
+        voice: String = "BV074_streaming",
+        sessionId: String = ""
+    ) async -> Bool {
+        let chunks = splitTextForTTS(text, maxChars: 200)
+        guard !chunks.isEmpty else { return false }
+
+        // 0A: Direct Official TikTok TTS API when user has linked TikTok SessionID (100% real BV074_streaming!)
+        let cleanSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSid.isEmpty {
+            if await synthesizeViaTikTokDirectAPI(chunks: chunks, outputURL: outputURL, voice: voice, sessionId: cleanSid) {
+                return true
+            }
+        }
+
+        // 0B: Public free proxy fallback (when no sessionid is provided yet)
+        let endpoints = [
+            "https://tiktok-tts.weilnet.workers.dev/api/generation",
+            "https://gesserit.co/api/tiktok-tts"
+        ]
+
+        var combinedMP3 = Data()
+        for chunk in chunks {
+            var chunkAudio: Data? = nil
+            for ep in endpoints {
+                guard let url = URL(string: ep) else { continue }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 8
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                let payload: [String: Any] = ["text": chunk, "voice": voice]
+                req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+                if let (data, resp) = try? await sharedSession.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let b64 = (json["data"] as? String) ?? (json["base64"] as? String)
+                    if let b64 = b64, !b64.isEmpty,
+                       let mp3 = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                       mp3.count > 400 {
+                        chunkAudio = mp3
+                        break
+                    }
+                }
+            }
+            guard let okData = chunkAudio else { return false }
+            combinedMP3.append(okData)
+        }
+
+        guard combinedMP3.count > 400 else { return false }
+        do {
+            try combinedMP3.write(to: outputURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func orderedTikTokHosts() -> [String] {
+        tiktokHostLock.lock()
+        let cached = cachedWorkingTikTokHost
+        tiktokHostLock.unlock()
+        if let cached = cached {
+            return [cached] + tiktokDirectHosts.filter { $0 != cached }
+        }
+        return tiktokDirectHosts
+    }
+
+    private static func rememberWorkingTikTokHost(_ host: String) {
+        tiktokHostLock.lock()
+        cachedWorkingTikTokHost = host
+        tiktokHostLock.unlock()
+    }
+
+    private static func synthesizeViaTikTokDirectAPI(
+        chunks: [String],
+        outputURL: URL,
+        voice: String,
+        sessionId: String
+    ) async -> Bool {
+        let ua = "com.zhiliaoapp.musically/2022600030 (Linux; U; Android 7.1.2; es_ES; SM-G988N; Build/NRD90M;tt-ok/3.12.13.1)"
+        var combinedMP3 = Data()
+
+        for chunk in chunks {
+            let sanitized = chunk
+                .replacingOccurrences(of: "+", with: " cộng ")
+                .replacingOccurrences(of: "&", with: " và ")
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "+&=?/#")
+            guard let encodedText = sanitized.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                return false
+            }
+
+            var chunkAudio: Data? = nil
+            for host in orderedTikTokHosts() {
+                let urlStr = "\(host)?text_speaker=\(voice)&req_text=\(encodedText)&speaker_map_type=0&aid=1233"
+                guard let url = URL(string: urlStr) else { continue }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 10
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                req.setValue("sessionid=\(sessionId)", forHTTPHeaderField: "Cookie")
+
+                if let (data, resp) = try? await sharedSession.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let dataObj = json["data"] as? [String: Any],
+                   let vStr = dataObj["v_str"] as? String,
+                   !vStr.isEmpty,
+                   let mp3 = Data(base64Encoded: vStr, options: .ignoreUnknownCharacters),
+                   mp3.count > 400 {
+                    rememberWorkingTikTokHost(host)
+                    chunkAudio = mp3
+                    break
+                }
+            }
+
+            guard let okData = chunkAudio else { return false }
+            combinedMP3.append(okData)
+        }
+
+        guard combinedMP3.count > 400 else { return false }
+        do {
+            try combinedMP3.write(to: outputURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Layer 1: Direct Microsoft Edge Neural TTS over WebSocket (Sec-MS-GEC v2)
     static func synthesizeViaEdgeWebSocket(
         text: String,
         outputURL: URL,
-        voice: String = "vi-VN-NamMinhNeural",
+        voice: String = "vi-VN-HoaiMyNeural",
         ratePercent: Int = 12,
         pitchHz: Int = 0
     ) async -> Bool {
         let connId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let gec = makeSecMsGec()
+        let gec = makeSecMsGecV2()
         let urlStr = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=\(trustedToken)&Sec-MS-GEC=\(gec)&Sec-MS-GEC-Version=\(secMsGecVersion)&ConnectionId=\(connId)"
         guard let url = URL(string: urlStr) else { return false }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
-        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/\(edgeVersion)", forHTTPHeaderField: "User-Agent")
         req.setValue("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold", forHTTPHeaderField: "Origin")
         req.setValue("no-cache", forHTTPHeaderField: "Pragma")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -133,7 +296,7 @@ enum EdgeDirectTTS {
         let ws = sharedSession.webSocketTask(with: req)
         ws.resume()
 
-        // Hard 9-second watchdog so a silently stalled WebSocket immediately falls back to Google TTS
+        // Hard 9-second watchdog so a silently stalled WebSocket immediately falls back
         let watchdog = DispatchWorkItem {
             ws.cancel(with: .goingAway, reason: nil)
         }
@@ -197,7 +360,7 @@ enum EdgeDirectTTS {
         return false
     }
 
-    // MARK: - Layer 2: Google Translate Vietnamese MP3 Fallback (Free, Always Available)
+    // MARK: - Layer 2: Google Translate Vietnamese MP3 Fallback (Last Online Resort)
     static func synthesizeViaGoogleTTS(text: String, outputURL: URL) async -> Bool {
         let chunks = splitTextForTTS(text, maxChars: 175)
         guard !chunks.isEmpty else { return false }
@@ -230,95 +393,152 @@ enum EdgeDirectTTS {
         }
     }
 
-    // MARK: - Layer 0: TikTok / CapCut TTS (BV074_streaming = Cô Gái Hoạt Ngôn, BV075_streaming = Thanh Niên Tự Tin)
-    static func synthesizeViaTikTokTTS(
-        text: String,
-        outputURL: URL,
-        voice: String = "BV074_streaming"
-    ) async -> Bool {
-        let chunks = splitTextForTTS(text, maxChars: 210)
-        guard !chunks.isEmpty else { return false }
-
-        let endpoints = [
-            "https://tiktok-tts.weilnet.workers.dev/api/generation",
-            "https://gesserit.co/api/tiktok-tts"
-        ]
-
-        var combinedMP3 = Data()
-        for chunk in chunks {
-            var chunkAudio: Data? = nil
-            for ep in endpoints {
-                guard let url = URL(string: ep) else { continue }
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 12
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                let payload: [String: Any] = ["text": chunk, "voice": voice]
-                req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-                if let (data, resp) = try? await sharedSession.data(for: req),
-                   let http = resp as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode),
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    let b64 = (json["data"] as? String) ?? (json["base64"] as? String)
-                    if let b64 = b64, !b64.isEmpty,
-                       let mp3 = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
-                       mp3.count > 400 {
-                        chunkAudio = mp3
-                        break
-                    }
-                }
-            }
-            guard let okData = chunkAudio else { return false }
-            combinedMP3.append(okData)
-        }
-
-        guard combinedMP3.count > 400 else { return false }
-        do {
-            try combinedMP3.write(to: outputURL, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    /// Quick connectivity test + live sample audio for SettingsView
-    static func testDirectConnection(voice: String, pitchHz: Int = 0) async -> (Bool, String, URL?) {
+    /// Quick connectivity test + live sample audio for SettingsView (transparently reports exact active engine!)
+    static func testDirectConnection(voice: String, pitchHz: Int = 0, sessionId: String? = nil) async -> (Bool, String, URL?) {
         let sample = "Xin chào, mình là Cua Vietsub. Hôm nay cùng cậu xem lão cha bá đạo này ra tay nhé!"
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cua_tts_preview.mp3")
         try? FileManager.default.removeItem(at: tmp)
 
+        let sid = (sessionId ?? savedTikTokSessionID()).trimmingCharacters(in: .whitespacesAndNewlines)
+
         if voice.hasPrefix("tiktok:") {
             let ttVoice = String(voice.dropFirst("tiktok:".count))
-            if await synthesizeViaTikTokTTS(text: sample, outputURL: tmp, voice: ttVoice) {
-                let label = ttVoice == "BV074_streaming" ? "Cô Gái Hoạt Ngôn" : "Thanh Niên Tự Tin"
-                return (true, "✅ Giọng \(label) (CapCut/TikTok) hoạt động 100%! Đang phát nghe thử...", tmp)
+            let label = ttVoice == "BV074_streaming" ? "Cô Gái Hoạt Ngôn" : "Thanh Niên Tự Tin"
+            if await synthesizeViaTikTokTTS(text: sample, outputURL: tmp, voice: ttVoice, sessionId: sid) {
+                return (true, "✅ Đang phát chuẩn 100% giọng \(label) (CapCut/TikTok gốc)!", tmp)
             }
             let fbVoice = ttVoice == "BV074_streaming" ? "vi-VN-HoaiMyNeural" : "vi-VN-NamMinhNeural"
             let fbPitch = ttVoice == "BV074_streaming" ? max(pitchHz, 6) : max(pitchHz, 2)
             if await synthesizeViaEdgeWebSocket(text: sample, outputURL: tmp, voice: fbVoice, ratePercent: 16, pitchHz: fbPitch) {
-                return (true, "⚠️ Server giọng TikTok đang bận — tự chuyển mượt sang giọng Nữ Hoạt Ngôn Neural (Hoài My +6Hz)!", tmp)
+                let hint = sid.isEmpty
+                    ? "Bấm nút \"Đăng nhập TikTok 1 chạm\" ở trên để kích hoạt giọng \(label) gốc!"
+                    : "Session TikTok đã hết hạn — bấm \"Đăng nhập TikTok 1 chạm\" để làm mới!"
+                return (true, "⚡ Đang phát giọng Hoài My Neural (Edge v2 +6Hz). \(hint)", tmp)
             }
         } else {
             if await synthesizeViaEdgeWebSocket(text: sample, outputURL: tmp, voice: voice, ratePercent: 10, pitchHz: pitchHz) {
-                return (true, "✅ Giọng Review Neural trực tiếp trên iPhone hoạt động 100%! Đang phát nghe thử...", tmp)
+                let label = voice.contains("HoaiMy") ? "Hoài My Neural" : "Nam Minh Neural"
+                return (true, "✅ Giọng \(label) (Edge v2) hoạt động 100%! Đang phát nghe thử...", tmp)
             }
         }
         if await synthesizeViaGoogleTTS(text: sample, outputURL: tmp) {
-            return (true, "✅ Đang dùng giọng dự phòng Google TTS trực tiếp (không cần Colab)!", tmp)
+            return (false, "⚠️ Mạng đang chặn Edge/TikTok nên tạm phát giọng Google dự phòng. Hãy thử đổi Wi‑Fi/4G hoặc bấm Đăng nhập TikTok!", tmp)
         }
         return (false, "⚠️ Không kết nối được mạng — app sẽ tự dùng giọng iPhone Offline.", nil)
     }
 
-    private static func makeSecMsGec() -> String {
-        let unixNow = Date().timeIntervalSince1970
-        let winSeconds = unixNow + 11_644_473_600.0
-        let rounded = winSeconds - winSeconds.truncatingRemainder(dividingBy: 300.0)
-        let ticks = Int64(rounded * 10_000_000.0)
-        let input = "\(ticks)\(trustedToken)"
-        let digest = SHA256.hash(data: Data(input.utf8))
-        return digest.map { String(format: "%02X", $0) }.joined()
+    // MARK: - Microsoft Edge Sec-MS-GEC v2 (CS64 + SHA-256, Edge 155+)
+    static func makeSecMsGecV2(unixMicroseconds: Int64? = nil) -> String {
+        let unixUs = unixMicroseconds ?? Int64(Date().timeIntervalSince1970 * 1_000_000.0)
+        let unixToFiletimeUs: Int64 = 11_644_473_600 * 1_000_000
+        let windowUs: Int64 = 300_000_000
+        let chromiumUs = unixUs + unixToFiletimeUs
+        let ticks = (chromiumUs / windowUs) * windowUs * 10
+
+        var payload = copyrightPrefix
+        payload.append(Data("\(ticks)\(trustedToken)".utf8))
+
+        let digestBytes = Data(SHA256.hash(data: payload))
+        let dataWords = wordsLE4Even(payload)
+        let digestWords = wordsLE4Even(digestBytes)
+
+        let (x0, y0) = cs64WordSwap(words: dataWords, keyWords: digestWords)
+        let (x1, y1) = cs64Reversible(words: dataWords, keyWords: digestWords)
+
+        var cs64Bytes = Data(capacity: 8)
+        var le0 = (x0 ^ x1).littleEndian
+        var le1 = (y0 ^ y1).littleEndian
+        withUnsafeBytes(of: &le0) { cs64Bytes.append(contentsOf: $0) }
+        withUnsafeBytes(of: &le1) { cs64Bytes.append(contentsOf: $0) }
+
+        let cs64Hex = cs64Bytes.map { String(format: "%02X", $0) }.joined()
+        let shaHex = digestBytes.map { String(format: "%02X", $0) }.joined()
+        return "\(cs64Hex)-\(shaHex)"
+    }
+
+    private static func rol16(_ value: UInt32) -> UInt32 {
+        (value << 16) | (value >> 16)
+    }
+
+    private static func wordsLE4Even(_ data: Data) -> [UInt32] {
+        guard !data.isEmpty else { return [] }
+        var bytes = [UInt8](data)
+        let rem = bytes.count % 4
+        if rem != 0 {
+            bytes.append(contentsOf: repeatElement(UInt8(0), count: 4 - rem))
+        }
+        var words: [UInt32] = []
+        words.reserveCapacity((bytes.count / 4) + 1)
+        var i = 0
+        while i < bytes.count {
+            let w = UInt32(bytes[i])
+                | (UInt32(bytes[i + 1]) << 8)
+                | (UInt32(bytes[i + 2]) << 16)
+                | (UInt32(bytes[i + 3]) << 24)
+            words.append(w)
+            i += 4
+        }
+        if words.count % 2 != 0 {
+            words.append(0)
+        }
+        return words
+    }
+
+    private static func cs64WordSwap(words: [UInt32], keyWords: [UInt32]) -> (UInt32, UInt32) {
+        guard keyWords.count >= 2 else { return (0, 0) }
+        let a = keyWords[0] | 1
+        let b = keyWords[1] | 1
+        var acc: UInt32 = 0
+        var last: UInt32 = 0
+        var i = 0
+        while i + 1 < words.count {
+            let x = words[i]
+            let y = words[i + 1]
+
+            var t = (rol16(x) &* 0xEF0569FB) &+ (x &* a)
+            t = rol16(t)
+            var q = t &* 0x76F50F34
+            q = (rol16(q) &* 0xC3EFEA97) &+ q
+            acc = acc &+ q
+
+            t = (rol16(y) &* 0xC31713DB) &+ (y &* b)
+            t = rol16(t)
+            q = t &* 0x1881CE3C
+            last = (rol16(q) &* 0x35BD1EC9) &+ q
+            acc = acc &+ last
+
+            i += 2
+        }
+        return (last, acc)
+    }
+
+    private static func cs64Reversible(words: [UInt32], keyWords: [UInt32]) -> (UInt32, UInt32) {
+        guard keyWords.count >= 2 else { return (0, 0) }
+        let a = keyWords[0] | 1
+        let b = keyWords[1] | 1
+        let constants: [UInt32] = [0xCF98B111, 0x87085B9F, 0x12CEB96D, 0x257E1D83]
+        var state: UInt32 = 0
+        var acc: UInt32 = 0
+        var i = 0
+        while i + 1 < words.count {
+            let x = words[i]
+            let y = words[i + 1]
+
+            state = (state &+ x) &* a
+            for c in constants {
+                state = rol16(state) &* c
+            }
+            var t = (y &+ state) &* b
+            t = rol16(t) &* 0xA27416F5
+            t = rol16(t) &* 0xD38396FF
+            t = rol16(t)
+            acc = acc &+ state
+            state = rol16(t &* 0x7C932B89) &* 0xBFA49F69
+            acc = acc &+ state
+
+            i += 2
+        }
+        return (state, acc)
     }
 
     private static let isoLock = NSLock()

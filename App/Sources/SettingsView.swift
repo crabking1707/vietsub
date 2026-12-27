@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import WebKit
 
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
@@ -11,6 +12,7 @@ struct SettingsView: View {
     @State private var serverCheckSuccess: Bool = false
     @State private var isCheckingServer: Bool = false
     @State private var previewPlayer: AVAudioPlayer? = nil
+    @State private var showTikTokVoiceLogin: Bool = false
     @State private var geminiKeyDraft: String = ""
     @State private var showGeminiKey: Bool = false
     @State private var isVerifyingGeminiKey: Bool = false
@@ -25,8 +27,8 @@ struct SettingsView: View {
         NavigationView {
             Form {
                 Section(
-                    header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện (Vanh Vietsub)"),
-                    footer: Text("Hỗ trợ trực tiếp giọng Cô Gái Hoạt Ngôn (CapCut/TikTok), Thanh Niên Tự Tin và Nam Minh / Hoài My Neural ngay trên iPhone — KHÔNG CẦN Colab. Nếu server TikTok bận, app tự chuyển mượt sang Hoài My Neural +6Hz.")
+                    header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện"),
+                    footer: Text("Hỗ trợ giọng Cô Gái Hoạt Ngôn (CapCut/TikTok gốc như Linh Meow Vietsub) qua đăng nhập TikTok 1 chạm, cộng thêm Edge Neural v2 (Hoài My / Nam Minh) đã sửa lỗi 403 nên không còn rơi về giọng Google.")
                 ) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Nguồn giọng lồng tiếng")
@@ -45,13 +47,78 @@ struct SettingsView: View {
                             Text("Chọn giọng Review Truyện (Trực tiếp trên iPhone)")
                                 .font(.subheadline)
                             Picker("Giọng Review", selection: $settings.reviewNeuralVoice) {
-                                Text("Cô Gái Hoạt Ngôn — Nữ CapCut/TikTok (Hot)").tag("tiktok:BV074_streaming")
-                                Text("Thanh Niên Tự Tin — Nam CapCut/TikTok").tag("tiktok:BV075_streaming")
-                                Text("Nam Minh — Nam trầm ấm (Giống Vanh Vietsub)").tag("vi-VN-NamMinhNeural")
-                                Text("Hoài My — Nữ truyền cảm (Edge Neural)").tag("vi-VN-HoaiMyNeural")
+                                Text("Cô Gái Hoạt Ngôn — Nữ CapCut/TikTok gốc (Hot)").tag("tiktok:BV074_streaming")
+                                Text("Thanh Niên Tự Tin — Nam CapCut/TikTok gốc").tag("tiktok:BV075_streaming")
+                                Text("Hoài My — Nữ truyền cảm (Edge Neural v2)").tag("vi-VN-HoaiMyNeural")
+                                Text("Nam Minh — Nam trầm ấm (Edge Neural v2)").tag("vi-VN-NamMinhNeural")
                             }
                             .labelsHidden()
                             .pickerStyle(.menu)
+                        }
+
+                        if settings.reviewNeuralVoice.hasPrefix("tiktok:") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Image(systemName: settings.tiktokTTSSessionID.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                                        .foregroundColor(settings.tiktokTTSSessionID.isEmpty ? .orange : .green)
+                                    Text(settings.tiktokTTSSessionID.isEmpty
+                                         ? "Chưa kích hoạt giọng Cô Gái Hoạt Ngôn gốc"
+                                         : "Đã kết nối giọng TikTok gốc (\(settings.tiktokTTSSessionID.prefix(6))•••)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(settings.tiktokTTSSessionID.isEmpty ? .orange : .green)
+                                    Spacer()
+                                    if !settings.tiktokTTSSessionID.isEmpty {
+                                        Button("Xóa") {
+                                            settings.tiktokTTSSessionID = ""
+                                            serverCheckStatus = "Đã xóa phiên giọng TikTok."
+                                            serverCheckSuccess = false
+                                        }
+                                        .font(.caption)
+                                        .foregroundColor(.red)
+                                    }
+                                }
+
+                                Button {
+                                    showTikTokVoiceLogin = true
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "person.badge.key.fill")
+                                        Text(settings.tiktokTTSSessionID.isEmpty
+                                             ? "Đăng nhập TikTok 1 chạm lấy giọng gốc"
+                                             : "Làm mới phiên giọng Cô Gái Hoạt Ngôn")
+                                            .fontWeight(.bold)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(Color.pink.opacity(0.22))
+                                    .foregroundColor(.pink)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+
+                                HStack(spacing: 6) {
+                                    SecureField("Hoặc dán sessionid TikTok thủ công...", text: $settings.tiktokTTSSessionID)
+                                        .autocapitalization(.none)
+                                        .disableAutocorrection(true)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                    Button {
+                                        if let clip = UIPasteboard.general.string {
+                                            settings.tiktokTTSSessionID = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        }
+                                    } label: {
+                                        Text("Dán")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color.pink.opacity(0.18))
+                                            .foregroundColor(.pink)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 4)
                         }
 
                         Stepper("Chỉnh trầm/bổng: \(settings.reviewPitchHz > 0 ? "+" : "")\(settings.reviewPitchHz) Hz", value: $settings.reviewPitchHz, in: -10...10)
@@ -514,6 +581,13 @@ struct SettingsView: View {
                     geminiKeyDraft = settings.geminiAPIKey
                 }
             }
+            .sheet(isPresented: $showTikTokVoiceLogin) {
+                TikTokTTSLoginSheet { capturedSession in
+                    settings.tiktokTTSSessionID = capturedSession
+                    showTikTokVoiceLogin = false
+                    testDirectEdgeVoice()
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }
@@ -573,8 +647,9 @@ struct SettingsView: View {
         previewPlayer?.stop()
         let voice = settings.reviewNeuralVoice
         let pitch = settings.reviewPitchHz
+        let sid = settings.tiktokTTSSessionID
         Task {
-            let (ok, msg, audioURL) = await EdgeDirectTTS.testDirectConnection(voice: voice, pitchHz: pitch)
+            let (ok, msg, audioURL) = await EdgeDirectTTS.testDirectConnection(voice: voice, pitchHz: pitch, sessionId: sid)
             await MainActor.run {
                 self.isCheckingServer = false
                 self.serverCheckSuccess = ok
@@ -628,6 +703,174 @@ struct SettingsView: View {
                     self.serverCheckSuccess = false
                     self.serverCheckStatus = "Không kết nối được server: \(error.localizedDescription)"
                     self.isCheckingServer = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 1-Tap TikTok WebView Login Sheet (Auto-captures `sessionid` for BV074_streaming)
+struct TikTokTTSLoginSheet: View {
+    let onCaptured: (String) -> Void
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var statusHint: String = "Đăng nhập tài khoản TikTok — app tự lấy giọng Cô Gái Hoạt Ngôn ngay khi vào trang chủ!"
+    @State private var manualScanTrigger: Int = 0
+    @State private var resetTrigger: Int = 0
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.and.mic")
+                        .foregroundColor(.pink)
+                    Text(statusHint)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color(UIColor.secondarySystemBackground))
+
+                TikTokCookieWebView(
+                    manualScanTrigger: manualScanTrigger,
+                    resetTrigger: resetTrigger,
+                    onStatus: { msg in
+                        statusHint = msg
+                    },
+                    onSessionFound: { sid in
+                        onCaptured(sid)
+                    }
+                )
+            }
+            .navigationTitle("Lấy giọng Cô Gái Hoạt Ngôn")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        manualScanTrigger += 1
+                    } label: {
+                        Text("Lấy ngay")
+                            .fontWeight(.bold)
+                    }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button("Xóa phiên cũ & Đăng nhập lại") {
+                        resetTrigger += 1
+                    }
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+private struct TikTokCookieWebView: UIViewRepresentable {
+    let manualScanTrigger: Int
+    let resetTrigger: Int
+    let onStatus: (String) -> Void
+    let onSessionFound: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onStatus: onStatus, onSessionFound: onSessionFound)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+        context.coordinator.attach(webView: wv)
+        if let url = URL(string: "https://www.tiktok.com/login") {
+            wv.load(URLRequest(url: url))
+        }
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.lastScanTrigger != manualScanTrigger {
+            context.coordinator.lastScanTrigger = manualScanTrigger
+            context.coordinator.scanCookiesNow(userInitiated: true)
+        }
+        if context.coordinator.lastResetTrigger != resetTrigger {
+            context.coordinator.lastResetTrigger = resetTrigger
+            context.coordinator.clearTikTokCookiesAndReload()
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onStatus: (String) -> Void
+        let onSessionFound: (String) -> Void
+        weak var webView: WKWebView?
+        var lastScanTrigger: Int = 0
+        var lastResetTrigger: Int = 0
+        private var timer: Timer?
+        private var didCapture: Bool = false
+
+        init(onStatus: @escaping (String) -> Void, onSessionFound: @escaping (String) -> Void) {
+            self.onStatus = onStatus
+            self.onSessionFound = onSessionFound
+        }
+
+        deinit {
+            timer?.invalidate()
+        }
+
+        func attach(webView: WKWebView) {
+            self.webView = webView
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                self?.scanCookiesNow(userInitiated: false)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            scanCookiesNow(userInitiated: false)
+        }
+
+        func clearTikTokCookiesAndReload() {
+            didCapture = false
+            let store = WKWebsiteDataStore.default()
+            store.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { [weak self] records in
+                let tiktokRecords = records.filter { $0.displayName.lowercased().contains("tiktok") }
+                store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: tiktokRecords) {
+                    DispatchQueue.main.async {
+                        self?.onStatus("Đã xóa phiên cũ — hãy đăng nhập lại TikTok.")
+                        if let url = URL(string: "https://www.tiktok.com/login") {
+                            self?.webView?.load(URLRequest(url: url))
+                        }
+                    }
+                }
+            }
+        }
+
+        func scanCookiesNow(userInitiated: Bool) {
+            guard !didCapture, let wv = webView else { return }
+            wv.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                guard let self = self, !self.didCapture else { return }
+                let match = cookies.first(where: { c in
+                    let dom = c.domain.lowercased()
+                    let name = c.name.lowercased()
+                    return dom.contains("tiktok") && (name == "sessionid" || name == "sessionid_ss") && c.value.count >= 16
+                })
+                DispatchQueue.main.async {
+                    if let sid = match?.value {
+                        self.didCapture = true
+                        self.timer?.invalidate()
+                        self.onStatus("✅ Đã lấy xong phiên giọng Cô Gái Hoạt Ngôn!")
+                        self.onSessionFound(sid)
+                    } else if userInitiated {
+                        self.onStatus("⚠️ Chưa thấy phiên đăng nhập — hãy đăng nhập xong tài khoản TikTok trước rồi bấm Lấy ngay.")
+                    }
                 }
             }
         }
