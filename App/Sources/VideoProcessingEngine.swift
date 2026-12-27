@@ -44,6 +44,13 @@ private final class LazySubtitleFrameCache: @unchecked Sendable {
     }
 }
 
+private struct ChunkOutcome: Sendable {
+    let idx: Int
+    let outURL: URL
+    let segments: [SubtitleSegment]
+    let duration: Double
+}
+
 @MainActor
 final class VideoProcessingEngine: ObservableObject {
     @Published var isProcessing: Bool = false
@@ -311,157 +318,33 @@ final class VideoProcessingEngine: ObservableObject {
                     let useReviewServer = (voiceEngineMode == VoiceEngineMode.reviewServer.rawValue) && !cleanVoiceServerURL.isEmpty
                     let useGeminiTTS = (voiceEngineMode == VoiceEngineMode.geminiDirect.rawValue) && !geminiKey.isEmpty
                     let ttsWorkers = useReviewServer ? 24 : (useGeminiTTS ? 6 : (turboRenderMode ? 16 : 6))
-
-                    func prepareChunkData(
-                        idx: Int,
-                        cStart: Double,
-                        cDur: Double,
-                        cDir: URL,
-                        reportUI: Bool
-                    ) async throws -> [SubtitleSegment] {
-                        // If Hybrid Cloud Audio already transcribed + translated + dubbed the whole video, slice it!
-                        if let prebuilt = hybridPrebuiltSegments {
-                            let cEnd = cStart + cDur
-                            return prebuilt.compactMap { seg in
-                                guard seg.start >= cStart - 0.1 && seg.start < cEnd else { return nil }
-                                return SubtitleSegment(
-                                    start: max(0.0, seg.start - cStart),
-                                    end: max(0.2, min(cDur, seg.end - cStart)),
-                                    sourceText: seg.sourceText,
-                                    vietnameseText: seg.vietnameseText,
-                                    audioFileName: seg.audioFileName
-                                )
-                            }
-                        }
-
-                        let baseP = Double(idx) / Double(totalChunks)
-                        let wP = 0.94 / Double(totalChunks)
-
-                        // 1. OCR / Speech
-                        if reportUI {
-                            await MainActor.run {
-                                self.stage = .transcribing
-                                self.statusDetail = turboRenderMode
-                                    ? "⚡ Đang quét phụ đề siêu tốc (Neural Fast 6 luồng)..."
-                                    : "Đang quét phụ đề gốc bằng Neural Engine..."
-                            }
-                        }
-                        var rawSegments: [SubtitleSegment] = []
-                        if recogMode == .autoTurbo || recogMode == .ocrOnly {
-                            rawSegments = try await Self.extractSubtitlesViaOCR(
-                                asset: asset,
-                                chunkStart: cStart,
-                                chunkDuration: cDur,
-                                sourceLang: sourceLang,
-                                blurTopRatio: blurTopRatio,
-                                blurHeightRatio: blurHeightRatio,
-                                turboFast: turboRenderMode
-                            ) { frac in
-                                guard reportUI else { return }
-                                Task { @MainActor in
-                                    self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.25)
-                                }
-                            }
-                        }
-                        if rawSegments.count < 3 && recogMode != .ocrOnly {
-                            if reportUI {
-                                await MainActor.run { self.statusDetail = "Đang tách lời thoại từ âm thanh (đa luồng 15s)..." }
-                            }
-                            if let speechSegs = try? await self.transcribeChunkParallel(
-                                asset: asset,
-                                chunkStart: cStart,
-                                chunkDuration: cDur,
-                                sourceLang: sourceLang,
-                                workDir: cDir
-                            ) { frac in
-                                guard reportUI else { return }
-                                Task { @MainActor in
-                                    self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.28)
-                                }
-                            }, speechSegs.count > rawSegments.count {
-                                rawSegments = speechSegs
-                            }
-                        }
-                        try Task.checkCancellation()
-
-                        // 2. Translate (48 lines/batch, 6-8 parallel workers!)
-                        if reportUI {
-                            await MainActor.run {
-                                self.stage = .translating
-                                self.statusDetail = "⚡ Đang dịch nhanh \(rawSegments.count) câu (đa luồng)..."
-                            }
-                        }
-                        var translated = try await Self.translateSegmentsTurbo(
-                            rawSegments,
-                            sourceLang: sourceLang,
-                            geminiAPIKey: geminiKey
-                        ) { frac in
-                            guard reportUI else { return }
-                            Task { @MainActor in
-                                self.progress = max(self.progress, baseP * 0.94 + wP * (0.28 + frac * 0.14))
-                            }
-                        }
-                        translated = Self.splitLongTranslatedSegments(translated)
-                        try Task.checkCancellation()
-
-                        // 3. TTS Dubbing (16-24 parallel workers!)
-                        if reportUI {
-                            await MainActor.run {
-                                self.stage = .dubbing
-                                self.statusDetail = "⚡ Đang lồng tiếng \(ttsWorkers) luồng song song (\(translated.count) câu)..."
-                            }
-                        }
-                        translated = await Self.synthesizeAllParallel(
-                            segments: translated,
-                            chunkDir: cDir,
-                            rate: speechRate,
-                            voiceIdentifier: voiceId,
-                            preferEdgeDirect: useEdgeDirect || (voiceEngineMode != VoiceEngineMode.iosOffline.rawValue),
-                            reviewServerURL: useReviewServer ? cleanVoiceServerURL : "",
-                            reviewNeuralVoice: reviewNeuralVoice,
-                            reviewPitchHz: reviewPitchHz,
-                            geminiAPIKey: useGeminiTTS ? geminiKey : "",
-                            geminiTTSVoice: geminiTTSVoice,
-                            naturalVoiceSpeed: slowDownVideo,
-                            maxConcurrent: ttsWorkers
-                        ) { frac in
-                            guard reportUI else { return }
-                            Task { @MainActor in
-                                self.progress = max(self.progress, baseP * 0.94 + wP * (0.42 + frac * 0.22))
-                            }
-                        }
-                        return translated
-                    }
+                    let prebuiltSegments: [SubtitleSegment]? = hybridPrebuiltSegments
+                    let hasPrebuiltAudio = (prebuiltSegments != nil)
 
                     // =========================================================================
                     // ULTRA-TURBO DUAL-STREAM PARALLEL ENGINE (2x Hardware VideoToolbox on iPhone 11+!)
-                    // Runs 2 full chunk pipelines simultaneously (OCR + Translate + 16x TTS + 20fps H.264 GPU)!
+                    // Runs 2 full chunk pipelines simultaneously (OCR + Translate + 16x TTS + H.264 720p 30fps)!
                     // On < 3GB RAM devices (iPhone 7), uses 1 GPU render stream + pipelined prefetch to keep RAM safe.
                     // =========================================================================
                     let canDualRender = turboRenderMode && !isLowRAM && totalChunks > 1 && !slowDownVideo && customMusicURLs.isEmpty
 
                     if canDualRender {
-                        struct ChunkOutcome {
-                            let idx: Int
-                            let outURL: URL
-                            let segments: [SubtitleSegment]
-                            let duration: Double
-                        }
                         var resultsByIdx: [Int: ChunkOutcome] = [:]
                         var completedCount = 0
                         let maxParallelChunks = 2
 
                         try await withThrowingTaskGroup(of: ChunkOutcome.self) { group in
                             var nextIdx = 0
-                            func enqueueChunk(_ cIdx: Int) {
+
+                            func enqueueChunk(_ cIdx: Int, into grp: inout ThrowingTaskGroup<ChunkOutcome, Error>) {
                                 let cStart = Double(cIdx) * chunkLen
                                 let cEnd = min(totalDuration, cStart + chunkLen)
                                 let cDur = cEnd - cStart
-                                let cDir = hybridPrebuiltSegments != nil
+                                let cDir = hasPrebuiltAudio
                                     ? hybridAudioDir
                                     : jobTempDir.appendingPathComponent("chunk_\(cIdx)", isDirectory: true)
                                 let cOutURL = jobTempDir.appendingPathComponent("rendered_\(cIdx).mp4")
-                                group.addTask {
+                                grp.addTask {
                                     try Task.checkCancellation()
                                     try? FileManager.default.createDirectory(at: cDir, withIntermediateDirectories: true)
                                     await MainActor.run {
@@ -469,17 +352,38 @@ final class VideoProcessingEngine: ObservableObject {
                                         self.stage = .transcribing
                                         self.statusDetail = "⚡ Chạy song song 2 đoạn trên iPhone (OCR + Dịch + 16 luồng giọng + H.264 720p 30fps)..."
                                     }
-                                    let translated = try await prepareChunkData(
+                                    let translated = try await self.prepareChunkData(
+                                        asset: asset,
                                         idx: cIdx,
+                                        totalChunks: totalChunks,
                                         cStart: cStart,
                                         cDur: cDur,
                                         cDir: cDir,
+                                        prebuiltSegments: prebuiltSegments,
+                                        recogMode: recogMode,
+                                        sourceLang: sourceLang,
+                                        blurTopRatio: blurTopRatio,
+                                        blurHeightRatio: blurHeightRatio,
+                                        turboRenderMode: turboRenderMode,
+                                        geminiKey: geminiKey,
+                                        speechRate: speechRate,
+                                        voiceId: voiceId,
+                                        useEdgeDirect: useEdgeDirect,
+                                        voiceEngineMode: voiceEngineMode,
+                                        useReviewServer: useReviewServer,
+                                        cleanVoiceServerURL: cleanVoiceServerURL,
+                                        reviewNeuralVoice: reviewNeuralVoice,
+                                        reviewPitchHz: reviewPitchHz,
+                                        useGeminiTTS: useGeminiTTS,
+                                        geminiTTSVoice: geminiTTSVoice,
+                                        slowDownVideo: false,
+                                        ttsWorkers: ttsWorkers,
                                         reportUI: false
                                     )
                                     try Task.checkCancellation()
                                     await MainActor.run {
                                         self.stage = .rendering
-                                        self.statusDetail = "⚡ Đang xuất song song 2 luồng phần cứng H.264 (\(translated.count) câu)..."
+                                        self.statusDetail = "⚡ Đang xuất song song 2 luồng phần cứng H.264 720p 30fps (\(translated.count) câu)..."
                                     }
                                     let renderRes = try await self.renderChunkTurbo(
                                         sourceAsset: asset,
@@ -499,7 +403,7 @@ final class VideoProcessingEngine: ObservableObject {
                                         musicGlobalOffset: cStart,
                                         turboFastRender: true
                                     ) { _ in }
-                                    if hybridPrebuiltSegments == nil {
+                                    if !hasPrebuiltAudio {
                                         try? FileManager.default.removeItem(at: cDir)
                                     }
                                     return ChunkOutcome(idx: cIdx, outURL: cOutURL, segments: renderRes.mappedSegments, duration: renderRes.outputDuration)
@@ -507,7 +411,7 @@ final class VideoProcessingEngine: ObservableObject {
                             }
 
                             while nextIdx < min(maxParallelChunks, totalChunks) {
-                                enqueueChunk(nextIdx)
+                                enqueueChunk(nextIdx, into: &group)
                                 nextIdx += 1
                             }
 
@@ -519,7 +423,7 @@ final class VideoProcessingEngine: ObservableObject {
                                     self.currentChunkInfo = "⚡ Đã xong \(completedCount)/\(totalChunks) đoạn (2 luồng GPU song song)"
                                 }
                                 if nextIdx < totalChunks {
-                                    enqueueChunk(nextIdx)
+                                    enqueueChunk(nextIdx, into: &group)
                                     nextIdx += 1
                                 }
                             }
@@ -539,7 +443,6 @@ final class VideoProcessingEngine: ObservableObject {
                             exportedChunkURLs.append(res.outURL)
                         }
                     } else {
-                        // Single-stream GPU render + Cross-Chunk Pipelining (safe for iPhone 7 < 3GB RAM or custom music)
                         var prefetchedTask: Task<[SubtitleSegment], Error>? = nil
                         var prefetchedDir: URL? = nil
 
@@ -564,20 +467,41 @@ final class VideoProcessingEngine: ObservableObject {
                                 prefetchedDir = nil
                                 translated = try await pending.value
                             } else {
-                                chunkDir = hybridPrebuiltSegments != nil
+                                chunkDir = hasPrebuiltAudio
                                     ? hybridAudioDir
                                     : jobTempDir.appendingPathComponent("chunk_\(chunkIdx)", isDirectory: true)
                                 try? FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
-                                translated = try await prepareChunkData(
+                                translated = try await self.prepareChunkData(
+                                    asset: asset,
                                     idx: chunkIdx,
+                                    totalChunks: totalChunks,
                                     cStart: chunkStart,
                                     cDur: chunkDur,
                                     cDir: chunkDir,
+                                    prebuiltSegments: prebuiltSegments,
+                                    recogMode: recogMode,
+                                    sourceLang: sourceLang,
+                                    blurTopRatio: blurTopRatio,
+                                    blurHeightRatio: blurHeightRatio,
+                                    turboRenderMode: turboRenderMode,
+                                    geminiKey: geminiKey,
+                                    speechRate: speechRate,
+                                    voiceId: voiceId,
+                                    useEdgeDirect: useEdgeDirect,
+                                    voiceEngineMode: voiceEngineMode,
+                                    useReviewServer: useReviewServer,
+                                    cleanVoiceServerURL: cleanVoiceServerURL,
+                                    reviewNeuralVoice: reviewNeuralVoice,
+                                    reviewPitchHz: reviewPitchHz,
+                                    useGeminiTTS: useGeminiTTS,
+                                    geminiTTSVoice: geminiTTSVoice,
+                                    slowDownVideo: slowDownVideo,
+                                    ttsWorkers: ttsWorkers,
                                     reportUI: true
                                 )
                             }
 
-                            if turboRenderMode && hybridPrebuiltSegments == nil && (chunkIdx + 1) < totalChunks {
+                            if turboRenderMode && !hasPrebuiltAudio && (chunkIdx + 1) < totalChunks {
                                 let nextIdx = chunkIdx + 1
                                 let nextStart = Double(nextIdx) * chunkLen
                                 let nextDur = min(totalDuration, nextStart + chunkLen) - nextStart
@@ -585,11 +509,32 @@ final class VideoProcessingEngine: ObservableObject {
                                 try? FileManager.default.createDirectory(at: nextDir, withIntermediateDirectories: true)
                                 prefetchedDir = nextDir
                                 prefetchedTask = Task {
-                                    try await prepareChunkData(
+                                    try await self.prepareChunkData(
+                                        asset: asset,
                                         idx: nextIdx,
+                                        totalChunks: totalChunks,
                                         cStart: nextStart,
                                         cDur: nextDur,
                                         cDir: nextDir,
+                                        prebuiltSegments: nil,
+                                        recogMode: recogMode,
+                                        sourceLang: sourceLang,
+                                        blurTopRatio: blurTopRatio,
+                                        blurHeightRatio: blurHeightRatio,
+                                        turboRenderMode: turboRenderMode,
+                                        geminiKey: geminiKey,
+                                        speechRate: speechRate,
+                                        voiceId: voiceId,
+                                        useEdgeDirect: useEdgeDirect,
+                                        voiceEngineMode: voiceEngineMode,
+                                        useReviewServer: useReviewServer,
+                                        cleanVoiceServerURL: cleanVoiceServerURL,
+                                        reviewNeuralVoice: reviewNeuralVoice,
+                                        reviewPitchHz: reviewPitchHz,
+                                        useGeminiTTS: useGeminiTTS,
+                                        geminiTTSVoice: geminiTTSVoice,
+                                        slowDownVideo: slowDownVideo,
+                                        ttsWorkers: ttsWorkers,
                                         reportUI: false
                                     )
                                 }
@@ -635,7 +580,7 @@ final class VideoProcessingEngine: ObservableObject {
                             }
                             globalOutputCursor += renderResult.outputDuration
                             exportedChunkURLs.append(chunkOutURL)
-                            if hybridPrebuiltSegments == nil {
+                            if !hasPrebuiltAudio {
                                 try? FileManager.default.removeItem(at: chunkDir)
                             }
                         }
@@ -802,6 +747,138 @@ final class VideoProcessingEngine: ObservableObject {
                 statusDetail = error.localizedDescription
             }
         }
+    }
+
+    private func prepareChunkData(
+        asset: AVURLAsset,
+        idx: Int,
+        totalChunks: Int,
+        cStart: Double,
+        cDur: Double,
+        cDir: URL,
+        prebuiltSegments: [SubtitleSegment]?,
+        recogMode: RecognitionMode,
+        sourceLang: String,
+        blurTopRatio: Double,
+        blurHeightRatio: Double,
+        turboRenderMode: Bool,
+        geminiKey: String,
+        speechRate: Float,
+        voiceId: String,
+        useEdgeDirect: Bool,
+        voiceEngineMode: String,
+        useReviewServer: Bool,
+        cleanVoiceServerURL: String,
+        reviewNeuralVoice: String,
+        reviewPitchHz: Int,
+        useGeminiTTS: Bool,
+        geminiTTSVoice: String,
+        slowDownVideo: Bool,
+        ttsWorkers: Int,
+        reportUI: Bool
+    ) async throws -> [SubtitleSegment] {
+        if let prebuilt = prebuiltSegments {
+            let cEnd = cStart + cDur
+            return prebuilt.compactMap { seg in
+                guard seg.start >= cStart - 0.1 && seg.start < cEnd else { return nil }
+                return SubtitleSegment(
+                    start: max(0.0, seg.start - cStart),
+                    end: max(0.2, min(cDur, seg.end - cStart)),
+                    sourceText: seg.sourceText,
+                    vietnameseText: seg.vietnameseText,
+                    audioFileName: seg.audioFileName
+                )
+            }
+        }
+
+        let baseP = Double(idx) / Double(totalChunks)
+        let wP = 0.94 / Double(totalChunks)
+
+        if reportUI {
+            self.stage = .transcribing
+            self.statusDetail = turboRenderMode
+                ? "⚡ Đang quét phụ đề siêu tốc (Neural Fast 6 luồng)..."
+                : "Đang quét phụ đề gốc bằng Neural Engine..."
+        }
+        var rawSegments: [SubtitleSegment] = []
+        if recogMode == .autoTurbo || recogMode == .ocrOnly {
+            rawSegments = try await Self.extractSubtitlesViaOCR(
+                asset: asset,
+                chunkStart: cStart,
+                chunkDuration: cDur,
+                sourceLang: sourceLang,
+                blurTopRatio: blurTopRatio,
+                blurHeightRatio: blurHeightRatio,
+                turboFast: turboRenderMode
+            ) { frac in
+                guard reportUI else { return }
+                Task { @MainActor in
+                    self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.25)
+                }
+            }
+        }
+        if rawSegments.count < 3 && recogMode != .ocrOnly {
+            if reportUI {
+                self.statusDetail = "Đang tách lời thoại từ âm thanh (đa luồng 15s)..."
+            }
+            if let speechSegs = try? await self.transcribeChunkParallel(
+                asset: asset,
+                chunkStart: cStart,
+                chunkDuration: cDur,
+                sourceLang: sourceLang,
+                workDir: cDir
+            ) { frac in
+                guard reportUI else { return }
+                Task { @MainActor in
+                    self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.28)
+                }
+            }, speechSegs.count > rawSegments.count {
+                rawSegments = speechSegs
+            }
+        }
+        try Task.checkCancellation()
+
+        if reportUI {
+            self.stage = .translating
+            self.statusDetail = "⚡ Đang dịch nhanh \(rawSegments.count) câu (đa luồng)..."
+        }
+        var translated = try await Self.translateSegmentsTurbo(
+            rawSegments,
+            sourceLang: sourceLang,
+            geminiAPIKey: geminiKey
+        ) { frac in
+            guard reportUI else { return }
+            Task { @MainActor in
+                self.progress = max(self.progress, baseP * 0.94 + wP * (0.28 + frac * 0.14))
+            }
+        }
+        translated = Self.splitLongTranslatedSegments(translated)
+        try Task.checkCancellation()
+
+        if reportUI {
+            self.stage = .dubbing
+            self.statusDetail = "⚡ Đang lồng tiếng \(ttsWorkers) luồng song song (\(translated.count) câu)..."
+        }
+        translated = await Self.synthesizeAllParallel(
+            segments: translated,
+            chunkDir: cDir,
+            rate: speechRate,
+            voiceIdentifier: voiceId,
+            preferEdgeDirect: useEdgeDirect || (voiceEngineMode != VoiceEngineMode.iosOffline.rawValue),
+            reviewServerURL: useReviewServer ? cleanVoiceServerURL : "",
+            reviewNeuralVoice: reviewNeuralVoice,
+            reviewPitchHz: reviewPitchHz,
+            geminiAPIKey: useGeminiTTS ? geminiKey : "",
+            geminiTTSVoice: geminiTTSVoice,
+            naturalVoiceSpeed: slowDownVideo,
+            maxConcurrent: ttsWorkers
+        ) { frac in
+            guard reportUI else { return }
+            Task { @MainActor in
+                self.progress = max(self.progress, baseP * 0.94 + wP * (0.42 + frac * 0.22))
+            }
+        }
+        return translated
     }
 
     // MARK: - TURBO STAGE 1A: Dedicated GCD Multi-Thread Vision OCR (Zero Cooperative Pool Deadlock!)
