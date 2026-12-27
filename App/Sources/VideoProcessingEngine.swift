@@ -443,8 +443,8 @@ final class VideoProcessingEngine: ObservableObject {
                     stage = .publishingTikTok
                     let finalDur = max(globalOutputCursor, totalDuration)
                     statusDetail = finalDur <= 600.0
-                        ? "Video ≤ 10 phút → giữ FULL & ghép Outro @CUAVIETSUB-1707 cho TikTok..."
-                        : "Đang chọn đoạn cao trào hay nhất & ghép Outro @CUAVIETSUB-1707 cho TikTok..."
+                        ? "Video ≤ 10 phút → giữ FULL & ghép Outro @CRABKING-001 cho TikTok..."
+                        : "Đang chọn đoạn cao trào hay nhất & ghép Outro @CRABKING-001 cho TikTok..."
 
                     let cutInfo = await TikTokManager.computeSmartCutDuration(
                         totalDuration: finalDur,

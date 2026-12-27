@@ -641,7 +641,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             applyCoverFlash: true
         )
 
-        // STAGE 2: 100% Guaranteed Bundled @CUAVIETSUB-1707 Outro appended cleanly after main video!
+        // STAGE 2: 100% Guaranteed Bundled @CRABKING-001 Outro appended cleanly after main video!
         if let outroURL = bundledOutroURL() {
             let outroAsset = AVURLAsset(url: outroURL)
             if let outroDur = try? await outroAsset.load(.duration), outroDur.seconds > 0.2 {
@@ -875,7 +875,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         let rich = """
         \(clean)
 
-        🔥 Xem bản FULL không cắt tại YouTube: Cua Vietsub
+        🔥 Xem bản FULL không cắt tại YouTube: @CRABKING-001
         💖 Thả tim & Follow kênh để đón xem tập tiếp theo sớm nhất nhé!
 
         #CuaVietsub #reviewphim #hoathinh2d #hoathinhtrungquoc #reviewtruyen #xuhuong #fyp

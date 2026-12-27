@@ -278,7 +278,7 @@ struct SettingsView: View {
 
                 Section(
                     header: Text("Tự động cắt ghép Outro & Đăng TikTok (Công khai)"),
-                    footer: Text("Dùng chung Thumbnail & Tiêu đề với YouTube. Video ≤ 10 phút đăng FULL; > 10 phút tự cắt từ đầu tới đoạn cao trào hay nhất (video 2-3 tiếng cắt tối đa 20-30 phút) rồi tự ghép Outro @CUAVIETSUB-1707 ở cuối tất cả video. Nếu chưa nhập Client Key, app vẫn tự cắt ghép Outro + copy tiêu đề để đăng 1 chạm.")
+                    footer: Text("Dùng chung Thumbnail & Tiêu đề với YouTube. Video ≤ 10 phút đăng FULL; > 10 phút tự cắt từ đầu tới đoạn cao trào hay nhất (video 2-3 tiếng cắt tối đa 20-30 phút) rồi tự ghép Outro @CRABKING-001 ở cuối tất cả video. Nếu chưa nhập Client Key, app vẫn tự cắt ghép Outro + copy tiêu đề để đăng 1 chạm.")
                 ) {
                     Toggle("Tự cắt highlight, ghép Outro & đăng TikTok", isOn: $settings.autoUploadTikTok)
                         .tint(.pink)
@@ -378,7 +378,7 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "film.stack")
                             .foregroundColor(.pink)
-                        Text("Outro mặc định: @CUAVIETSUB-1707 (đã tích hợp sẵn, tự ghép cuối mọi video TikTok)")
+                        Text("Outro mặc định: @CRABKING-001 (đã tích hợp sẵn, tự ghép cuối mọi video TikTok)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
