@@ -9,48 +9,6 @@ private final class AtomicCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
-    @Published var isRetryingTikTokUpload: Bool = false
-
-    func retryTikTokAutoUpload(settings: AppSettings) {
-        guard let targetURL = lastTikTokOutputURL ?? lastOutputURL else { return }
-        let ttClientKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? TikTokManager.defaultClientKey
-            : settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ttPrivacy = settings.tiktokPrivacyLevel
-        let titleForTT = lastSharedCaption.components(separatedBy: "\n").first ?? "Cua Vietsub"
-
-        isRetryingTikTokUpload = true
-        statusDetail = "Đang gửi video lên TikTok..."
-        UIPasteboard.general.string = lastSharedCaption
-
-        Task {
-            do {
-                let mode = try await TikTokManager.shared.uploadAndPublishPublic(
-                    videoURL: targetURL,
-                    sharedTitle: titleForTT,
-                    privacyLevel: ttPrivacy,
-                    clientKey: ttClientKey,
-                    clientSecret: ttClientSecret,
-                    onStatus: { liveMsg in
-                        Task { @MainActor in
-                            self.statusDetail = liveMsg
-                        }
-                    }
-                )
-                await MainActor.run {
-                    self.isRetryingTikTokUpload = false
-                    self.statusDetail = "✅ TikTok: \(mode) (đã copy sẵn mô tả!)"
-                }
-            } catch {
-                await MainActor.run {
-                    self.isRetryingTikTokUpload = false
-                    self.statusDetail = "⚠️ Lỗi gửi TikTok: \(error.localizedDescription) — bấm Đăng TikTok (Outro) để đăng thủ công."
-                }
-            }
-        }
-    }
-
     func cancel() {
         lock.lock()
         cancelled = true
@@ -96,6 +54,7 @@ final class VideoProcessingEngine: ObservableObject {
     @Published var lastTikTokOutputURL: URL?
     @Published var lastSharedCaption: String = ""
     @Published var errorMessage: String?
+    @Published var isRetryingTikTokUpload: Bool = false
 
     private var currentTask: Task<Void, Never>?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -113,6 +72,45 @@ final class VideoProcessingEngine: ObservableObject {
         if bgTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(bgTaskID)
             bgTaskID = .invalid
+        }
+    }
+
+    func retryTikTokAutoUpload(settings: AppSettings) {
+        guard let targetURL = lastTikTokOutputURL ?? lastOutputURL else { return }
+        let rawKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttClientKey = rawKey.isEmpty ? "sbawf1vzm820rmrpqp" : rawKey
+        let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttPrivacy = settings.tiktokPrivacyLevel
+        let titleForTT = lastSharedCaption.components(separatedBy: "\n").first ?? "Cua Vietsub"
+
+        isRetryingTikTokUpload = true
+        statusDetail = "Đang gửi video lên TikTok..."
+        UIPasteboard.general.string = lastSharedCaption
+
+        Task {
+            do {
+                let mode = try await TikTokManager.shared.uploadAndPublishPublic(
+                    videoURL: targetURL,
+                    sharedTitle: titleForTT,
+                    privacyLevel: ttPrivacy,
+                    clientKey: ttClientKey,
+                    clientSecret: ttClientSecret,
+                    onStatus: { liveMsg in
+                        Task { @MainActor in
+                            self.statusDetail = liveMsg
+                        }
+                    }
+                )
+                await MainActor.run {
+                    self.isRetryingTikTokUpload = false
+                    self.statusDetail = "✅ TikTok: \(mode) (đã copy sẵn mô tả!)"
+                }
+            } catch {
+                await MainActor.run {
+                    self.isRetryingTikTokUpload = false
+                    self.statusDetail = "⚠️ Lỗi gửi TikTok: \(error.localizedDescription) — bấm Đăng TikTok (Outro) để đăng thủ công."
+                }
+            }
         }
     }
 
@@ -172,8 +170,10 @@ final class VideoProcessingEngine: ObservableObject {
         let ytEpisode = settings.youtubeEpisode
         let ytSeriesTitle = settings.youtubeSeriesTitle
         let ytThumbStyle = settings.thumbnailStyle
+        let ytAIPrompt = settings.aiThumbnailPrompt
         let autoTikTok = settings.autoUploadTikTok
-        let ttClientKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTTKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttClientKey = rawTTKey.isEmpty ? "sbawf1vzm820rmrpqp" : rawTTKey
         let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let ttPrivacy = settings.tiktokPrivacyLevel
         let customMusicURLs = settings.resolvedCustomMusicURLs()
@@ -394,7 +394,6 @@ final class VideoProcessingEngine: ObservableObject {
                         geminiAPIKey: geminiKey
                     )
                     let thumbPath = FileStorageManager.shared.thumbnailsFolderURL.appendingPathComponent("\(baseName)_thumb.jpg")
-                    let ytAIPrompt = settings.aiThumbnailPrompt
                     let thumbURL = await YouTubeManager.generateThumbnail(
                         videoURL: finalVideoURL,
                         headline: meta.title,
@@ -435,7 +434,7 @@ final class VideoProcessingEngine: ObservableObject {
 
                 // Free all intermediate chunks/TTS temp files before TikTok export so iPhone storage never hits "Ổ đĩa đầy"
                 if let tempItems = try? FileManager.default.contentsOfDirectory(at: FileStorageManager.shared.tempFolderURL, includingPropertiesForKeys: nil) {
-                    for f in tempItems where f.path != finalVideoURL.path && f.path != inputURL.path {
+                    for f in tempItems where f.path != finalVideoURL.path && f.path != videoURL.path {
                         try? FileManager.default.removeItem(at: f)
                     }
                 }
@@ -1314,6 +1313,18 @@ final class VideoProcessingEngine: ObservableObject {
             ("không có cách nào cả", "hết cách rồi"),
             ("không thể tin nổi được", "không thể tin nổi"),
             ("tôi đã nói rồi mà", "ta đã bảo rồi mà"),
+            ("đồ ngốc lớn", "tên ngốc này"),
+            ("thật sự là quá", "thật sự quá"),
+            ("không thể nào tin được", "không thể tin nổi"),
+            ("chết tiệt thật sự", "chết tiệt thật"),
+            ("người đàn ông này", "tên này"),
+            ("người phụ nữ này", "cô ta"),
+            ("đánh vào mặt", "vả mặt"),
+            ("một kiếm giết chết", "một kiếm hạ gục"),
+            ("một chiêu giết chết", "một chiêu hạ gục"),
+            ("giây giết", "hạ gục trong nháy mắt"),
+            ("phá vỡ phòng thủ", "vỡ trận"),
+            ("xã hội chết", "quê muốn độn thổ"),
             (" .", "."), (" ,", ","), (" !", "!"), (" ?", "?"), (" :", ":")
         ]
         for (bad, good) in fixes {
@@ -1447,9 +1458,7 @@ final class VideoProcessingEngine: ObservableObject {
         sourceLang: String = "zh-CN",
         isGuZhenRen: Bool = false
     ) async -> [String] {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
-            return await translateBatchFree(lines: lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRen)
-        }
+        let models = ["gemini-2.5-flash", "gemini-2.0-flash"]
 
         let glossaryBlock = storyGlossary.isEmpty
             ? ""
@@ -1483,8 +1492,10 @@ final class VideoProcessingEngine: ObservableObject {
            - Bối cảnh hiện đại / học đường / gaming / ngôn tình: "tôi - cậu", "anh - em", "mình - cậu", "mày - tao" (bạn thân/cà khịa), "hắn / cô ấy / nhỏ đó".
            - Bối cảnh cổ trang / tu tiên / hệ thống / Cổ Chân Nhân: "ta - ngươi", "huynh - đệ", "tỷ - muội", "tiền bối - vãn bối", "đạo hữu", "ký chủ", "lão quái", "bổn tọa".
            - Gia đình / hoàng tộc: "lão cha", "cha", "mẹ", "mẫu hậu", "phụ hoàng", "đại ca", "tiểu muội".
-        4. ĐỊNH DẠNG ĐẦU RA:
-           - Câu súc tích, ngắt nhịp đẹp để lồng tiếng đọc tự nhiên; KHÔNG để sót chữ Trung Quốc; KHÔNG thêm số thứ tự hay giải thích.
+        4. THÀNH NGỮ, KHẨU NGỮ & NHỊP LỒNG TIẾNG TỰ NHIÊN:
+           - Chuyển thành ngữ/khẩu ngữ mạng Trung sang tiếng Việt mượt mà hợp ngữ cảnh (VD: 卧槽/我靠 -> trời đất ơi/vãi chưởng, 牛逼 -> quá đỉnh/bá đạo, 装逼 -> làm màu/ra vẻ, 打脸 -> vả mặt, 逆袭 -> lật kèo/phản công, 秒杀 -> hạ gục trong nháy mắt, 破防 -> cay cú/vỡ trận, 社死 -> quê muốn độn thổ, 离谱 -> vô lý hết sức, 挂了 -> bay màu/tèo rồi).
+           - Viết theo văn nói tự nhiên của người Việt (tránh cấu trúc bị động cứng kiểu "bị hắn một kiếm giết chết" -> "bị hắn chém gục ngay trong một kiếm").
+           - Câu gọn gàng, ngắt nhịp đẹp để lồng tiếng đọc vừa khít khung hình; KHÔNG để sót chữ Trung Quốc; KHÔNG thêm số thứ tự hay giải thích.
            - Trả về DUY NHẤT một mảng JSON gồm ĐÚNG \(lines.count) chuỗi tiếng Việt tương ứng 1-1.
 
         \(glossaryBlock)\(beforeBlock)\(afterBlock)Mảng câu cần dịch:
@@ -1499,55 +1510,88 @@ final class VideoProcessingEngine: ObservableObject {
             ]
         ]
 
-        for attempt in 0..<2 {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 30
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        for model in models {
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
+            for attempt in 0..<2 {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 32
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-            do {
-                let (data, _) = try await URLSession.shared.data(for: req)
-                if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let candidates = json["candidates"] as? [[String: Any]],
-                   let content = candidates.first?["content"] as? [String: Any],
-                   let parts = content["parts"] as? [[String: Any]],
-                   let text = parts.first?["text"] as? String {
-                    let cleanedText = text
-                        .replacingOccurrences(of: "```json", with: "")
-                        .replacingOccurrences(of: "```", with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200...299).contains(code),
+                       let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let candidates = json["candidates"] as? [[String: Any]],
+                       let content = candidates.first?["content"] as? [String: Any],
+                       let parts = content["parts"] as? [[String: Any]],
+                       let text = parts.first?["text"] as? String {
+                        let cleanedText = text
+                            .replacingOccurrences(of: "```json", with: "")
+                            .replacingOccurrences(of: "```", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-                    var parsed: [String]? = nil
-                    if let arrData = cleanedText.data(using: .utf8),
-                       let arr = try? JSONSerialization.jsonObject(with: arrData) as? [String],
-                       arr.count == lines.count {
-                        parsed = arr
-                    } else {
-                        let rawLines = cleanedText.components(separatedBy: .newlines)
-                            .map { $0.trimmingCharacters(in: .whitespaces) }
-                            .filter { !$0.isEmpty }
-                            .map { line -> String in
-                                if let range = line.range(of: #"^\d+[\.\)\:]\s*"#, options: .regularExpression) {
-                                    return String(line[range.upperBound...])
+                        var parsed: [String]? = nil
+                        if let arrData = cleanedText.data(using: .utf8),
+                           let arr = try? JSONSerialization.jsonObject(with: arrData) as? [String],
+                           arr.count == lines.count {
+                            parsed = arr
+                        } else {
+                            let rawLines = cleanedText.components(separatedBy: .newlines)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }
+                                .filter { !$0.isEmpty }
+                                .map { line -> String in
+                                    if let range = line.range(of: #"^\d+[\.\)\:]\s*"#, options: .regularExpression) {
+                                        return String(line[range.upperBound...])
+                                    }
+                                    return line
                                 }
-                                return line
-                            }
-                        if rawLines.count == lines.count { parsed = rawLines }
-                    }
-
-                    if var finalLines = parsed {
-                        for idx in 0..<finalLines.count {
-                            if finalLines[idx].unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
-                                finalLines[idx] = await Self.translateSingleFree(text: lines[idx], sourceLang: sourceLang)
-                            }
+                            if rawLines.count == lines.count { parsed = rawLines }
                         }
-                        return finalLines
+
+                        if var finalLines = parsed {
+                            for idx in 0..<finalLines.count {
+                                if finalLines[idx].unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                                    let norm = Self.normalizeChineseCharacterNames(lines[idx], isGuZhenRen: isGuZhenRen)
+                                    finalLines[idx] = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
+                                }
+                            }
+                            return finalLines
+                        }
                     }
+                } catch {}
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                 }
-            } catch {}
-            if attempt == 0 {
-                try? await Task.sleep(nanoseconds: 700_000_000)
+            }
+        }
+        // Smart Half-Batch Retry with Gemini before ever falling back to Google Translate!
+        if lines.count >= 8 {
+            let mid = lines.count / 2
+            let firstHalf = Array(lines[0..<mid])
+            let secondHalf = Array(lines[mid...])
+            let r1 = await translateBatchWithGemini(
+                lines: firstHalf,
+                contextBefore: contextBefore,
+                contextAfter: Array(secondHalf.prefix(2)),
+                storyGlossary: storyGlossary,
+                apiKey: apiKey,
+                sourceLang: sourceLang,
+                isGuZhenRen: isGuZhenRen
+            )
+            let r2 = await translateBatchWithGemini(
+                lines: secondHalf,
+                contextBefore: Array(firstHalf.suffix(4)),
+                contextAfter: contextAfter,
+                storyGlossary: storyGlossary,
+                apiKey: apiKey,
+                sourceLang: sourceLang,
+                isGuZhenRen: isGuZhenRen
+            )
+            if r1.count == firstHalf.count && r2.count == secondHalf.count {
+                return r1 + r2
             }
         }
         return await translateBatchFree(lines: lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRen)
