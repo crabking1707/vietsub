@@ -1436,7 +1436,7 @@ final class VideoProcessingEngine: ObservableObject {
         isGuZhenRen: Bool
     ) async -> [Int: String] {
         guard !batch.isEmpty else { return [:] }
-        let models = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.0-flash"]
+        let models = ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
 
         let pronounRule = aiPronouns.isEmpty
             ? "- XƯNG HÔ: Chọn cách xưng hô tiếng Việt tự nhiên, nhất quán theo ngữ cảnh nhân vật (hiện đại/vlog: 'mình - các bạn', 'anh - em', 'mày - tao'; cổ trang/tu tiên: 'ta - ngươi', 'huynh - đệ', 'ký chủ')."
@@ -1523,7 +1523,7 @@ final class VideoProcessingEngine: ObservableObject {
         let expectedIds = Set(batch.indices.map { baseIndex + $0 })
 
         for model in models {
-            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
+            for url in GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey) {
             var backoffNs: UInt64 = 1_000_000_000
             for attempt in 0..<3 {
                 var req = URLRequest(url: url)
@@ -1582,6 +1582,7 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
             }
+            }
         }
         return [:]
     }
@@ -1589,7 +1590,7 @@ final class VideoProcessingEngine: ObservableObject {
     /// Pass 0: Fast full-script analysis to lock story genre, Hán-Việt character names (even OCR/ASR typos), and consistent pronoun pairs
     nonisolated private static func extractStoryGlossaryWithGemini(allLines: [String], apiKey: String) async -> String {
         guard !allLines.isEmpty,
-              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
+              let url = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: apiKey).first else {
             return ""
         }
         // Sample up to 90 evenly spaced lines covering start, middle, and end
@@ -2231,7 +2232,7 @@ final class VideoProcessingEngine: ObservableObject {
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=\(apiKey)") else {
+              let url = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash-preview-tts", apiKey: apiKey).first else {
             return false
         }
         let payload: [String: Any] = [

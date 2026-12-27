@@ -1048,16 +1048,17 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         """
 
         let models = [
+            "gemini-3.1-flash-image",
             "gemini-2.5-flash-image",
-            "gemini-3.1-flash-image-preview",
-            "gemini-3-pro-image-preview",
-            "gemini-2.0-flash-exp-image-generation"
+            "gemini-3-pro-image"
         ]
 
         var lastError = "không nhận được ảnh từ Gemini"
+        var bestMeaningfulError: String? = nil
 
         for model in models {
-            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
+            let candidateURLs = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey)
+            for url in candidateURLs {
 
             // Try with imageConfig(aspectRatio: "16:9") first, fallback without imageConfig if model rejects it
             let configs: [[String: Any]] = [
@@ -1114,6 +1115,11 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                         } else {
                             lastError = "HTTP \(code)"
                         }
+                        if code == 429 {
+                            bestMeaningfulError = "HTTP 429: Key hết hạn mức tạo ảnh miễn phí (cần bật Billing trên Google Cloud/AI Studio)."
+                        } else if code != 404 && bestMeaningfulError == nil {
+                            bestMeaningfulError = lastError
+                        }
                         // Only retry without imageConfig if it was a 400 mentioning imageConfig/aspectRatio
                         if code == 400 && (rawErr.lowercased().contains("imageconfig") || rawErr.lowercased().contains("aspect")) {
                             continue
@@ -1125,8 +1131,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     break
                 }
             }
+            }
         }
-        return (nil, lastError)
+        return (nil, bestMeaningfulError ?? lastError)
     }
 
     nonisolated private static let sharedThumbCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])

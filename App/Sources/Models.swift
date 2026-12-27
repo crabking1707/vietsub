@@ -164,6 +164,33 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
 }
 
 
+enum GeminiEndpointRouter {
+    /// Returns candidate generateContent URLs for a model + API key.
+    /// Keys starting with "AQ." can belong to either Vertex AI Express Mode (aiplatform.googleapis.com)
+    /// or Google AI Studio (generativelanguage.googleapis.com), so we automatically support both.
+    static func generateContentURLs(model: String, apiKey: String) -> [URL] {
+        let cleaned = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return []
+        }
+        var urls: [URL] = []
+        if cleaned.hasPrefix("AQ.") {
+            if let u1 = URL(string: "https://aiplatform.googleapis.com/v1/publishers/google/models/\(model):generateContent?key=\(encoded)") {
+                urls.append(u1)
+            }
+            if let u2 = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(encoded)") {
+                urls.append(u2)
+            }
+        } else {
+            if let u = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(encoded)") {
+                urls.append(u)
+            }
+        }
+        return urls
+    }
+}
+
 enum AITranslationStyle: String, CaseIterable, Identifiable, Sendable {
     case storytelling = "Kể chuyện, review mượt mà (Storytelling)"
     case casual = "Gần gũi, đời thường (TikTok / Vlog / Reels)"

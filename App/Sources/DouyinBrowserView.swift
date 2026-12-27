@@ -1772,7 +1772,7 @@ struct DouyinBrowserView: View {
                 ]
             ]
             for model in ["gemini-2.5-flash", "gemini-2.0-flash"] {
-                guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(geminiAPIKey)") else { continue }
+                guard let url = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: geminiAPIKey).first else { continue }
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
                 req.timeoutInterval = 15

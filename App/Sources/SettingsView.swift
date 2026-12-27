@@ -614,8 +614,8 @@ struct SettingsView: View {
         geminiKeyStatus = ""
 
         Task {
-            guard let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                  let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(encoded)") else {
+            let candidateURLs = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: cleaned)
+            guard !candidateURLs.isEmpty else {
                 await MainActor.run {
                     self.isVerifyingGeminiKey = false
                     self.geminiKeyValid = false
@@ -623,26 +623,46 @@ struct SettingsView: View {
                 }
                 return
             }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 12
-            do {
-                let (_, resp) = try await URLSession.shared.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                await MainActor.run {
-                    self.isVerifyingGeminiKey = false
-                    if code == 200 {
-                        self.geminiKeyValid = true
-                        self.geminiKeyStatus = "✅ Đã lưu & xác nhận Gemini API Key hoạt động tốt!"
-                    } else {
-                        self.geminiKeyValid = false
-                        self.geminiKeyStatus = "⚠️ Đã lưu nhưng Key chưa đúng hoặc bị giới hạn (HTTP \(code)). Hãy kiểm tra lại trên Google AI Studio."
+            let pingBody: [String: Any] = [
+                "contents": [["role": "user", "parts": [["text": "OK"]]]],
+                "generationConfig": ["maxOutputTokens": 4]
+            ]
+            let pingData = try? JSONSerialization.data(withJSONObject: pingBody)
+            var lastCode = 0
+            var verifiedSurface: String? = nil
+
+            for url in candidateURLs {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 14
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = pingData
+                do {
+                    let (_, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    lastCode = code
+                    if (200...299).contains(code) {
+                        verifiedSurface = url.host?.contains("aiplatform") == true ? "Vertex AI Express" : "Google AI Studio"
+                        break
                     }
+                } catch {
+                    lastCode = -1
                 }
-            } catch {
-                await MainActor.run {
-                    self.isVerifyingGeminiKey = false
+            }
+
+            let finalSurface = verifiedSurface
+            let finalCode = lastCode
+            await MainActor.run {
+                self.isVerifyingGeminiKey = false
+                if let surface = finalSurface {
+                    self.geminiKeyValid = true
+                    self.geminiKeyStatus = "✅ Đã lưu & xác nhận Key (\(surface)) hoạt động tốt!"
+                } else if finalCode == -1 {
                     self.geminiKeyValid = true
                     self.geminiKeyStatus = "✅ Đã lưu Key (chưa kiểm tra được mạng lúc này)."
+                } else {
+                    self.geminiKeyValid = false
+                    self.geminiKeyStatus = "⚠️ Đã lưu nhưng Key chưa đúng hoặc bị giới hạn (HTTP \(finalCode)). Kiểm tra lại trên Vertex AI / AI Studio."
                 }
             }
         }
