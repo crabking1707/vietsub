@@ -992,8 +992,11 @@ struct StudioView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Xong") { showMusicSheet = false }
-                        .fontWeight(.bold)
+                    Button {
+                        showMusicSheet = false
+                    } label: {
+                        Text("Xong").fontWeight(.bold)
+                    }
                 }
             }
             .sheet(isPresented: $showAudioImporter) {
