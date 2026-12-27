@@ -103,7 +103,7 @@ enum ProcessingStage: String {
 enum ThumbnailStyle: String, CaseIterable, Identifiable {
     case tuTienRed = "Tu Tiên Đỏ Rực (Chữ Nghiêng Glow Đỏ)"
     case mangaMultiGlow = "Manga Chia Khung (Glow Vàng-Tím-Đỏ)"
-    case aiAnimePro = "AI Vẽ Lại Siêu Nét (Gemini AI + Chữ Pro)"
+    case aiAnimePro = "AI 4K 16:9 (Gemini Chỉnh Nét + Đổi Chữ & Màu)"
     case crimsonPink = "Đỏ Hồng (Sinh Tồn / Kinh Dị)"
     case neonEmerald = "Xanh Ngọc (Huyền Ảo / Sơn Hải)"
     case goldenFlame = "Vàng Lửa (Hành Động / Tu Tiên)"
@@ -114,7 +114,7 @@ enum ThumbnailStyle: String, CaseIterable, Identifiable {
         switch self {
         case .tuTienRed: return "Tu Tiên Đỏ"
         case .mangaMultiGlow: return "Manga Đa Sắc"
-        case .aiAnimePro: return "AI Vẽ Nét"
+        case .aiAnimePro: return "AI 4K 16:9"
         case .crimsonPink: return "Đỏ Hồng"
         case .neonEmerald: return "Xanh Ngọc"
         case .goldenFlame: return "Vàng Lửa"
@@ -195,6 +195,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("youtubeEpisode") var youtubeEpisode: String = "1-21"
     @AppStorage("youtubeSeriesTitle") var youtubeSeriesTitle: String = ""
     @AppStorage("thumbnailStyle") var thumbnailStyle: String = ThumbnailStyle.tuTienRed.rawValue
+    @AppStorage("aiThumbnailPrompt") var aiThumbnailPrompt: String = "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
 
     // TikTok Auto-Cut + Default Outro + Shared YouTube Title/Thumbnail + Public Auto-Publish
     @AppStorage("autoUploadTikTok") var autoUploadTikTok: Bool = true

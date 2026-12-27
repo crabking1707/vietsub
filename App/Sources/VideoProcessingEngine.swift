@@ -352,6 +352,7 @@ final class VideoProcessingEngine: ObservableObject {
                         geminiAPIKey: geminiKey
                     )
                     let thumbPath = FileStorageManager.shared.thumbnailsFolderURL.appendingPathComponent("\(baseName)_thumb.jpg")
+                    let ytAIPrompt = settings.aiThumbnailPrompt
                     let thumbURL = await YouTubeManager.generateThumbnail(
                         videoURL: finalVideoURL,
                         headline: meta.title,
@@ -361,7 +362,8 @@ final class VideoProcessingEngine: ObservableObject {
                         outputURL: thumbPath,
                         frameOffsetSeed: thumbnailFrameSeed,
                         customBackgroundImage: customThumbnailImage,
-                        geminiAPIKey: geminiKey
+                        geminiAPIKey: geminiKey,
+                        aiPrompt: ytAIPrompt
                     )
                     sharedMeta = meta
                     sharedThumbURL = thumbURL

@@ -342,11 +342,29 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             if !p1.isEmpty && !p2.isEmpty { return (p1.uppercased(), p2.uppercased()) }
         }
         let words = core.split(separator: " ").map(String.init)
-        if words.count >= 5 {
-            let mid = max(2, words.count - 3)
+        if words.count >= 4 {
+            let keepTogether: Set<String> = [
+                "cô gái", "chàng trai", "anh yêu", "em yêu", "tu tiên", "xuyên không",
+                "phản phái", "nữ đế", "hệ thống", "ký túc", "sinh tồn", "học đường",
+                "tình yêu", "ngôn tình", "mạt thế", "trọng sinh", "sơn hải", "quái đàm",
+                "quy tắc", "bệnh nhân", "ma nữ", "đầu quân", "bồi dưỡng", "hoạt hình"
+            ]
+            var mid = max(1, words.count / 2)
+            if mid > 0 && mid < words.count {
+                let pair = (words[mid - 1] + " " + words[mid]).lowercased()
+                if keepTogether.contains(pair) {
+                    if mid - 1 >= 1 {
+                        mid -= 1
+                    } else if mid + 1 < words.count {
+                        mid += 1
+                    }
+                }
+            }
             let p1 = words[0..<mid].joined(separator: " ")
             let p2 = words[mid...].joined(separator: " ")
-            return (p1.uppercased(), p2.uppercased())
+            if !p1.isEmpty && !p2.isEmpty {
+                return (p1.uppercased(), p2.uppercased())
+            }
         }
         return (core.uppercased(), brand.uppercased())
     }
@@ -396,7 +414,13 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         return "Siêu Phẩm Hoạt Hình Trung Quốc Cực Cuốn"
     }
 
-    // MARK: - Pro 1280x720 AI-Sharp Multi-Style YouTube & TikTok Thumbnail Generator (v2.9.0)
+    struct ThumbnailGenerationResult {
+        let url: URL?
+        let usedAI: Bool
+        let statusMessage: String?
+    }
+
+    // MARK: - Pro 1280x720 AI-Sharp Multi-Style YouTube & TikTok Thumbnail Generator (v2.9.1)
     nonisolated static func generateThumbnail(
         videoURL: URL,
         headline: String,
@@ -406,8 +430,36 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         outputURL: URL,
         frameOffsetSeed: Int = 0,
         customBackgroundImage: UIImage? = nil,
-        geminiAPIKey: String = ""
+        geminiAPIKey: String = "",
+        aiPrompt: String = ""
     ) async -> URL? {
+        let res = await generateThumbnailDetailed(
+            videoURL: videoURL,
+            headline: headline,
+            episodeText: episodeText,
+            badgeText: badgeText,
+            styleRaw: styleRaw,
+            outputURL: outputURL,
+            frameOffsetSeed: frameOffsetSeed,
+            customBackgroundImage: customBackgroundImage,
+            geminiAPIKey: geminiAPIKey,
+            aiPrompt: aiPrompt
+        )
+        return res.url
+    }
+
+    nonisolated static func generateThumbnailDetailed(
+        videoURL: URL,
+        headline: String,
+        episodeText: String,
+        badgeText: String,
+        styleRaw: String,
+        outputURL: URL,
+        frameOffsetSeed: Int = 0,
+        customBackgroundImage: UIImage? = nil,
+        geminiAPIKey: String = "",
+        aiPrompt: String = ""
+    ) async -> ThumbnailGenerationResult {
         let isTuTienRed = (styleRaw == ThumbnailStyle.tuTienRed.rawValue)
         let isMangaMulti = (styleRaw == ThumbnailStyle.mangaMultiGlow.rawValue)
         let isAIRedraw = (styleRaw == ThumbnailStyle.aiAnimePro.rawValue)
@@ -463,7 +515,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 bestCG = try? gen.copyCGImage(at: CMTime(seconds: min(1.0, dur * 0.5), preferredTimescale: 600), actualTime: nil)
             }
         }
-        guard let rawCG = bestCG else { return nil }
+        guard let rawCG = bestCG else { return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: "Không trích xuất được khung hình video.") }
 
         // For Manga Split-Panel style, grab 3 extra dramatic side-panel frames from the video!
         if isMangaMulti {
@@ -477,18 +529,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
         }
 
-        // Optional Real Gemini AI Redraw (when user chose AI Vẽ Nét and has Gemini API Key)
-        var workingCG = rawCG
-        if isAIRedraw {
-            let cleanKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanKey.isEmpty,
-               let aiCG = await Self.redrawThumbnailWithGeminiAI(baseCG: rawCG, headline: headline, apiKey: cleanKey) {
-                workingCG = aiCG
-            }
-        }
-
         // On-Device AI-Sharp Enhancement (Unsharp Mask + Vibrance + Shadow Lift + Subtle Anime Bloom)
-        let enhancedCG = Self.enhanceFrameAISharp(workingCG) ?? workingCG
+        let enhancedCG = Self.enhanceFrameAISharp(rawCG) ?? rawCG
 
         let brand = badgeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cua vietsub" : badgeText.trimmingCharacters(in: .whitespacesAndNewlines)
         let epNum = Self.resolveEpisodeString(episodeInput: episodeText, fallbackName: headline)
@@ -921,68 +963,170 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
         }
 
-        guard let jpegData = thumbImg.jpegData(compressionQuality: 0.93) else { return nil }
-        do {
-            try jpegData.write(to: outputURL, options: .atomic)
-            return outputURL
-        } catch {
-            return nil
-        }
-    }
+        var finalThumbImg = thumbImg
+        var usedAI = false
+        var aiStatusMsg: String? = nil
 
-    /// Optional Gemini AI Image Redraw: turns a raw video frame into ultra-sharp, vibrant 16:9 anime key-art (text-free so crisp Vietnamese text overlays cleanly!)
-    nonisolated private static func redrawThumbnailWithGeminiAI(baseCG: CGImage, headline: String, apiKey: String) async -> CGImage? {
-        let ui = UIImage(cgImage: baseCG)
-        let fmt = UIGraphicsImageRendererFormat()
-        fmt.scale = 1
-        let small = UIGraphicsImageRenderer(size: CGSize(width: 768, height: 432), format: fmt).image { _ in
-            ui.draw(in: CGRect(x: 0, y: 0, width: 768, height: 432))
-        }
-        guard let jpg = small.jpegData(compressionQuality: 0.80) else { return nil }
-        let b64 = jpg.base64EncodedString()
-
-        let models = ["gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"]
-        let prompt = """
-        Redraw and upscale this Chinese 2D anime/chibi video frame into an ultra-sharp, high-contrast, super-vibrant 16:9 YouTube thumbnail illustration. Keep the exact characters, faces, poses, outfits, and scene theme, but dramatically enhance lineart crispness, sparkling anime eyes, cinematic rim lighting, glowing particles, and rich colors. Remove all subtitles, watermarks, logos, and text completely — output a pure clean artwork with ZERO text.
-        """
-        for model in models {
-            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
-            let body: [String: Any] = [
-                "contents": [[
-                    "parts": [
-                        ["text": prompt],
-                        ["inline_data": ["mime_type": "image/jpeg", "data": b64]]
-                    ]
-                ]],
-                "generationConfig": [
-                    "responseModalities": ["IMAGE"]
-                ]
-            ]
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 32
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let cands = json["candidates"] as? [[String: Any]],
-               let content = cands.first?["content"] as? [String: Any],
-               let parts = content["parts"] as? [[String: Any]] {
-                for p in parts {
-                    let inline = (p["inlineData"] as? [String: Any]) ?? (p["inline_data"] as? [String: Any])
-                    if let imgB64 = inline?["data"] as? String,
-                       let imgData = Data(base64Encoded: imgB64, options: .ignoreUnknownCharacters),
-                       let outUI = UIImage(data: imgData),
-                       let outCG = outUI.cgImage {
-                        return outCG
+        if isAIRedraw {
+            let cleanKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanKey.isEmpty {
+                aiStatusMsg = "⚠️ Chưa nhập Gemini API Key trong Cài Đặt — đang dùng ảnh thường."
+            } else {
+                let effectivePrompt = aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
+                    : aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                let (aiImg, errMsg) = await Self.enhanceThumbnailWithGeminiAI(
+                    draftThumbnail: thumbImg,
+                    topText: split.top,
+                    bottomText: split.bottom,
+                    episodeText: epSpaced,
+                    userPrompt: effectivePrompt,
+                    apiKey: cleanKey
+                )
+                if let aiImg {
+                    // Normalize Gemini's finished 16:9 artwork cleanly to 1280x720 (no plain text drawn on top!)
+                    let normFmt = UIGraphicsImageRendererFormat()
+                    normFmt.scale = 1
+                    let targetSz = CGSize(width: 1280, height: 720)
+                    let s = max(targetSz.width / max(1, aiImg.size.width), targetSz.height / max(1, aiImg.size.height))
+                    let dw = aiImg.size.width * s
+                    let dh = aiImg.size.height * s
+                    finalThumbImg = UIGraphicsImageRenderer(size: targetSz, format: normFmt).image { _ in
+                        aiImg.draw(in: CGRect(x: (targetSz.width - dw) / 2, y: (targetSz.height - dh) / 2, width: dw, height: dh))
                     }
+                    usedAI = true
+                    aiStatusMsg = "✨ Đã tạo ảnh bìa 4K 16:9 bằng Gemini AI!"
+                } else {
+                    aiStatusMsg = "⚠️ Gemini AI chưa tạo được (\(errMsg ?? "lỗi kết nối")) — đang dùng ảnh thường."
                 }
             }
         }
-        return nil
+
+        guard let jpegData = finalThumbImg.jpegData(compressionQuality: 0.93) else {
+            return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: "Không thể nén ảnh bìa JPEG.")
+        }
+        do {
+            try jpegData.write(to: outputURL, options: .atomic)
+            return ThumbnailGenerationResult(url: outputURL, usedAI: usedAI, statusMessage: aiStatusMsg)
+        } catch {
+            return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: error.localizedDescription)
+        }
+    }
+
+    /// Real Gemini AI 4K 16:9 Thumbnail Designer: sends the composed draft thumbnail + exact user prompt
+    /// ("chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9") so Gemini redraws BOTH the artwork
+    /// in ultra-sharp 4K anime quality AND transforms the Vietnamese typography/colors/glow dramatically!
+    nonisolated private static func enhanceThumbnailWithGeminiAI(
+        draftThumbnail: UIImage,
+        topText: String,
+        bottomText: String,
+        episodeText: String,
+        userPrompt: String,
+        apiKey: String
+    ) async -> (UIImage?, String?) {
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        let resized = UIGraphicsImageRenderer(size: CGSize(width: 960, height: 540), format: fmt).image { _ in
+            draftThumbnail.draw(in: CGRect(x: 0, y: 0, width: 960, height: 540))
+        }
+        guard let jpg = resized.jpegData(compressionQuality: 0.84) else {
+            return (nil, "không nén được ảnh đầu vào")
+        }
+        let b64 = jpg.base64EncodedString()
+
+        let fullPrompt = """
+        \(userPrompt)
+
+        Yêu cầu chi tiết để tạo ảnh bìa YouTube / TikTok anime 2D siêu nét 4K tỷ lệ 16:9:
+        - Nâng cấp toàn bộ nhân vật và bối cảnh từ ảnh gốc lên độ nét 4K chuẩn minh họa anime/chibi chuyên nghiệp: nét vẽ sắc bén, ánh sáng điện ảnh (rim light), hiệu ứng hạt sáng lấp lánh, màu sắc rực rỡ, có chiều sâu, xóa sạch phụ đề mờ thừa nếu có.
+        - Đổi phông chữ và phối màu chữ cực kỳ nổi bật, bắt mắt, phong cách bìa truyện/anime viral (chữ 3D hoặc chữ in đậm nghiêng nghệ thuật, viền đen dày sắc nét, hào quang phát sáng rực rỡ hòa hợp với tông màu ảnh).
+        - Giữ CHÍNH XÁC 100% chính tả và dấu tiếng Việt của các dòng chữ sau (không viết sai dấu, không thêm chữ thừa):
+          + Dòng trên: "\(topText)"
+          + Dòng dưới: "\(bottomText)"
+          + Số tập (bên phải): "\(episodeText)"
+        - Bắt buộc xuất ảnh tỷ lệ ngang chuẩn 16:9 tràn viền, không viền đen.
+        """
+
+        let models = [
+            "gemini-2.5-flash-image",
+            "gemini-3.1-flash-image-preview",
+            "gemini-3-pro-image-preview",
+            "gemini-2.0-flash-exp-image-generation"
+        ]
+
+        var lastError = "không nhận được ảnh từ Gemini"
+
+        for model in models {
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
+
+            // Try with imageConfig(aspectRatio: "16:9") first, fallback without imageConfig if model rejects it
+            let configs: [[String: Any]] = [
+                [
+                    "responseModalities": ["TEXT", "IMAGE"],
+                    "imageConfig": ["aspectRatio": "16:9"]
+                ],
+                [
+                    "responseModalities": ["TEXT", "IMAGE"]
+                ]
+            ]
+
+            for genCfg in configs {
+                let body: [String: Any] = [
+                    "contents": [[
+                        "role": "user",
+                        "parts": [
+                            ["inlineData": ["mimeType": "image/jpeg", "data": b64]],
+                            ["text": fullPrompt]
+                        ]
+                    ]],
+                    "generationConfig": genCfg
+                ]
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 45
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200...299).contains(code),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let cands = json["candidates"] as? [[String: Any]],
+                       let content = cands.first?["content"] as? [String: Any],
+                       let parts = content["parts"] as? [[String: Any]] {
+                        for p in parts {
+                            let inline = (p["inlineData"] as? [String: Any]) ?? (p["inline_data"] as? [String: Any])
+                            if let imgB64 = inline?["data"] as? String,
+                               let imgData = Data(base64Encoded: imgB64, options: .ignoreUnknownCharacters),
+                               let outUI = UIImage(data: imgData) {
+                                return (outUI, nil)
+                            }
+                        }
+                        lastError = "\(model) trả về không có ảnh"
+                        break
+                    } else {
+                        let rawErr = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
+                        if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let eObj = j["error"] as? [String: Any],
+                           let msg = eObj["message"] as? String {
+                            lastError = "HTTP \(code): \(String(msg.prefix(90)))"
+                        } else {
+                            lastError = "HTTP \(code)"
+                        }
+                        // Only retry without imageConfig if it was a 400 mentioning imageConfig/aspectRatio
+                        if code == 400 && (rawErr.lowercased().contains("imageconfig") || rawErr.lowercased().contains("aspect")) {
+                            continue
+                        }
+                        break
+                    }
+                } catch {
+                    lastError = error.localizedDescription
+                    break
+                }
+            }
+        }
+        return (nil, lastError)
     }
 
     nonisolated private static let sharedThumbCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])

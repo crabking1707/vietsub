@@ -1,6 +1,13 @@
 import SwiftUI
 import WebKit
 import AVFoundation
+import AVKit
+
+enum BrowsePlatform: String, CaseIterable, Identifiable {
+    case douyin = "Douyin"
+    case bilibili = "Bilibili TQ"
+    var id: String { rawValue }
+}
 
 struct DouyinQueueItem: Identifiable, Hashable {
     let id = UUID()
@@ -319,7 +326,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
             if (location.hostname.indexOf('bilibili.com') !== -1) {
                 var style = document.createElement('style');
                 style.textContent = [
-                    '.open-app-btn, .m-nav-openapp, .launch-app-btn, .m-video-player-app, .openapp, .call-app, .m-float-openapp, .bili-open-app, .download-app, .open-app-dialog, .v-dialog, [class*="open-app"], [class*="openapp"], [class*="OpenApp"], [class*="call-app"], [class*="launch-app"] { display: none !important; pointer-events: none !important; opacity: 0 !important; }'
+                    '.m-nav-openapp, .m-float-openapp, .open-app-btn, .launch-app-btn, .bili-open-app, .download-app-bar, .open-app-dialog { display: none !important; pointer-events: none !important; }'
                 ].join(' ');
                 (document.head || document.documentElement).appendChild(style);
 
@@ -338,7 +345,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                         if (m && !bvFound) bvFound = m[1];
                         var cls = (el.className && typeof el.className === 'string') ? el.className.toLowerCase() : '';
                         var txt = (el.innerText || '').trim();
-                        if (cls.indexOf('open-app') !== -1 || cls.indexOf('openapp') !== -1 || cls.indexOf('call-app') !== -1 || cls.indexOf('download') !== -1 || txt === 'Tải ứng dụng' || txt === 'Mở trong ứng dụng' || txt === 'Tải ứng dụng Bilibili' || txt.indexOf('Mở App') === 0 || txt.indexOf('Tải về') === 0) {
+                        if (txt === 'Tải ứng dụng' || txt === 'Mở trong ứng dụng' || txt === 'Tải ứng dụng Bilibili' || txt === '打开App' || txt === '下载App' || txt === '打开App观看' || txt.indexOf('Mở App') === 0 || txt.indexOf('Tải về') === 0 || cls.indexOf('m-nav-openapp') !== -1 || cls.indexOf('m-float-openapp') !== -1 || cls.indexOf('open-app-btn') !== -1) {
                             isAppPrompt = true;
                             break;
                         }
@@ -387,9 +394,14 @@ struct DouyinBrowserView: View {
     @EnvironmentObject var storage: FileStorageManager
     @StateObject private var web = DouyinWebController()
 
+    @State private var platform: BrowsePlatform = .douyin
     @State private var searchText: String = ""
     @State private var selectedStyle: DouyinSearchStyle = .chibiShadiao
     @State private var lastBuiltZhQuery: String = ""
+    @State private var showNativePreviewPlayer: Bool = false
+    @State private var nativePreviewPlayer: AVPlayer? = nil
+    @State private var nativePreviewTitle: String = ""
+    @State private var isLoadingPreviewPlayer: Bool = false
     @State private var isTranslatingSearch: Bool = false
     @State private var isDownloading: Bool = false
     @State private var downloadMessage: String = ""
@@ -468,7 +480,31 @@ struct DouyinBrowserView: View {
                         }
                     }
 
-                    // Auto Style Booster (locks Douyin results to sample video genre!)
+                    // Platform Switcher: Douyin <-> Bilibili Trung Quốc
+                    HStack(spacing: 8) {
+                        ForEach(BrowsePlatform.allCases) { p in
+                            let active = (platform == p)
+                            Button {
+                                platform = p
+                                let q = lastBuiltZhQuery.isEmpty ? "沙雕动画 合集" : lastBuiltZhQuery
+                                openPlatformSearch(zhQuery: q)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: p == .douyin ? "music.note" : "tv.fill")
+                                        .font(.caption2.weight(.bold))
+                                    Text(p.rawValue)
+                                        .font(.caption.weight(.bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(active ? (p == .douyin ? Color.cyan : Color.pink) : Color(UIColor.tertiarySystemBackground))
+                                .foregroundColor(active ? (p == .douyin ? .black : .white) : .primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                        }
+                    }
+
+                    // Auto Style Booster (locks Douyin / Bilibili results to sample video genre!)
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles")
                             .font(.caption2)
@@ -504,7 +540,7 @@ struct DouyinBrowserView: View {
                         HStack(spacing: 8) {
                             ForEach(topics) { chip in
                                 Button {
-                                    openDouyinSearch(zhQuery: chip.zhQuery)
+                                    openPlatformSearch(zhQuery: chip.zhQuery)
                                 } label: {
                                     Text(chip.label)
                                         .font(.caption.weight(.semibold))
@@ -543,7 +579,32 @@ struct DouyinBrowserView: View {
                             .lineLimit(1)
                     }
 
+                    let hasPlayableVideo = !web.detectedVideoURL.isEmpty
+                        || web.currentPageURL.contains("bilibili.com/video/")
+                        || web.currentPageURL.contains("b23.tv")
+                        || web.currentPageURL.contains("/video/")
+
                     HStack(spacing: 8) {
+                        Button {
+                            openNativePreviewPlayerForCurrentPage()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isLoadingPreviewPlayer {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Image(systemName: "play.fill")
+                                }
+                                Text("Xem")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11)
+                            .background(hasPlayableVideo ? Color.pink : Color(UIColor.tertiarySystemBackground))
+                            .foregroundColor(hasPlayableVideo ? .white : .secondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .disabled(isLoadingPreviewPlayer || isDownloading)
+
                         Button {
                             web.scanActiveVideoNow()
                             downloadCurrentDetectedVideo()
@@ -559,8 +620,8 @@ struct DouyinBrowserView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 11)
-                            .background(web.detectedVideoURL.isEmpty ? Color.gray.opacity(0.35) : Color.green)
-                            .foregroundColor(web.detectedVideoURL.isEmpty ? .white : .black)
+                            .background(hasPlayableVideo ? Color.green : Color.gray.opacity(0.35))
+                            .foregroundColor(hasPlayableVideo ? .black : .white)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                         .disabled(isDownloading)
@@ -604,6 +665,45 @@ struct DouyinBrowserView: View {
             }
             .sheet(isPresented: $showPasteLinkAlert) {
                 pasteLinkSheetView
+            }
+            .sheet(isPresented: $showNativePreviewPlayer, onDismiss: {
+                nativePreviewPlayer?.pause()
+                nativePreviewPlayer = nil
+            }) {
+                NavigationView {
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        if let player = nativePreviewPlayer {
+                            VideoPlayer(player: player)
+                                .ignoresSafeArea(edges: .bottom)
+                                .onAppear { player.play() }
+                        } else {
+                            ProgressView("Đang mở video...")
+                                .tint(.white)
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .navigationTitle(nativePreviewTitle.isEmpty ? "Xem Video" : nativePreviewTitle)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            Button("Đóng") {
+                                nativePreviewPlayer?.pause()
+                                showNativePreviewPlayer = false
+                            }
+                        }
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button {
+                                nativePreviewPlayer?.pause()
+                                showNativePreviewPlayer = false
+                                downloadCurrentDetectedVideo()
+                            } label: {
+                                Text("Tải & Chọn").fontWeight(.bold)
+                            }
+                        }
+                    }
+                }
+                .navigationViewStyle(.stack)
             }
         }
         .navigationViewStyle(.stack)
@@ -788,7 +888,7 @@ struct DouyinBrowserView: View {
         // Check if query already contains Chinese characters
         let hasCJK = q.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         if hasCJK {
-            openDouyinSearch(zhQuery: q)
+            openPlatformSearch(zhQuery: q)
             return
         }
 
@@ -797,15 +897,82 @@ struct DouyinBrowserView: View {
             let zh = await translateVietnameseToChinese(q)
             await MainActor.run {
                 self.isTranslatingSearch = false
-                self.openDouyinSearch(zhQuery: zh)
+                self.openPlatformSearch(zhQuery: zh)
             }
         }
     }
 
-    private func openDouyinSearch(zhQuery: String) {
+    private func openPlatformSearch(zhQuery: String) {
         lastBuiltZhQuery = zhQuery
         let encoded = zhQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? zhQuery
-        web.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
+        switch platform {
+        case .douyin:
+            web.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
+        case .bilibili:
+            web.loadURL("https://m.bilibili.com/search?keyword=\(encoded)")
+        }
+    }
+
+    // MARK: - Native AVPlayer Preview (Fixes "không xem được video" on Bilibili & Douyin!)
+    private func openNativePreviewPlayerForCurrentPage() {
+        web.scanActiveVideoNow()
+        let streamURL = web.detectedVideoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pageURL = web.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        isLoadingPreviewPlayer = true
+        downloadMessage = "Đang mở trình phát video..."
+
+        Task {
+            let cookieHeader = await web.fetchCookieHeader(for: pageURL.isEmpty ? streamURL : pageURL)
+            var resolvedURLStr = ""
+            var resolvedTitle = web.detectedTitle
+            var referer = "https://www.douyin.com/"
+
+            if pageURL.contains("bilibili.com") || pageURL.contains("b23.tv") {
+                referer = "https://www.bilibili.com/"
+                if let biliID = await resolveBilibiliVideoID(from: pageURL),
+                   let (mp4, title) = try? await fetchBilibiliHTML5MP4(bvid: biliID.bvid, aid: biliID.aid, pageIndex: biliID.pageIndex, cookieHeader: cookieHeader) {
+                    resolvedURLStr = mp4
+                    resolvedTitle = title
+                } else if !streamURL.isEmpty {
+                    resolvedURLStr = streamURL
+                }
+            } else if !streamURL.isEmpty {
+                resolvedURLStr = streamURL
+                referer = pageURL.hasPrefix("http") ? pageURL : "https://www.douyin.com/"
+            } else if pageURL.contains("douyin.com") || pageURL.contains("iesdouyin.com") {
+                if let (play, title) = try? await resolveDouyinMP4MultiSource(shareURL: pageURL) {
+                    resolvedURLStr = play
+                    resolvedTitle = title
+                }
+            }
+
+            await MainActor.run {
+                self.isLoadingPreviewPlayer = false
+                guard let url = URL(string: resolvedURLStr), !resolvedURLStr.isEmpty else {
+                    self.downloadMessage = "Chưa tìm thấy luồng video để phát. Hãy mở trang chi tiết video (BV... trên Bilibili TQ hoặc clip Douyin) rồi bấm Xem!"
+                    return
+                }
+                self.downloadMessage = ""
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                var headers: [String: String] = [
+                    "Referer": referer,
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+                ]
+                if referer.contains("bilibili") {
+                    headers["Origin"] = "https://www.bilibili.com"
+                }
+                if !cookieHeader.isEmpty {
+                    headers["Cookie"] = cookieHeader
+                }
+                let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                let item = AVPlayerItem(asset: asset)
+                self.nativePreviewPlayer = AVPlayer(playerItem: item)
+                self.nativePreviewTitle = String(resolvedTitle.prefix(34))
+                self.showNativePreviewPlayer = true
+            }
+        }
     }
 
     private func translateVietnameseToChinese(_ text: String) async -> String {
@@ -984,16 +1151,23 @@ struct DouyinBrowserView: View {
 
         Task {
             do {
-                // 1. Check for Bilibili (URL, b23.tv, BV ID, av ID, or Base64 Bilibili kouling token!)
+                // 1. Check for Bilibili Trung Quốc (URL, b23.tv, BV ID, av ID, ?p=N, or Base64 Bilibili kouling!)
                 if let biliID = await resolveBilibiliVideoID(from: trimmed) {
-                    await MainActor.run { self.downloadMessage = "Đang tải video Bilibili (\(biliID.display))..." }
-                    let (mp4URL, title) = try await fetchBilibiliHTML5MP4(bvid: biliID.bvid, aid: biliID.aid)
-                    let savedURL = try await downloadMP4File(from: mp4URL, referer: "https://www.bilibili.com/", cookieHeader: "")
+                    await MainActor.run { self.downloadMessage = "Đang tải video Bilibili TQ (\(biliID.display))..." }
+                    let cookieHeader = await web.fetchCookieHeader(for: "https://www.bilibili.com/")
+                    let (mp4URL, title) = try await fetchBilibiliHTML5MP4(
+                        bvid: biliID.bvid,
+                        aid: biliID.aid,
+                        pageIndex: biliID.pageIndex,
+                        cookieHeader: cookieHeader
+                    )
+                    let referer = biliID.bvid.map { "https://www.bilibili.com/video/\($0)/" } ?? "https://www.bilibili.com/"
+                    let savedURL = try await downloadMP4File(from: mp4URL, referer: referer, cookieHeader: cookieHeader)
                     let dur = await loadDuration(savedURL)
                     await MainActor.run {
                         self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
                         self.isDownloading = false
-                        self.downloadMessage = "✅ Đã tải video Bilibili (#\(self.queue.count)) vào danh sách ghép!"
+                        self.downloadMessage = "✅ Đã tải video Bilibili TQ (#\(self.queue.count)) vào danh sách ghép!"
                         FileStorageManager.shared.refresh()
                     }
                     return
@@ -1028,35 +1202,46 @@ struct DouyinBrowserView: View {
         }
     }
 
-    // MARK: - Bilibili Native HTML5 Resolver (Supports bilibili.com, b23.tv, BV..., av..., and Base64 app kouling!)
+    // MARK: - Bilibili Trung Quốc Native HTML5 Resolver (Supports bilibili.com, b23.tv, BV..., av..., ?p=N, and Base64 kouling!)
     private struct BiliID {
         let bvid: String?
         let aid: String?
+        let pageIndex: Int
         var display: String { bvid ?? (aid.map { "av\($0)" } ?? "Bilibili") }
     }
 
+    private func extractBilibiliPageNumber(from text: String) -> Int {
+        if let r = text.range(of: #"[?&]p=(\d+)"#, options: .regularExpression) {
+            let digits = String(text[r]).filter(\.isNumber)
+            if let n = Int(digits), n >= 1 { return n }
+        }
+        return 1
+    }
+
     private func resolveBilibiliVideoID(from text: String) async -> BiliID? {
+        let pageIdx = extractBilibiliPageNumber(from: text)
         // Direct BV id in text or URL
         if let r = text.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
-            return BiliID(bvid: String(text[r]), aid: nil)
+            return BiliID(bvid: String(text[r]), aid: nil, pageIndex: pageIdx)
         }
         // Direct bilibili.com/video/av12345
         if let r = text.range(of: #"bilibili\.com/video/av(\d+)"#, options: .regularExpression) {
             let sub = String(text[r])
             if let numRange = sub.range(of: #"\d+$"#, options: .regularExpression) {
-                return BiliID(bvid: nil, aid: String(sub[numRange]))
+                return BiliID(bvid: nil, aid: String(sub[numRange]), pageIndex: pageIdx)
             }
         }
         // Short b23.tv link -> follow redirect to get BV id
         if let r = text.range(of: #"https?://b23\.tv/[0-9A-Za-z]+"#, options: .regularExpression) {
             let shortStr = String(text[r])
             if let finalURL = await followRedirect(urlString: shortStr) {
+                let p2 = extractBilibiliPageNumber(from: finalURL)
                 if let bv = finalURL.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
-                    return BiliID(bvid: String(finalURL[bv]), aid: nil)
+                    return BiliID(bvid: String(finalURL[bv]), aid: nil, pageIndex: p2)
                 }
                 if let av = finalURL.range(of: #"av(\d+)"#, options: .regularExpression) {
                     let digits = String(finalURL[av]).replacingOccurrences(of: "av", with: "")
-                    return BiliID(bvid: nil, aid: digits)
+                    return BiliID(bvid: nil, aid: digits, pageIndex: p2)
                 }
             }
         }
@@ -1071,11 +1256,11 @@ struct DouyinBrowserView: View {
                 if let decodedData = Data(base64Encoded: candidate),
                    let decoded = String(data: decodedData, encoding: .utf8) {
                     if let bv = decoded.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
-                        return BiliID(bvid: String(decoded[bv]), aid: nil)
+                        return BiliID(bvid: String(decoded[bv]), aid: nil, pageIndex: 1)
                     }
                     if let vidRange = decoded.range(of: #"video/(\d+)"#, options: .regularExpression) {
                         let digits = String(decoded[vidRange]).replacingOccurrences(of: "video/", with: "")
-                        return BiliID(bvid: nil, aid: digits)
+                        return BiliID(bvid: nil, aid: digits, pageIndex: 1)
                     }
                 }
             }
@@ -1083,50 +1268,80 @@ struct DouyinBrowserView: View {
         return nil
     }
 
-    private func fetchBilibiliHTML5MP4(bvid: String?, aid: String?) async throws -> (String, String) {
+    private func fetchBilibiliHTML5MP4(bvid: String?, aid: String?, pageIndex: Int = 1, cookieHeader: String = "") async throws -> (String, String) {
         let queryParam: String
         if let b = bvid {
             queryParam = "bvid=\(b)"
         } else if let a = aid {
             queryParam = "aid=\(a)"
         } else {
-            throw NSError(domain: "Bilibili", code: 1, userInfo: [NSLocalizedDescriptionKey: "Thiếu mã video Bilibili."])
+            throw NSError(domain: "Bilibili", code: 1, userInfo: [NSLocalizedDescriptionKey: "Thiếu mã video Bilibili Trung Quốc."])
         }
 
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         guard let viewURL = URL(string: "https://api.bilibili.com/x/web-interface/view?\(queryParam)") else {
             throw NSError(domain: "Bilibili", code: 2, userInfo: [NSLocalizedDescriptionKey: "URL API Bilibili không hợp lệ."])
         }
         var viewReq = URLRequest(url: viewURL)
-        viewReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        viewReq.timeoutInterval = 18
+        viewReq.setValue(ua, forHTTPHeaderField: "User-Agent")
         viewReq.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        viewReq.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
+        if !cookieHeader.isEmpty { viewReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
 
         let (viewData, _) = try await URLSession.shared.data(for: viewReq)
         guard let vJson = try JSONSerialization.jsonObject(with: viewData) as? [String: Any],
-              let d = vJson["data"] as? [String: Any],
-              let cid = d["cid"] as? Int64 ?? (d["cid"] as? Int).map({ Int64($0) }) else {
-            throw NSError(domain: "Bilibili", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không lấy được thông tin video Bilibili."])
+              let d = vJson["data"] as? [String: Any] else {
+            throw NSError(domain: "Bilibili", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không lấy được thông tin video Bilibili Trung Quốc."])
         }
+
+        // Select exact cid for multi-part Bilibili videos (?p=2, ?p=3...)
+        var cid: Int64? = (d["cid"] as? Int64) ?? (d["cid"] as? Int).map({ Int64($0) })
+        if let pages = d["pages"] as? [[String: Any]], !pages.isEmpty {
+            let safeIdx = max(0, min(pages.count - 1, pageIndex - 1))
+            if let pCid = (pages[safeIdx]["cid"] as? Int64) ?? (pages[safeIdx]["cid"] as? Int).map({ Int64($0) }) {
+                cid = pCid
+            }
+        }
+        guard let resolvedCid = cid else {
+            throw NSError(domain: "Bilibili", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy cid video Bilibili."])
+        }
+
         let resolvedBvid = (d["bvid"] as? String) ?? bvid ?? ""
         let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(36)) } ?? "Bilibili_\(resolvedBvid)"
-
         let playParam = !resolvedBvid.isEmpty ? "bvid=\(resolvedBvid)" : queryParam
-        guard let playAPI = URL(string: "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(cid)&qn=64&fnval=1&platform=html5&high_quality=1") else {
-            throw NSError(domain: "Bilibili", code: 4, userInfo: [NSLocalizedDescriptionKey: "Không tạo được link phát Bilibili."])
-        }
-        var playReq = URLRequest(url: playAPI)
-        playReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        playReq.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        let referer = !resolvedBvid.isEmpty ? "https://www.bilibili.com/video/\(resolvedBvid)/" : "https://www.bilibili.com/"
 
-        let (playData, _) = try await URLSession.shared.data(for: playReq)
-        guard let pJson = try JSONSerialization.jsonObject(with: playData) as? [String: Any],
-              let pd = pJson["data"] as? [String: Any],
-              let durl = pd["durl"] as? [[String: Any]],
-              let first = durl.first,
-              let mp4 = first["url"] as? String,
-              !mp4.isEmpty else {
-            throw NSError(domain: "Bilibili", code: 5, userInfo: [NSLocalizedDescriptionKey: "Video Bilibili này không hỗ trợ MP4 công khai."])
+        // Cascade across 720p HTML5 -> 480p HTML5 -> PC MP4 so Bilibili China videos ALWAYS resolve cleanly!
+        let endpoints = [
+            "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1",
+            "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5",
+            "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1"
+        ]
+
+        for ep in endpoints {
+            guard let playAPI = URL(string: ep) else { continue }
+            var playReq = URLRequest(url: playAPI)
+            playReq.timeoutInterval = 18
+            playReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+            playReq.setValue(referer, forHTTPHeaderField: "Referer")
+            playReq.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
+            if !cookieHeader.isEmpty { playReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+
+            if let (playData, _) = try? await URLSession.shared.data(for: playReq),
+               let pJson = try? JSONSerialization.jsonObject(with: playData) as? [String: Any],
+               let pd = pJson["data"] as? [String: Any],
+               let durl = pd["durl"] as? [[String: Any]],
+               let first = durl.first {
+                if let mp4 = first["url"] as? String, !mp4.isEmpty {
+                    return (mp4, title)
+                }
+                if let backups = first["backup_url"] as? [String], let b = backups.first, !b.isEmpty {
+                    return (b, title)
+                }
+            }
         }
-        return (mp4, title)
+        throw NSError(domain: "Bilibili", code: 5, userInfo: [NSLocalizedDescriptionKey: "Video Bilibili này không hỗ trợ MP4 công khai (có thể cần đăng nhập hoặc là phim VIP)."])
     }
 
     // MARK: - Douyin 3-Source Watermark-Free Resolver
@@ -1242,6 +1457,9 @@ struct DouyinBrowserView: View {
         var req = URLRequest(url: url)
         req.timeoutInterval = 180
         req.setValue(referer, forHTTPHeaderField: "Referer")
+        if referer.contains("bilibili") {
+            req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
+        }
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         if !cookieHeader.isEmpty {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")

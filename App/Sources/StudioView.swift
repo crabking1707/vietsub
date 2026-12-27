@@ -18,6 +18,8 @@ struct StudioView: View {
     @State private var showThumbPreview = false
     @State private var previewThumbImage: UIImage?
     @State private var isGeneratingPreviewThumb = false
+    @State private var thumbAIStatusText: String = ""
+    @State private var thumbUsedRealAI: Bool = false
     @State private var thumbFrameSeed: Int = 0
     @State private var customThumbPhoto: UIImage? = nil
     @State private var showThumbPhotoPicker = false
@@ -549,11 +551,23 @@ struct StudioView: View {
                             if isGeneratingPreviewThumb && previewThumbImage != nil {
                                 Color.black.opacity(0.45)
                                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                ProgressView("Đang đổi ảnh bìa...")
+                                ProgressView(settings.thumbnailStyle == ThumbnailStyle.aiAnimePro.rawValue ? "Gemini AI đang vẽ ảnh 4K 16:9..." : "Đang đổi ảnh bìa...")
                                     .tint(.white)
                                     .foregroundColor(.white)
                                     .font(.caption.weight(.semibold))
                             }
+                        }
+
+                        if !thumbAIStatusText.isEmpty {
+                            Text(thumbAIStatusText)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(thumbUsedRealAI ? .green : .orange)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity)
+                                .background((thumbUsedRealAI ? Color.green : Color.orange).opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
 
                         // Switch Among All 6 Pro / AI Thumbnail Styles Live
@@ -583,6 +597,51 @@ struct StudioView: View {
                                 }
                             }
                         }
+
+                        // Gemini AI 4K 16:9 Prompt Editor & 1-Tap AI Generate
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label("Lệnh tạo ảnh AI (Gemini 4K 16:9)", systemImage: "sparkles")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.pink)
+                                Spacer()
+                                Button {
+                                    settings.aiThumbnailPrompt = "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
+                                } label: {
+                                    Text("Mặc định")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(.cyan)
+                                }
+                            }
+                            TextField("Nhập lệnh tạo ảnh AI...", text: $settings.aiThumbnailPrompt)
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color(UIColor.tertiarySystemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            Button {
+                                settings.thumbnailStyle = ThumbnailStyle.aiAnimePro.rawValue
+                                generateLiveThumbnailPreview(openSheet: false)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "wand.and.stars")
+                                    Text(isGeneratingPreviewThumb ? "Gemini AI đang tạo..." : "Tạo ảnh AI 4K 16:9 theo lệnh trên")
+                                        .font(.subheadline.weight(.bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    LinearGradient(colors: [Color.pink, Color.purple], startPoint: .leading, endPoint: .trailing)
+                                )
+                                .foregroundColor(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .disabled(isGeneratingPreviewThumb)
+                        }
+                        .padding(10)
+                        .background(Color(UIColor.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                         // Change Scene / Pick Photo from iPhone Buttons
                         HStack(spacing: 10) {
@@ -871,10 +930,11 @@ struct StudioView: View {
         let style = settings.thumbnailStyle
         let seed = thumbFrameSeed
         let customBg = customThumbPhoto
+        let aiPrompt = settings.aiThumbnailPrompt
 
         Task {
             let outURL = FileStorageManager.shared.tempFolderURL.appendingPathComponent("preview_thumb_\(UUID().uuidString.prefix(6)).jpg")
-            let thumbURL = await YouTubeManager.generateThumbnail(
+            let res = await YouTubeManager.generateThumbnailDetailed(
                 videoURL: url,
                 headline: "Tập \(ep) | \(title) | \(brand)",
                 episodeText: ep,
@@ -883,12 +943,15 @@ struct StudioView: View {
                 outputURL: outURL,
                 frameOffsetSeed: seed,
                 customBackgroundImage: customBg,
-                geminiAPIKey: settings.geminiAPIKey
+                geminiAPIKey: settings.geminiAPIKey,
+                aiPrompt: aiPrompt
             )
-            let img = thumbURL.flatMap { UIImage(contentsOfFile: $0.path) }
+            let img = res.url.flatMap { UIImage(contentsOfFile: $0.path) }
             try? FileManager.default.removeItem(at: outURL)
             await MainActor.run {
                 self.isGeneratingPreviewThumb = false
+                self.thumbUsedRealAI = res.usedAI
+                self.thumbAIStatusText = res.statusMessage ?? ""
                 if let img {
                     self.previewThumbImage = img
                     if openSheet {
