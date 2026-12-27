@@ -16,6 +16,9 @@ struct SettingsView: View {
     @State private var geminiKeyDraft: String = ""
     @State private var showGeminiKey: Bool = false
     @State private var isVerifyingGeminiKey: Bool = false
+    @State private var isCheckingCloudGPU: Bool = false
+    @State private var cloudGPUStatus: String = ""
+    @State private var cloudGPUOnline: Bool = false
     @State private var geminiKeyStatus: String = ""
     @State private var geminiKeyValid: Bool = false
 
@@ -26,6 +29,74 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                Section(
+                    header: Text("⚡ Tăng Tốc Siêu Tốc (Hyper-Turbo & Cloud GPU)"),
+                    footer: Text("Mặc định iPhone chạy Hyper-Turbo nhanh gấp 5–8× (quét Neural nhanh, 16 luồng giọng, dựng 2 luồng H.264 720p 30fps song song ngay trên iPhone, không cần mở web). Hoặc dán link Hugging Face Spaces 24/7 (dán 1 lần dùng mãi, không cần Colab) để tăng tốc mạnh hơn nữa.")
+                ) {
+                    Toggle("Hyper-Turbo trên iPhone (Nhanh gấp 5–8×)", isOn: $settings.turboRenderMode)
+                        .tint(.orange)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Chế độ kết hợp Máy + Cloud GPU")
+                            .font(.subheadline)
+                        Picker("Chế độ Cloud GPU", selection: $settings.cloudTurboMode) {
+                            ForEach(CloudTurboMode.allCases) { m in
+                                Text(m.rawValue).tag(m.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+
+                    if settings.cloudTurboMode != CloudTurboMode.off.rawValue {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Link Server 24/7 (Hugging Face Spaces / Colab)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            HStack(spacing: 6) {
+                                TextField("https://ten-cua-ban-cuavietsub-turbo.hf.space", text: $settings.cloudTurboServerURL)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                    .keyboardType(.URL)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                Button {
+                                    if let clip = UIPasteboard.general.string {
+                                        settings.cloudTurboServerURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                                } label: {
+                                    Text("Dán")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.orange.opacity(0.2))
+                                        .foregroundColor(.orange)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                checkCloudGPUServer()
+                            } label: {
+                                HStack {
+                                    Image(systemName: isCheckingCloudGPU ? "hourglass" : "bolt.horizontal.icloud.fill")
+                                        .foregroundColor(.orange)
+                                    Text(isCheckingCloudGPU ? "Đang kiểm tra Cloud GPU..." : "Kiểm tra kết nối Cloud GPU")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                            }
+                            .disabled(isCheckingCloudGPU || settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            if !cloudGPUStatus.isEmpty {
+                                Text(cloudGPUStatus)
+                                    .font(.caption)
+                                    .foregroundColor(cloudGPUOnline ? .green : .orange)
+                            }
+                        }
+                    }
+                }
+
                 Section(
                     header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện"),
                     footer: Text("Hỗ trợ giọng Cô Gái Hoạt Ngôn (CapCut/TikTok gốc như Linh Meow Vietsub) qua đăng nhập TikTok 1 chạm, cộng thêm Edge Neural v2 (Hoài My / Nam Minh) đã sửa lỗi 403 nên không còn rơi về giọng Google.")
@@ -661,6 +732,49 @@ struct SettingsView: View {
                         self.previewPlayer = player
                         player.play()
                     }
+                }
+            }
+        }
+    }
+
+    private func checkCloudGPUServer() {
+        var raw = settings.cloudTurboServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while raw.hasSuffix("/") { raw.removeLast() }
+        guard let url = URL(string: raw + "/health") else {
+            cloudGPUStatus = "Link không hợp lệ. Ví dụ: https://xxxx.trycloudflare.com"
+            cloudGPUOnline = false
+            return
+        }
+        isCheckingCloudGPU = true
+        cloudGPUStatus = ""
+        Task {
+            do {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 12
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    await MainActor.run {
+                        cloudGPUStatus = "Server chưa phản hồi (kiểm tra lại Colab đang chạy chưa)."
+                        cloudGPUOnline = false
+                        isCheckingCloudGPU = false
+                    }
+                    return
+                }
+                let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                let gpu = (json["gpu"] as? String) ?? (json["device"] as? String) ?? "Cloud GPU"
+                let nvenc = (json["nvenc"] as? Bool) ?? false
+                await MainActor.run {
+                    cloudGPUStatus = nvenc
+                        ? "✅ Kết nối thành công: \(gpu) + NVENC sẵn sàng (Nhanh gấp 15–20×!)"
+                        : "✅ Kết nối thành công: \(gpu) sẵn sàng tăng tốc!"
+                    cloudGPUOnline = true
+                    isCheckingCloudGPU = false
+                }
+            } catch {
+                await MainActor.run {
+                    cloudGPUStatus = "⚠️ Không kết nối được: \(error.localizedDescription)"
+                    cloudGPUOnline = false
+                    isCheckingCloudGPU = false
                 }
             }
         }

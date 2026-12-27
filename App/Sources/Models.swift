@@ -163,6 +163,14 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
     ]
 }
 
+
+enum CloudTurboMode: String, CaseIterable, Identifiable {
+    case fullCloudGPU = "Full Cloud GPU (Server T4 trọn gói 15–20×)"
+    case hybridAudio = "Lai Máy + Cloud (Server tách thoại & giọng, iPhone dựng)"
+    case off = "Chỉ dùng iPhone (Hyper-Turbo 5–8×)"
+    var id: String { rawValue }
+}
+
 final class AppSettings: ObservableObject {
     @AppStorage("watermarkText") var watermarkText: String = "Cua vietsub"
     @AppStorage("showWatermark") var showWatermark: Bool = true
@@ -173,7 +181,11 @@ final class AppSettings: ObservableObject {
     @AppStorage("blurTopRatio") var blurTopRatio: Double = 0.79
     @AppStorage("blurHeightRatio") var blurHeightRatio: Double = 0.145
     @AppStorage("chunkMinutes_v2") var chunkMinutes: Int = 5
-    @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
+        @AppStorage("exportQuality") var exportQuality: String = ExportResolution.hd720.rawValue
+    // Hyper-Turbo 5-8x On-Device + 15-20x Hybrid Cloud GPU (Colab T4)
+    @AppStorage("turboRenderMode_v3") var turboRenderMode: Bool = true
+    @AppStorage("cloudTurboServerURL_v3") var cloudTurboServerURL: String = ""
+    @AppStorage("cloudTurboMode_v3") var cloudTurboMode: String = CloudTurboMode.off.rawValue
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
 
