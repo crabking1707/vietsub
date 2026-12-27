@@ -749,14 +749,30 @@ struct StudioView: View {
         .navigationViewStyle(.stack)
         .onChange(of: storage.pendingStudioVideoURL) { newURL in
             if let u = newURL {
+                if let t = storage.pendingStudioTitle, !t.isEmpty {
+                    settings.youtubeSeriesTitle = t
+                }
+                if let ep = storage.pendingStudioEpisode, !ep.isEmpty {
+                    settings.youtubeEpisode = ep
+                }
                 handlePickedVideo(u)
                 storage.pendingStudioVideoURL = nil
+                storage.pendingStudioTitle = nil
+                storage.pendingStudioEpisode = nil
             }
         }
         .onAppear {
             if let u = storage.pendingStudioVideoURL {
+                if let t = storage.pendingStudioTitle, !t.isEmpty {
+                    settings.youtubeSeriesTitle = t
+                }
+                if let ep = storage.pendingStudioEpisode, !ep.isEmpty {
+                    settings.youtubeEpisode = ep
+                }
                 handlePickedVideo(u)
                 storage.pendingStudioVideoURL = nil
+                storage.pendingStudioTitle = nil
+                storage.pendingStudioEpisode = nil
             }
         }
     }
@@ -822,6 +838,14 @@ struct StudioView: View {
     private func handlePickedVideo(_ url: URL) {
         engine.errorMessage = nil
         selectedVideoURL = url
+        if let meta = storage.loadDownloadedMeta(fileName: url.lastPathComponent) {
+            if !meta.title.isEmpty {
+                settings.youtubeSeriesTitle = meta.title
+            }
+            if !meta.episode.isEmpty {
+                settings.youtubeEpisode = meta.episode
+            }
+        }
         thumbFrameSeed = 0
         customThumbPhoto = nil
         previewThumbImage = nil

@@ -13,6 +13,7 @@ struct DouyinQueueItem: Identifiable, Hashable {
     let id = UUID()
     let url: URL
     let title: String
+    let episode: String
     let durationSeconds: Double
 
     var formattedDuration: String {
@@ -397,6 +398,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
 
 struct DouyinBrowserView: View {
     @EnvironmentObject var storage: FileStorageManager
+    @EnvironmentObject var settings: AppSettings
     @StateObject private var douyinWeb = DouyinWebController(initialURL: "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video")
     @StateObject private var biliWeb = DouyinWebController(initialURL: "https://m.bilibili.com/search?keyword=%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB%20%E5%90%88%E9%9B%86")
 
@@ -961,7 +963,8 @@ struct DouyinBrowserView: View {
             if pageURL.contains("bilibili.com") || pageURL.contains("b23.tv") {
                 referer = "https://www.bilibili.com/"
                 if let biliID = await resolveBilibiliVideoID(from: pageURL),
-                   let (mp4, title) = try? await fetchBilibiliHTML5MP4(bvid: biliID.bvid, aid: biliID.aid, pageIndex: biliID.pageIndex, cookieHeader: cookieHeader) {
+                   let (mp4List, title) = try? await fetchBilibiliHTML5MP4(bvid: biliID.bvid, aid: biliID.aid, pageIndex: biliID.pageIndex, cookieHeader: cookieHeader),
+                   let mp4 = mp4List.first {
                     resolvedURLStr = mp4
                     resolvedTitle = title
                 } else if !streamURL.isEmpty {
@@ -1142,17 +1145,26 @@ struct DouyinBrowserView: View {
         isDownloading = true
         downloadMessage = "Đang tải video #\(queue.count + 1)..."
 
+        let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        UIApplication.shared.isIdleTimerDisabled = true
         Task {
+            defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = false } }
             let cookieHeader = await web.fetchCookieHeader(for: streamURL)
             let referer = pageURL.contains("bilibili") ? "https://www.bilibili.com/" : (pageURL.hasPrefix("http") ? pageURL : "https://www.douyin.com/")
             do {
-                let savedURL = try await downloadMP4File(from: streamURL, referer: referer, cookieHeader: cookieHeader)
+                let savedURL = try await downloadMP4Turbo(urls: [streamURL], referer: referer, cookieHeader: cookieHeader, label: "video")
                 let dur = await loadDuration(savedURL)
-                let title = web.detectedTitle.isEmpty ? "Clip_\(queue.count + 1)" : String(web.detectedTitle.prefix(36))
+                let rawTitle = web.detectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                await MainActor.run { self.downloadMessage = "Đang dịch tiêu đề sát nghĩa sang tiếng Việt..." }
+                let translated = await Self.translateVideoTitleForStudio(rawTitle: rawTitle, geminiAPIKey: geminiKey)
+                let displayTitle = translated.title.isEmpty ? "Clip_\(queue.count + 1)" : translated.title
                 await MainActor.run {
-                    self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
+                    FileStorageManager.shared.saveDownloadedMeta(fileName: savedURL.lastPathComponent, title: displayTitle, episode: translated.episode)
+                    if !displayTitle.isEmpty { self.settings.youtubeSeriesTitle = displayTitle }
+                    if !translated.episode.isEmpty { self.settings.youtubeEpisode = translated.episode }
+                    self.queue.append(DouyinQueueItem(url: savedURL, title: displayTitle, episode: translated.episode, durationSeconds: dur))
                     self.isDownloading = false
-                    self.downloadMessage = "✅ Đã tải & thêm #\(self.queue.count) vào danh sách ghép!"
+                    self.downloadMessage = "✅ Đã tải #\(self.queue.count) • Tự điền tên: \(displayTitle)"
                     FileStorageManager.shared.refresh()
                 }
             } catch {
@@ -1179,25 +1191,40 @@ struct DouyinBrowserView: View {
         isDownloading = true
         downloadMessage = "Đang phân tích link video..."
 
+        let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        UIApplication.shared.isIdleTimerDisabled = true
         Task {
+            defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = false } }
             do {
                 // 1. Check for Bilibili Trung Quốc (URL, b23.tv, BV ID, av ID, ?p=N, or Base64 Bilibili kouling!)
                 if let biliID = await resolveBilibiliVideoID(from: trimmed) {
-                    await MainActor.run { self.downloadMessage = "Đang tải video Bilibili TQ (\(biliID.display))..." }
+                    await MainActor.run { self.downloadMessage = "Đang kết nối máy chủ Bili Trung nhanh nhất (\(biliID.display))..." }
                     let cookieHeader = await web.fetchCookieHeader(for: "https://www.bilibili.com/")
-                    let (mp4URL, title) = try await fetchBilibiliHTML5MP4(
+                    let (mp4URLs, rawTitle) = try await fetchBilibiliHTML5MP4(
                         bvid: biliID.bvid,
                         aid: biliID.aid,
                         pageIndex: biliID.pageIndex,
                         cookieHeader: cookieHeader
                     )
                     let referer = biliID.bvid.map { "https://www.bilibili.com/video/\($0)/" } ?? "https://www.bilibili.com/"
-                    let savedURL = try await downloadMP4File(from: mp4URL, referer: referer, cookieHeader: cookieHeader)
+                    let savedURL = try await downloadMP4Turbo(
+                        urls: mp4URLs,
+                        referer: referer,
+                        cookieHeader: cookieHeader,
+                        label: "Bili Trung"
+                    )
                     let dur = await loadDuration(savedURL)
+                    await MainActor.run { self.downloadMessage = "Đang dịch sát nghĩa tiêu đề video sang tiếng Việt..." }
+                    let translated = await Self.translateVideoTitleForStudio(rawTitle: rawTitle, geminiAPIKey: geminiKey)
+                    let finalTitle = translated.title.isEmpty ? rawTitle : translated.title
                     await MainActor.run {
-                        self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
+                        FileStorageManager.shared.saveDownloadedMeta(fileName: savedURL.lastPathComponent, title: finalTitle, episode: translated.episode)
+                        if !finalTitle.isEmpty { self.settings.youtubeSeriesTitle = finalTitle }
+                        if !translated.episode.isEmpty { self.settings.youtubeEpisode = translated.episode }
+                        self.queue.append(DouyinQueueItem(url: savedURL, title: finalTitle, episode: translated.episode, durationSeconds: dur))
                         self.isDownloading = false
-                        self.downloadMessage = "✅ Đã tải video Bilibili TQ (#\(self.queue.count)) vào danh sách ghép!"
+                        let epNote = translated.episode.isEmpty ? "" : " [Tập \(translated.episode)]"
+                        self.downloadMessage = "✅ Đã tải Bili Trung #\(self.queue.count)\(epNote): \(finalTitle)"
                         FileStorageManager.shared.refresh()
                     }
                     return
@@ -1214,13 +1241,19 @@ struct DouyinBrowserView: View {
                 }
 
                 await MainActor.run { self.downloadMessage = "Đang tách link MP4 không logo từ Douyin..." }
-                let (playURL, title) = try await resolveDouyinMP4MultiSource(shareURL: extracted)
-                let savedURL = try await downloadMP4File(from: playURL, referer: "https://www.douyin.com/", cookieHeader: "")
+                let (playURL, rawTitle) = try await resolveDouyinMP4MultiSource(shareURL: extracted)
+                let savedURL = try await downloadMP4Turbo(urls: [playURL], referer: "https://www.douyin.com/", cookieHeader: "", label: "Douyin")
                 let dur = await loadDuration(savedURL)
+                await MainActor.run { self.downloadMessage = "Đang dịch sát nghĩa tiêu đề video sang tiếng Việt..." }
+                let translated = await Self.translateVideoTitleForStudio(rawTitle: rawTitle, geminiAPIKey: geminiKey)
+                let finalTitle = translated.title.isEmpty ? rawTitle : translated.title
                 await MainActor.run {
-                    self.queue.append(DouyinQueueItem(url: savedURL, title: title, durationSeconds: dur))
+                    FileStorageManager.shared.saveDownloadedMeta(fileName: savedURL.lastPathComponent, title: finalTitle, episode: translated.episode)
+                    if !finalTitle.isEmpty { self.settings.youtubeSeriesTitle = finalTitle }
+                    if !translated.episode.isEmpty { self.settings.youtubeEpisode = translated.episode }
+                    self.queue.append(DouyinQueueItem(url: savedURL, title: finalTitle, episode: translated.episode, durationSeconds: dur))
                     self.isDownloading = false
-                    self.downloadMessage = "✅ Đã tải & thêm #\(self.queue.count) vào danh sách ghép!"
+                    self.downloadMessage = "✅ Đã tải Douyin #\(self.queue.count): \(finalTitle)"
                     FileStorageManager.shared.refresh()
                 }
             } catch {
@@ -1298,7 +1331,7 @@ struct DouyinBrowserView: View {
         return nil
     }
 
-    private func fetchBilibiliHTML5MP4(bvid: String?, aid: String?, pageIndex: Int = 1, cookieHeader: String = "") async throws -> (String, String) {
+    private func fetchBilibiliHTML5MP4(bvid: String?, aid: String?, pageIndex: Int = 1, cookieHeader: String = "") async throws -> ([String], String) {
         let queryParam: String
         if let b = bvid {
             queryParam = "bvid=\(b)"
@@ -1338,7 +1371,7 @@ struct DouyinBrowserView: View {
         }
 
         let resolvedBvid = (d["bvid"] as? String) ?? bvid ?? ""
-        let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(36)) } ?? "Bilibili_\(resolvedBvid)"
+        let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? "Bilibili_\(resolvedBvid)"
         let playParam = !resolvedBvid.isEmpty ? "bvid=\(resolvedBvid)" : queryParam
         let referer = !resolvedBvid.isEmpty ? "https://www.bilibili.com/video/\(resolvedBvid)/" : "https://www.bilibili.com/"
 
@@ -1363,11 +1396,17 @@ struct DouyinBrowserView: View {
                let pd = pJson["data"] as? [String: Any],
                let durl = pd["durl"] as? [[String: Any]],
                let first = durl.first {
+                var candidates: [String] = []
                 if let mp4 = first["url"] as? String, !mp4.isEmpty {
-                    return (mp4, title)
+                    candidates.append(mp4)
                 }
-                if let backups = first["backup_url"] as? [String], let b = backups.first, !b.isEmpty {
-                    return (b, title)
+                if let backups = first["backup_url"] as? [String] {
+                    for b in backups where !b.isEmpty && !candidates.contains(b) {
+                        candidates.append(b)
+                    }
+                }
+                if !candidates.isEmpty {
+                    return (candidates, title)
                 }
             }
         }
@@ -1480,12 +1519,19 @@ struct DouyinBrowserView: View {
         return resp.url?.absoluteString
     }
 
-    private func downloadMP4File(from urlString: String, referer: String, cookieHeader: String) async throws -> URL {
-        guard let url = URL(string: urlString) else {
-            throw NSError(domain: "Downloader", code: 10, userInfo: [NSLocalizedDescriptionKey: "URL video không hợp lệ."])
-        }
+    // MARK: - Turbo 6-Connection Parallel HTTP Range Downloader + Mirror Failover + Live Progress
+    private func makeDownloadSession() -> URLSession {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 1800
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.waitsForConnectivity = true
+        return URLSession(configuration: cfg)
+    }
+
+    private func makeMediaRequest(url: URL, referer: String, cookieHeader: String, rangeHeader: String? = nil) -> URLRequest {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 180
+        req.timeoutInterval = 45
         req.setValue(referer, forHTTPHeaderField: "Referer")
         if referer.contains("bilibili") {
             req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
@@ -1494,24 +1540,288 @@ struct DouyinBrowserView: View {
         if !cookieHeader.isEmpty {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
+        if let r = rangeHeader {
+            req.setValue(r, forHTTPHeaderField: "Range")
+        }
+        return req
+    }
 
-        let (tempURL, resp) = try await URLSession.shared.download(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
-        guard (200...299).contains(code) else {
-            throw NSError(domain: "Downloader", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+    private func probeFastestMirror(urls: [String], referer: String, cookieHeader: String, session: URLSession) async -> (url: URL, totalSize: Int64, supportsRange: Bool)? {
+        let validURLs = urls.compactMap { URL(string: $0) }
+        guard !validURLs.isEmpty else { return nil }
+        for u in validURLs {
+            let req = makeMediaRequest(url: u, referer: referer, cookieHeader: cookieHeader, rangeHeader: "bytes=0-1")
+            if let (_, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode) {
+                if http.statusCode == 206,
+                   let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = cr.lastIndex(of: "/"),
+                   let total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)),
+                   total > 20_000 {
+                    return (u, total, true)
+                }
+                let cl = http.expectedContentLength
+                return (u, max(0, cl), false)
+            }
         }
-        let size = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
-        guard size > 20_000 else {
-            throw NSError(domain: "Downloader", code: 11, userInfo: [NSLocalizedDescriptionKey: "File tải về quá nhỏ (bị chặn tải trực tiếp)."])
+        return (validURLs[0], 0, false)
+    }
+
+    private func downloadMP4Turbo(urls: [String], referer: String, cookieHeader: String, label: String) async throws -> URL {
+        let validURLs = urls.compactMap { URL(string: $0) }
+        guard !validURLs.isEmpty else {
+            throw NSError(domain: "Downloader", code: 10, userInfo: [NSLocalizedDescriptionKey: "URL video không hợp lệ."])
         }
+        let session = makeDownloadSession()
+        defer { session.finishTasksAndInvalidate() }
 
         let dest = FileStorageManager.shared.douyinFolderURL
             .appendingPathComponent("Video_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999)).mp4")
         if FileManager.default.fileExists(atPath: dest.path) {
             try? FileManager.default.removeItem(at: dest)
         }
-        try FileManager.default.moveItem(at: tempURL, to: dest)
-        return dest
+
+        // Probe server for total file size & HTTP Range support
+        if let probe = await probeFastestMirror(urls: urls, referer: referer, cookieHeader: cookieHeader, session: session),
+           probe.supportsRange,
+           probe.totalSize >= 4_000_000 {
+            let totalSize = probe.totalSize
+            let partCount = totalSize >= 30_000_000 ? 6 : 4
+            let chunkSize = (totalSize + Int64(partCount) - 1) / Int64(partCount)
+            let startTime = Date()
+            let progressLock = NSLock()
+            var completedBytes: Int64 = 0
+            var lastUIUpdate = Date.distantPast
+
+            // Reorder mirror list putting fastest probed URL first
+            var orderedMirrors = [probe.url]
+            for u in validURLs where u != probe.url { orderedMirrors.append(u) }
+
+            let totalMB = Double(totalSize) / (1024.0 * 1024.0)
+            await MainActor.run {
+                self.downloadMessage = String(format: "Tăng tốc %d luồng %@ (%.1f MB)...", partCount, label, totalMB)
+            }
+
+            let partFiles: [URL?] = try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+                for idx in 0..<partCount {
+                    let startByte = Int64(idx) * chunkSize
+                    let endByte = min(totalSize - 1, startByte + chunkSize - 1)
+                    if startByte > endByte { continue }
+                    let expectedLen = endByte - startByte + 1
+                    group.addTask {
+                        let rangeVal = "bytes=\(startByte)-\(endByte)"
+                        var lastErr: Error = NSError(domain: "Downloader", code: 12, userInfo: [NSLocalizedDescriptionKey: "Lỗi tải phân đoạn #\(idx + 1)"])
+                        for attempt in 0..<3 {
+                            let mirrorURL = orderedMirrors[(idx + attempt) % orderedMirrors.count]
+                            let req = self.makeMediaRequest(url: mirrorURL, referer: referer, cookieHeader: cookieHeader, rangeHeader: rangeVal)
+                            do {
+                                let (tmpURL, resp) = try await session.download(for: req)
+                                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                                guard code == 206 || code == 200 else {
+                                    throw NSError(domain: "Downloader", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+                                }
+                                let fSize = (try? FileManager.default.attributesOfItem(atPath: tmpURL.path)[.size] as? Int64) ?? 0
+                                guard fSize >= expectedLen - 4 else {
+                                    try? FileManager.default.removeItem(at: tmpURL)
+                                    throw NSError(domain: "Downloader", code: 13, userInfo: [NSLocalizedDescriptionKey: "Phân đoạn bị thiếu byte"])
+                                }
+                                let partDest = FileStorageManager.shared.tempFolderURL
+                                    .appendingPathComponent("dlpart_\(UUID().uuidString.prefix(6))_\(idx).bin")
+                                try? FileManager.default.removeItem(at: partDest)
+                                try FileManager.default.moveItem(at: tmpURL, to: partDest)
+
+                                progressLock.lock()
+                                completedBytes += fSize
+                                let done = completedBytes
+                                let now = Date()
+                                let shouldUpdate = now.timeIntervalSince(lastUIUpdate) >= 0.35 || done >= totalSize
+                                if shouldUpdate { lastUIUpdate = now }
+                                progressLock.unlock()
+
+                                if shouldUpdate {
+                                    let pct = min(99, Int((Double(done) / Double(totalSize)) * 100.0))
+                                    let doneMB = Double(done) / (1024.0 * 1024.0)
+                                    let elapsed = max(0.3, now.timeIntervalSince(startTime))
+                                    let speed = doneMB / elapsed
+                                    await MainActor.run {
+                                        self.downloadMessage = String(format: "Đang tải %@: %d%% (%.1f/%.1f MB • %.1f MB/s)", label, pct, doneMB, totalMB, speed)
+                                    }
+                                }
+                                return (idx, partDest)
+                            } catch {
+                                lastErr = error
+                                try? await Task.sleep(nanoseconds: 400_000_000)
+                            }
+                        }
+                        throw lastErr
+                    }
+                }
+                var ordered = [URL?](repeating: nil, count: partCount)
+                for try await (idx, url) in group {
+                    ordered[idx] = url
+                }
+                return ordered
+            }
+
+            // Stream-merge downloaded parts sequentially into final MP4 (1 MB RAM buffer!)
+            FileManager.default.createFile(atPath: dest.path, contents: nil)
+            let outHandle = try FileHandle(forWritingTo: dest)
+            defer {
+                try? outHandle.close()
+                for p in partFiles.compactMap({ $0 }) {
+                    try? FileManager.default.removeItem(at: p)
+                }
+            }
+            for p in partFiles.compactMap({ $0 }) {
+                let inHandle = try FileHandle(forReadingFrom: p)
+                defer { try? inHandle.close() }
+                while true {
+                    let chunk = inHandle.readData(ofLength: 1_048_576)
+                    if chunk.isEmpty { break }
+                    outHandle.write(chunk)
+                }
+            }
+            let finalSize = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+            if finalSize > 20_000 {
+                return dest
+            }
+            try? FileManager.default.removeItem(at: dest)
+        }
+
+        // Single-stream fallback with mirror failover (30-min timeout)
+        var lastError: Error = NSError(domain: "Downloader", code: 14, userInfo: [NSLocalizedDescriptionKey: "Không tải được video từ máy chủ."])
+        for u in validURLs {
+            let req = makeMediaRequest(url: u, referer: referer, cookieHeader: cookieHeader)
+            do {
+                let (tempURL, resp) = try await session.download(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                guard (200...299).contains(code) else {
+                    throw NSError(domain: "Downloader", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+                }
+                let size = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
+                guard size > 20_000 else {
+                    throw NSError(domain: "Downloader", code: 11, userInfo: [NSLocalizedDescriptionKey: "File tải về quá nhỏ (bị chặn tải trực tiếp)."])
+                }
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: tempURL, to: dest)
+                return dest
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    // MARK: - Faithful Video Title & Episode Range Translator (Auto-fills Studio Title & Episode!)
+    nonisolated static func translateVideoTitleForStudio(rawTitle: String, geminiAPIKey: String) async -> (title: String, episode: String) {
+        let cleaned = rawTitle
+            .replacingOccurrences(of: "_哔哩哔哩_bilibili", with: "")
+            .replacingOccurrences(of: "-哔哩哔哩", with: "")
+            .replacingOccurrences(of: " - 抖音", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return ("", "") }
+
+        // 1. Extract Episode range via regex (e.g. "1-22集", "第1-22集", "1~22集", "全22集", "EP1-22", "第5集")
+        var detectedEp = ""
+        let rangePatterns = [
+            #"(?:第|EP|ep|Tập|tập)?\s*(\d{1,4})\s*[-~—–到至]\s*(\d{1,4})\s*(?:集|话|期|合集)?"#,
+            #"全\s*(\d{1,4})\s*(?:集|话|期)"#,
+            #"(?:第|EP|ep)\s*(\d{1,4})\s*(?:集|话|期)?"#
+        ]
+        for (pIdx, pat) in rangePatterns.enumerated() {
+            if let rx = try? NSRegularExpression(pattern: pat),
+               let m = rx.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) {
+                if pIdx == 0 && m.numberOfRanges >= 3,
+                   let r1 = Range(m.range(at: 1), in: cleaned),
+                   let r2 = Range(m.range(at: 2), in: cleaned) {
+                    detectedEp = "\(cleaned[r1])-\(cleaned[r2])"
+                    break
+                } else if pIdx == 1 && m.numberOfRanges >= 2,
+                          let r1 = Range(m.range(at: 1), in: cleaned) {
+                    detectedEp = "1-\(cleaned[r1])"
+                    break
+                } else if pIdx == 2 && m.numberOfRanges >= 2,
+                          let r1 = Range(m.range(at: 1), in: cleaned) {
+                    detectedEp = String(cleaned[r1])
+                    break
+                }
+            }
+        }
+
+        // 2. If Gemini API Key is available, translate faithfully with Gemini (exact style: "效神之徒1-22集 原创合集作品" -> "Kẻ Bắt Chước Thần: Tuyển Tập Tác Phẩm Gốc", episode: "1-22")
+        if !geminiAPIKey.isEmpty {
+            let prompt = """
+            Dịch sát nghĩa, tự nhiên và chuẩn văn phong tiêu đề phim/truyện tiếng Việt cho tiêu đề video Trung Quốc sau.
+            Ví dụ mẫu:
+            - Đầu vào: "效神之徒1-22集 原创合集作品"
+            - Đầu ra JSON: {"episode": "1-22", "title": "Kẻ Bắt Chước Thần: Tuyển Tập Tác Phẩm Gốc"}
+
+            Quy tắc:
+            - "episode": chỉ ghi số tập hoặc khoảng tập (VD: "1-22", "1-96", "5"). Nếu tiêu đề không có số tập thì để "".
+            - "title": dịch SÁT NGHĨA, đầy đủ ý của tiêu đề gốc sang tiếng Việt cuốn hút (KHÔNG lặp lại chữ "Tập 1-22" trong "title" vì app đã có ô số tập riêng). Tên nhân vật/truyện phiên âm Hán-Việt chuẩn (VD: 汉北塔 -> Hàn Bối Tháp, 方源 -> Phương Nguyên, 白凝冰 -> Bạch Ngưng Băng).
+            - Trả về DUY NHẤT JSON: {"episode": "...", "title": "..."}
+
+            Tiêu đề gốc: "\(cleaned)"
+            """
+            let body: [String: Any] = [
+                "contents": [["parts": [["text": prompt]]]],
+                "generationConfig": [
+                    "responseMimeType": "application/json",
+                    "temperature": 0.15
+                ]
+            ]
+            for model in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+                guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(geminiAPIKey)") else { continue }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 15
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let cands = json["candidates"] as? [[String: Any]],
+                   let content = cands.first?["content"] as? [String: Any],
+                   let parts = content["parts"] as? [[String: Any]],
+                   let text = parts.first?["text"] as? String {
+                    let cleanJSON = text
+                        .replacingOccurrences(of: "```json", with: "")
+                        .replacingOccurrences(of: "```", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let d = cleanJSON.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        let t = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let ep = (obj["episode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if !t.isEmpty {
+                            return (t, ep.isEmpty ? detectedEp : ep)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Free Fallback: strip episode tag, translate via Google Translate zh-CN -> vi
+        var stripped = cleaned
+        for pat in rangePatterns {
+            stripped = stripped.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
+        }
+        stripped = stripped.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let toTranslate = stripped.isEmpty ? cleaned : stripped
+
+        if let enc = toTranslate.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t&q=\(enc)") {
+            if let (data, _) = try? await URLSession.shared.data(from: url),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let first = arr.first as? [Any] {
+                let vi = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !vi.isEmpty {
+                    return (vi, detectedEp)
+                }
+            }
+        }
+        return (cleaned, detectedEp)
     }
 
     private func loadDuration(_ url: URL) async -> Double {
@@ -1523,9 +1833,11 @@ struct DouyinBrowserView: View {
     private func mergeQueueAndSendToStudio() {
         guard !queue.isEmpty else { return }
         if queue.count == 1 {
-            let singleURL = queue[0].url
+            let item = queue[0]
             showQueueSheet = false
-            storage.pendingStudioVideoURL = singleURL
+            storage.pendingStudioTitle = item.title
+            storage.pendingStudioEpisode = item.episode
+            storage.pendingStudioVideoURL = item.url
             storage.selectedTab = 0
             return
         }
@@ -1534,15 +1846,20 @@ struct DouyinBrowserView: View {
         UIApplication.shared.isIdleTimerDisabled = true
         mergeProgressText = "Đang ghép \(queue.count) video theo đúng thứ tự..."
         let urlsToMerge = queue.map(\.url)
+        let mergedTitle = queue.first?.title ?? ""
+        let mergedEp = queue.first?.episode.isEmpty == false ? queue.first!.episode : "1-\(queue.count)"
 
         Task {
             do {
                 let mergedURL = try await Self.mergeVideosSequentially(urls: urlsToMerge)
                 await MainActor.run {
+                    FileStorageManager.shared.saveDownloadedMeta(fileName: mergedURL.lastPathComponent, title: mergedTitle, episode: mergedEp)
                     self.isMerging = false
                     UIApplication.shared.isIdleTimerDisabled = false
                     self.mergeProgressText = ""
                     self.showQueueSheet = false
+                    self.storage.pendingStudioTitle = mergedTitle
+                    self.storage.pendingStudioEpisode = mergedEp
                     self.storage.pendingStudioVideoURL = mergedURL
                     self.storage.selectedTab = 0
                     FileStorageManager.shared.refresh()

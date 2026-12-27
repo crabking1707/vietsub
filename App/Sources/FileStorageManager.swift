@@ -15,6 +15,25 @@ final class FileStorageManager: ObservableObject {
     @Published var tempCacheBytes: Int64 = 0
     @Published var selectedTab: Int = 0
     @Published var pendingStudioVideoURL: URL?
+    @Published var pendingStudioTitle: String?
+    @Published var pendingStudioEpisode: String?
+
+    private let metaMapKey = "downloadedVideoMetaMap_v1"
+
+    func saveDownloadedMeta(fileName: String, title: String, episode: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEp = episode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty || !cleanEp.isEmpty else { return }
+        var map = (UserDefaults.standard.dictionary(forKey: metaMapKey) as? [String: [String: String]]) ?? [:]
+        map[fileName] = ["title": cleanTitle, "episode": cleanEp]
+        UserDefaults.standard.set(map, forKey: metaMapKey)
+    }
+
+    func loadDownloadedMeta(fileName: String) -> (title: String, episode: String)? {
+        guard let map = UserDefaults.standard.dictionary(forKey: metaMapKey) as? [String: [String: String]],
+              let entry = map[fileName] else { return nil }
+        return (entry["title"] ?? "", entry["episode"] ?? "")
+    }
 
     let documentsURL: URL
     let completedFolderURL: URL
