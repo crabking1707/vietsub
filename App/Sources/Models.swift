@@ -101,10 +101,25 @@ enum ProcessingStage: String {
 }
 
 enum ThumbnailStyle: String, CaseIterable, Identifiable {
+    case tuTienRed = "Tu Tiên Đỏ Rực (Chữ Nghiêng Glow Đỏ)"
+    case mangaMultiGlow = "Manga Chia Khung (Glow Vàng-Tím-Đỏ)"
+    case aiAnimePro = "AI Vẽ Lại Siêu Nét (Gemini AI + Chữ Pro)"
     case crimsonPink = "Đỏ Hồng (Sinh Tồn / Kinh Dị)"
     case neonEmerald = "Xanh Ngọc (Huyền Ảo / Sơn Hải)"
     case goldenFlame = "Vàng Lửa (Hành Động / Tu Tiên)"
+
     var id: String { rawValue }
+
+    var shortName: String {
+        switch self {
+        case .tuTienRed: return "Tu Tiên Đỏ"
+        case .mangaMultiGlow: return "Manga Đa Sắc"
+        case .aiAnimePro: return "AI Vẽ Nét"
+        case .crimsonPink: return "Đỏ Hồng"
+        case .neonEmerald: return "Xanh Ngọc"
+        case .goldenFlame: return "Vàng Lửa"
+        }
+    }
 }
 
 enum ExportResolution: String, CaseIterable, Identifiable {
@@ -179,7 +194,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("youtubePrivacyStatus") var youtubePrivacyStatus: String = "public"
     @AppStorage("youtubeEpisode") var youtubeEpisode: String = "1-21"
     @AppStorage("youtubeSeriesTitle") var youtubeSeriesTitle: String = ""
-    @AppStorage("thumbnailStyle") var thumbnailStyle: String = ThumbnailStyle.crimsonPink.rawValue
+    @AppStorage("thumbnailStyle") var thumbnailStyle: String = ThumbnailStyle.tuTienRed.rawValue
 
     // TikTok Auto-Cut + Default Outro + Shared YouTube Title/Thumbnail + Public Auto-Publish
     @AppStorage("autoUploadTikTok") var autoUploadTikTok: Bool = true

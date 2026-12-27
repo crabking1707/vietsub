@@ -360,7 +360,8 @@ final class VideoProcessingEngine: ObservableObject {
                         styleRaw: ytThumbStyle,
                         outputURL: thumbPath,
                         frameOffsetSeed: thumbnailFrameSeed,
-                        customBackgroundImage: customThumbnailImage
+                        customBackgroundImage: customThumbnailImage,
+                        geminiAPIKey: geminiKey
                     )
                     sharedMeta = meta
                     sharedThumbURL = thumbURL
@@ -413,6 +414,7 @@ final class VideoProcessingEngine: ObservableObject {
                         let cutLabel = cutInfo.isFullVideo ? "FULL" : "cắt \(Self.formatClock(cutInfo.cutDuration))"
                         let titleForTT = sharedMeta?.title ?? baseName
                         lastSharedCaption = TikTokManager.buildSharedCaption(title: titleForTT)
+                        UIPasteboard.general.string = lastSharedCaption
 
                         if TikTokManager.shared.isSignedIn && !ttClientKey.isEmpty {
                             statusDetail = "Đang tự động đăng TikTok (\(cutLabel) + Outro, Công khai)..."

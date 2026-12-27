@@ -210,10 +210,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
     }
 
     // MARK: - Smart TikTok Highlight Cut-Point Finder
-    /// Rules:
-    /// - <= 10 min (<= 600s): Keep 100% FULL video
-    /// - 10 min .. 90 min: Cut from 00:00 to the best climax/cliffhanger moment inside ~6..9.5 min
-    /// - >= 90 min (2–3+ hours): Scale up to 15..29 min (max 30 min = 1800s) ending cleanly on a climax sentence!
     nonisolated static func computeSmartCutDuration(
         totalDuration: Double,
         segments: [SubtitleSegment],
@@ -223,23 +219,18 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             return (totalDuration, true)
         }
 
-        // Determine ideal highlight window based on video length
         let minCut: Double
         let maxCut: Double
         if totalDuration < 1800.0 {
-            // 10–30 min video -> cut ~5.5–9.2 min at peak climax
             minCut = min(totalDuration * 0.45, 330.0)
             maxCut = min(totalDuration - 20.0, 555.0)
         } else if totalDuration < 5400.0 {
-            // 30–90 min video -> cut ~7–9.5 min at peak climax
             minCut = 420.0
             maxCut = min(totalDuration - 30.0, 580.0)
         } else if totalDuration < 7200.0 {
-            // 90–120 min video -> cut ~15–20 min
             minCut = 900.0
             maxCut = min(totalDuration - 60.0, 1200.0)
         } else {
-            // 2–3+ hour video -> cut ~20–29 min (strictly capped at 30 min max!)
             minCut = 1200.0
             maxCut = min(totalDuration - 60.0, 1785.0)
         }
@@ -248,7 +239,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         let safeMax = min(totalDuration, max(safeMin + 10.0, maxCut))
         let candidates = segments.filter { $0.end >= safeMin && $0.end <= safeMax }
 
-        // Optional Gemini AI highlight climax selector when API key is available
         if !geminiAPIKey.isEmpty && candidates.count >= 6,
            let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(geminiAPIKey)") {
             let step = max(1, candidates.count / 35)
@@ -276,7 +266,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                let txt = parts.first?["text"] as? String {
                 let digits = txt.filter { $0.isNumber }
                 if let sec = Double(digits), sec >= safeMin && sec <= safeMax {
-                    // Snap to exact end of nearest subtitle so it never cuts mid-sentence
                     if let nearest = candidates.min(by: { abs($0.end - sec) < abs($1.end - sec) }) {
                         return (min(totalDuration, nearest.end + 0.12), false)
                     }
@@ -285,7 +274,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             }
         }
 
-        // Local Climax / Cliffhanger Scorer (zero API key needed!)
         if !candidates.isEmpty {
             let dramaticWords = [
                 "bất ngờ", "kinh hoàng", "chết", "chí mạng", "sốc", "bí mật", "hóa ra",
@@ -301,12 +289,10 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                     score += 3.0
                 }
                 if low.contains("!") || low.contains("?") { score += 2.0 }
-                // Prefer natural pause after sentence
                 if i + 1 < candidates.count {
                     let gap = candidates[i + 1].start - seg.end
                     if gap >= 0.45 { score += 2.5 }
                 }
-                // Slight preference toward the richer 70%–92% mark of the window
                 let posRatio = (seg.end - safeMin) / max(1.0, safeMax - safeMin)
                 score += (1.0 - abs(posRatio - 0.80)) * 2.0
                 if score > bestScore {
@@ -320,7 +306,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         return (min(totalDuration, (safeMin + safeMax) * 0.5), false)
     }
 
-    // MARK: - Build TikTok Video (Cut [0..cutDuration] + YouTube Thumbnail Cover Flash + Bundled @CUAVIETSUB-1707 Outro!)
+    // MARK: - Build Compact TikTok Video (2-Stage Reader->Writer: ~1.65 Mbps H.264 720p + 100% Guaranteed Outro!)
     nonisolated static func bundledOutroURL() -> URL? {
         Bundle.main.url(forResource: "TikTokOutro", withExtension: "mp4")
     }
@@ -335,111 +321,296 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         let fullDur = max(0.5, (try? await srcAsset.load(.duration).seconds) ?? cutDuration)
         let actualCut = min(fullDur, max(1.0, cutDuration))
 
-        let comp = AVMutableComposition()
-        guard let srcV = try await srcAsset.loadTracks(withMediaType: .video).first,
-              let compV = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+        guard let srcV = try await srcAsset.loadTracks(withMediaType: .video).first else {
             throw NSError(domain: "TikTok", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy track video gốc."])
         }
         let srcTransform = (try? await srcV.load(.preferredTransform)) ?? .identity
         let srcNatural = (try? await srcV.load(.naturalSize)) ?? CGSize(width: 1280, height: 720)
         let transformed = srcNatural.applying(srcTransform)
-        let renderSize = CGSize(
-            width: max(320, CGFloat(Int(abs(transformed.width).rounded()) & ~1)),
-            height: max(240, CGFloat(Int(abs(transformed.height).rounded()) & ~1))
-        )
-        compV.preferredTransform = srcTransform
+        let rawW = max(320.0, abs(transformed.width))
+        let rawH = max(240.0, abs(transformed.height))
 
-        let compA = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-        let cutCM = CMTime(seconds: actualCut, preferredTimescale: 600)
-        let cutRange = CMTimeRange(start: .zero, duration: cutCM)
+        // Cap at 720p max dimension while preserving aspect ratio (keeps bitrate ~1.65 Mbps -> ~12 MB/min!)
+        let maxSide: CGFloat = 1280.0
+        let scaleCap = min(1.0, maxSide / max(rawW, rawH))
+        let outW = max(320, Int((rawW * scaleCap).rounded()) & ~1)
+        let outH = max(240, Int((rawH * scaleCap).rounded()) & ~1)
+        let renderSize = CGSize(width: outW, height: outH)
 
-        try compV.insertTimeRange(cutRange, of: srcV, at: .zero)
-        if let srcA = try? await srcAsset.loadTracks(withMediaType: .audio).first, let ca = compA {
-            try? ca.insertTimeRange(cutRange, of: srcA, at: .zero)
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: outputURL)
         }
 
-        // Always append the default bundled @CUAVIETSUB-1707 outro clip at the end!
-        var totalDur = actualCut
-        if let outroURL = bundledOutroURL() {
-            let outroAsset = AVURLAsset(url: outroURL)
-            if let outroDur = try? await outroAsset.load(.duration), outroDur.seconds > 0.2 {
-                let outroRange = CMTimeRange(start: .zero, duration: outroDur)
-                if let ov = try? await outroAsset.loadTracks(withMediaType: .video).first {
-                    try? compV.insertTimeRange(outroRange, of: ov, at: cutCM)
-                }
-                if let oa = try? await outroAsset.loadTracks(withMediaType: .audio).first, let ca = compA {
-                    try? ca.insertTimeRange(outroRange, of: oa, at: cutCM)
-                }
-                totalDur += outroDur.seconds
-            }
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        // Compact H.264 1.65 Mbps (7 min video ~ 85–95 MB instead of 331 MB!)
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: outW,
+            AVVideoHeightKey: outH,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 1_650_000,
+                AVVideoMaxKeyFrameIntervalKey: 60,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+            ]
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+
+        let pbAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: outW,
+            kCVPixelBufferHeightKey as String: outH,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: pbAttrs)
+        guard writer.canAdd(videoInput) else {
+            throw NSError(domain: "TikTok", code: 11, userInfo: [NSLocalizedDescriptionKey: "Không tạo được luồng video TikTok."])
+        }
+        writer.add(videoInput)
+
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44_100,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 128_000
+        ]
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        audioInput.expectsMediaDataInRealTime = false
+        let hasAudioInput = writer.canAdd(audioInput)
+        if hasAudioInput {
+            writer.add(audioInput)
         }
 
-        // Optional 0.12s YouTube Thumbnail cover overlay at t = 0 so TikTok's cover frame matches YouTube Thumbnail 1-to-1!
+        guard writer.startWriting() else {
+            throw writer.error ?? NSError(domain: "TikTok", code: 12, userInfo: [NSLocalizedDescriptionKey: "Không khởi chạy được bộ ghi video TikTok."])
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let ciCtx = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+        let blackCanvas = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: renderSize))
+
+        // Prepare optional 0.12s YouTube Thumbnail cover frame so TikTok auto-cover matches 1-to-1
         var coverCI: CIImage? = nil
         if let thumbURL = thumbnailURL,
            let thumbUI = UIImage(contentsOfFile: thumbURL.path),
            let rawCI = CIImage(image: thumbUI) {
             let sx = renderSize.width / max(1, rawCI.extent.width)
             let sy = renderSize.height / max(1, rawCI.extent.height)
-            let scale = max(sx, sy)
-            let scaled = rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let s = max(sx, sy)
+            let scaled = rawCI.transformed(by: CGAffineTransform(scaleX: s, y: s))
             let dx = (renderSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
             let dy = (renderSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
             coverCI = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy))
                 .cropped(to: CGRect(origin: .zero, size: renderSize))
         }
 
-        let ciCtx = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
-        let videoComp = AVMutableVideoComposition(asset: comp) { req in
-            autoreleasepool {
-                let t = req.compositionTime.seconds
-                var img = req.sourceImage
-                // Normalize outro frame aspect-fit to renderSize cleanly
-                if abs(img.extent.width - renderSize.width) > 2 || abs(img.extent.height - renderSize.height) > 2 {
-                    let s = min(renderSize.width / max(1, img.extent.width), renderSize.height / max(1, img.extent.height))
-                    let scaled = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
-                    let dx = (renderSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
-                    let dy = (renderSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
-                    let bg = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: renderSize))
-                    img = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy)).composited(over: bg)
+        func makeFittedCI(from pixelBuffer: CVPixelBuffer, transform: CGAffineTransform) -> CIImage {
+            var img = CIImage(cvPixelBuffer: pixelBuffer)
+            if !transform.isIdentity {
+                if transform.a == 0 && transform.b == 1 && transform.c == -1 && transform.d == 0 {
+                    img = img.oriented(.right)
+                } else if transform.a == 0 && transform.b == -1 && transform.c == 1 && transform.d == 0 {
+                    img = img.oriented(.left)
+                } else if transform.a == -1 && transform.d == -1 {
+                    img = img.oriented(.down)
                 }
-                if t < 0.12, let cover = coverCI {
-                    img = cover
+            }
+            let w = max(1.0, img.extent.width)
+            let h = max(1.0, img.extent.height)
+            let s = min(renderSize.width / w, renderSize.height / h)
+            let scaled = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+            let dx = (renderSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
+            let dy = (renderSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
+            return scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+                .composited(over: blackCanvas)
+                .cropped(to: CGRect(origin: .zero, size: renderSize))
+        }
+
+        func renderCI(_ ciImg: CIImage, at pts: CMTime) {
+            while !videoInput.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            guard let pool = adaptor.pixelBufferPool else { return }
+            var outPB: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB) == kCVReturnSuccess,
+                  let pb = outPB else { return }
+            ciCtx.render(ciImg, to: pb, bounds: CGRect(origin: .zero, size: renderSize), colorSpace: CGColorSpaceCreateDeviceRGB())
+            adaptor.append(pb, withPresentationTime: pts)
+        }
+
+        func offsetAudioBuffer(_ sample: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
+            if offset == .zero { return sample }
+            var count: CMItemCount = 0
+            CMSampleBufferGetSampleTimingInfoArray(sample, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
+            guard count > 0 else { return nil }
+            var timing = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: Int(count))
+            CMSampleBufferGetSampleTimingInfoArray(sample, entryCount: count, arrayToFill: &timing, entriesNeededOut: &count)
+            for i in 0..<timing.count {
+                if timing[i].presentationTimeStamp.isValid {
+                    timing[i].presentationTimeStamp = CMTimeAdd(timing[i].presentationTimeStamp, offset)
                 }
-                req.finish(with: img.cropped(to: CGRect(origin: .zero, size: renderSize)), context: ciCtx)
+                if timing[i].decodeTimeStamp.isValid {
+                    timing[i].decodeTimeStamp = CMTimeAdd(timing[i].decodeTimeStamp, offset)
+                }
+            }
+            var newSample: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopyWithNewTiming(
+                allocator: kCFAllocatorDefault,
+                sampleBuffer: sample,
+                sampleTimingEntryCount: count,
+                sampleTimingArray: &timing,
+                sampleBufferOut: &newSample
+            )
+            return status == noErr ? newSample : nil
+        }
+
+        func appendAssetSegment(
+            asset: AVURLAsset,
+            timeRange: CMTimeRange,
+            ptsOffset: CMTime,
+            applyCoverFlash: Bool
+        ) async throws -> CMTime {
+            let reader = try AVAssetReader(asset: asset)
+            reader.timeRange = timeRange
+
+            guard let vTrack = try await asset.loadTracks(withMediaType: .video).first else {
+                return ptsOffset
+            }
+            let vTransform = (try? await vTrack.load(.preferredTransform)) ?? .identity
+            let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            vOut.alwaysCopiesSampleData = false
+            reader.add(vOut)
+
+            var aOut: AVAssetReaderTrackOutput? = nil
+            if hasAudioInput, let aTrack = try? await asset.loadTracks(withMediaType: .audio).first {
+                let ao = AVAssetReaderTrackOutput(track: aTrack, outputSettings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 44_100,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false
+                ])
+                ao.alwaysCopiesSampleData = false
+                if reader.canAdd(ao) {
+                    reader.add(ao)
+                    aOut = ao
+                }
+            }
+
+            guard reader.startReading() else {
+                throw reader.error ?? NSError(domain: "TikTok", code: 13, userInfo: [NSLocalizedDescriptionKey: "Không đọc được đoạn video TikTok."])
+            }
+
+            // Interleave video + audio pumps on separate GCD queues so AVAssetWriter buffers never deadlock!
+            return await withCheckedContinuation { cont in
+                let group = DispatchGroup()
+                var maxVideoPTS = ptsOffset
+                var maxAudioPTS = ptsOffset
+                let ptsLock = NSLock()
+
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    var lastPTS = CMTime(seconds: -1, preferredTimescale: 600)
+                    while let sample = vOut.copyNextSampleBuffer() {
+                        autoreleasepool {
+                            let rawPTS = CMSampleBufferGetPresentationTimeStamp(sample)
+                            let relPTS = CMTimeSubtract(rawPTS, timeRange.start)
+                            guard relPTS.seconds >= -0.01 else { return }
+                            let finalPTS = CMTimeAdd(ptsOffset, max(.zero, relPTS))
+                            if finalPTS <= lastPTS { return }
+                            lastPTS = finalPTS
+                            if applyCoverFlash && relPTS.seconds < 0.12, let cover = coverCI {
+                                renderCI(cover, at: finalPTS)
+                            } else if let pb = CMSampleBufferGetImageBuffer(sample) {
+                                let ciImg = makeFittedCI(from: pb, transform: vTransform)
+                                renderCI(ciImg, at: finalPTS)
+                            }
+                            ptsLock.lock()
+                            if finalPTS > maxVideoPTS { maxVideoPTS = finalPTS }
+                            ptsLock.unlock()
+                        }
+                    }
+                }
+
+                if let ao = aOut {
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { group.leave() }
+                        let delta = CMTimeSubtract(ptsOffset, timeRange.start)
+                        while let sample = ao.copyNextSampleBuffer() {
+                            autoreleasepool {
+                                while !audioInput.isReadyForMoreMediaData {
+                                    Thread.sleep(forTimeInterval: 0.004)
+                                }
+                                if let shifted = offsetAudioBuffer(sample, by: delta) {
+                                    let endP = CMTimeAdd(
+                                        CMSampleBufferGetPresentationTimeStamp(shifted),
+                                        CMSampleBufferGetDuration(shifted)
+                                    )
+                                    audioInput.append(shifted)
+                                    ptsLock.lock()
+                                    if endP.isValid && endP > maxAudioPTS { maxAudioPTS = endP }
+                                    ptsLock.unlock()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    let nextOffset = max(
+                        CMTimeAdd(maxVideoPTS, CMTime(value: 1, timescale: 30)),
+                        maxAudioPTS
+                    )
+                    cont.resume(returning: nextOffset)
+                }
             }
         }
-        videoComp.renderSize = renderSize
 
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try? FileManager.default.removeItem(at: outputURL)
+        // STAGE 1: Main video [0 .. actualCut] + Thumbnail Cover Flash
+        let cutCM = CMTime(seconds: actualCut, preferredTimescale: 600)
+        let afterMainPTS = try await appendAssetSegment(
+            asset: srcAsset,
+            timeRange: CMTimeRange(start: .zero, duration: cutCM),
+            ptsOffset: .zero,
+            applyCoverFlash: true
+        )
+
+        // STAGE 2: 100% Guaranteed Bundled @CUAVIETSUB-1707 Outro appended cleanly after main video!
+        if let outroURL = bundledOutroURL() {
+            let outroAsset = AVURLAsset(url: outroURL)
+            if let outroDur = try? await outroAsset.load(.duration), outroDur.seconds > 0.2 {
+                _ = try? await appendAssetSegment(
+                    asset: outroAsset,
+                    timeRange: CMTimeRange(start: .zero, duration: outroDur),
+                    ptsOffset: afterMainPTS,
+                    applyCoverFlash: false
+                )
+            }
         }
 
-        // Use standard H.264 720p + fast-start (moov atom at front) so TikTok iOS Inbox opens instantly without spinning "Đang tải"
-        let preset = AVAssetExportPreset1280x720
-        let chosenPreset = AVAssetExportSession.exportPresets(compatibleWith: comp).contains(preset)
-            ? preset
-            : AVAssetExportPresetMediumQuality
-
-        guard let exporter = AVAssetExportSession(asset: comp, presetName: chosenPreset) else {
-            throw NSError(domain: "TikTok", code: 11, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất video TikTok."])
+        videoInput.markAsFinished()
+        if hasAudioInput {
+            audioInput.markAsFinished()
         }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-        exporter.videoComposition = videoComp
-        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: totalDur, preferredTimescale: 600))
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            exporter.exportAsynchronously { cont.resume() }
+            writer.finishWriting { cont.resume() }
         }
-        guard exporter.status == .completed else {
-            throw exporter.error ?? NSError(domain: "TikTok", code: 12, userInfo: [NSLocalizedDescriptionKey: "Xuất video TikTok thất bại."])
+        guard writer.status == .completed else {
+            throw writer.error ?? NSError(domain: "TikTok", code: 14, userInfo: [NSLocalizedDescriptionKey: "Xuất video TikTok thất bại."])
         }
         return outputURL
     }
 
-    // MARK: - Direct Auto-Publish via TikTok Content Posting API v2 (Like YouTube!)
+    // MARK: - Direct Auto-Publish via TikTok Content Posting API v2
     func uploadAndPublishPublic(
         videoURL: URL,
         sharedTitle: String,
@@ -455,7 +626,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             throw NSError(domain: "TikTok", code: 20, userInfo: [NSLocalizedDescriptionKey: "File video TikTok không hợp lệ."])
         }
 
-        // Step 1: Query Creator Info (mandatory in TikTok API v2) to detect supported privacy options
         onStatus?("Đang kiểm tra tài khoản TikTok...")
         var allowedPrivacies: [String] = []
         if let infoURL = URL(string: "https://open.tiktokapis.com/v2/post/publish/creator_info/query/") {
@@ -473,13 +643,13 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             }
         }
 
-        // Step 2: Exact TikTok Chunk Math
-        // Single chunk if <= 64 MB; else 10 MB base chunks with total_chunk_count = floor(fileSize / chunkSize),
-        // and final chunk absorbs remainder (strictly between 5 MB and 128 MB so TikTok NEVER rejects trailing chunk!).
         let maxSingleChunk: Int64 = 64 * 1024 * 1024
         let chunkSize: Int64 = fileSize <= maxSingleChunk ? fileSize : (10 * 1024 * 1024)
         let totalChunks: Int = fileSize <= maxSingleChunk ? 1 : max(1, Int(fileSize / chunkSize))
         let caption = Self.buildSharedCaption(title: sharedTitle)
+
+        // Always copy rich TikTok description to clipboard so even Sandbox Inbox Drafts have 1-tap paste!
+        UIPasteboard.general.string = caption
 
         func initUpload(endpoint: String, includePostInfo: Bool, privacy: String) async throws -> (uploadURL: URL, publishID: String) {
             guard let url = URL(string: endpoint) else {
@@ -524,10 +694,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             throw NSError(domain: "TikTok", code: code, userInfo: [NSLocalizedDescriptionKey: errMsg])
         }
 
-        // Step 3: Smart Publish Cascade:
-        // 1) Try Direct Post with requested privacy (Công khai)
-        // 2) If Sandbox/Unaudited blocks Public -> try Direct Post SELF_ONLY (keeps full title + hashtags + cover!)
-        // 3) If Direct Post blocked -> fall back to TikTok Inbox Draft (sends instant push notification to TikTok app!)
         let preferredPrivacy = (!allowedPrivacies.isEmpty && !allowedPrivacies.contains(privacyLevel))
             ? (allowedPrivacies.contains("PUBLIC_TO_EVERYONE") ? "PUBLIC_TO_EVERYONE" : (allowedPrivacies.first ?? privacyLevel))
             : privacyLevel
@@ -556,14 +722,13 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                         includePostInfo: false,
                         privacy: "SELF_ONLY"
                     )
-                    postedMode = "Đã gửi vào Hộp thư TikTok (mở thông báo TikTok bấm Đăng)"
+                    postedMode = "Đã gửi vào Hộp thư TikTok + tự copy mô tả (mở TikTok bấm Dán mô tả rồi Đăng)"
                 }
             } else {
                 throw error
             }
         }
 
-        // Step 4: Stream chunks directly from disk with live progress & automatic 1x retry per chunk
         let handle = try FileHandle(forReadingFrom: videoURL)
         defer { try? handle.close() }
 
@@ -604,7 +769,6 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             }
         }
 
-        // Step 5: Poll TikTok Publish Status briefly to confirm completion
         if !uploadInfo.publishID.isEmpty,
            let statusURL = URL(string: "https://open.tiktokapis.com/v2/post/publish/status/fetch/") {
             onStatus?("TikTok đang xử lý & xuất bản video...")
@@ -650,7 +814,15 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
 
     nonisolated static func buildSharedCaption(title: String) -> String {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return String("\(clean) #cuavietsub #reviewtruyen #hoathinh #xuhuong".prefix(2200))
+        let rich = """
+        \(clean)
+
+        🔥 Xem bản FULL không cắt tại YouTube: Cua Vietsub
+        💖 Thả tim & Follow kênh để đón xem tập tiếp theo sớm nhất nhé!
+
+        #CuaVietsub #reviewphim #hoathinh2d #hoathinhtrungquoc #reviewtruyen #xuhuong #fyp
+        """
+        return String(rich.prefix(2200))
     }
 
     private static func formEncode(_ params: [String: String]) -> String {

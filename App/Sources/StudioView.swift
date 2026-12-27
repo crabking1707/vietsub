@@ -24,6 +24,7 @@ struct StudioView: View {
     @State private var showPlayer = false
     @State private var showShare = false
     @State private var showTikTokShare = false
+    @State private var copiedTikTokCaption: Bool = false
     @State private var showMusicSheet = false
     @State private var showAudioImporter = false
 
@@ -185,9 +186,9 @@ struct StudioView: View {
                                     .foregroundColor(.secondary)
                                 Spacer()
                                 Picker("Kiểu ảnh bìa", selection: $settings.thumbnailStyle) {
-                                    Text("Đỏ Hồng").tag(ThumbnailStyle.crimsonPink.rawValue)
-                                    Text("Xanh Ngọc").tag(ThumbnailStyle.neonEmerald.rawValue)
-                                    Text("Vàng Lửa").tag(ThumbnailStyle.goldenFlame.rawValue)
+                                    ForEach(ThumbnailStyle.allCases) { st in
+                                        Text(st.shortName).tag(st.rawValue)
+                                    }
                                 }
                                 .pickerStyle(.menu)
                                 .font(.caption.weight(.semibold))
@@ -450,19 +451,39 @@ struct StudioView: View {
                                 }
                             }
                             if engine.lastTikTokOutputURL != nil {
-                                Button {
-                                    if !engine.lastSharedCaption.isEmpty {
-                                        UIPasteboard.general.string = engine.lastSharedCaption
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if !engine.lastSharedCaption.isEmpty {
+                                            UIPasteboard.general.string = engine.lastSharedCaption
+                                        }
+                                        showTikTokShare = true
+                                    } label: {
+                                        Label("Đăng TikTok (Outro)", systemImage: "music.note.tv.fill")
+                                            .font(.subheadline.weight(.bold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 10)
+                                            .background(Color.pink.opacity(0.22))
+                                            .foregroundColor(.pink)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12))
                                     }
-                                    showTikTokShare = true
-                                } label: {
-                                    Label("Đăng TikTok (đã ghép Outro + copy tiêu đề)", systemImage: "music.note.tv.fill")
-                                        .font(.subheadline.weight(.bold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(Color.pink.opacity(0.22))
-                                        .foregroundColor(.pink)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                                    Button {
+                                        if !engine.lastSharedCaption.isEmpty {
+                                            UIPasteboard.general.string = engine.lastSharedCaption
+                                            copiedTikTokCaption = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                                copiedTikTokCaption = false
+                                            }
+                                        }
+                                    } label: {
+                                        Label(copiedTikTokCaption ? "Đã copy!" : "Copy mô tả", systemImage: copiedTikTokCaption ? "checkmark" : "doc.on.doc")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 10)
+                                            .background(copiedTikTokCaption ? Color.green.opacity(0.24) : Color.cyan.opacity(0.20))
+                                            .foregroundColor(copiedTikTokCaption ? .green : .cyan)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    }
                                 }
                             }
                         }
@@ -535,15 +556,32 @@ struct StudioView: View {
                             }
                         }
 
-                        // Switch Thumbnail Color Style Live
-                        Picker("Màu chữ bìa", selection: $settings.thumbnailStyle) {
-                            Text("Đỏ Hồng").tag(ThumbnailStyle.crimsonPink.rawValue)
-                            Text("Xanh Ngọc").tag(ThumbnailStyle.neonEmerald.rawValue)
-                            Text("Vàng Lửa").tag(ThumbnailStyle.goldenFlame.rawValue)
-                        }
-                        .pickerStyle(.segmented)
-                        .onChange(of: settings.thumbnailStyle) { _ in
-                            generateLiveThumbnailPreview(openSheet: false)
+                        // Switch Among All 6 Pro / AI Thumbnail Styles Live
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(ThumbnailStyle.allCases) { st in
+                                    let active = (settings.thumbnailStyle == st.rawValue)
+                                    Button {
+                                        settings.thumbnailStyle = st.rawValue
+                                        generateLiveThumbnailPreview(openSheet: false)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if st == .aiAnimePro {
+                                                Image(systemName: "sparkles")
+                                                    .font(.caption2)
+                                            }
+                                            Text(st.shortName)
+                                                .font(.caption.weight(.bold))
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(active ? Color.pink : Color(UIColor.tertiarySystemBackground))
+                                        .foregroundColor(active ? .white : .primary)
+                                        .clipShape(Capsule())
+                                    }
+                                    .disabled(isGeneratingPreviewThumb)
+                                }
+                            }
                         }
 
                         // Change Scene / Pick Photo from iPhone Buttons
@@ -844,7 +882,8 @@ struct StudioView: View {
                 styleRaw: style,
                 outputURL: outURL,
                 frameOffsetSeed: seed,
-                customBackgroundImage: customBg
+                customBackgroundImage: customBg,
+                geminiAPIKey: settings.geminiAPIKey
             )
             let img = thumbURL.flatMap { UIImage(contentsOfFile: $0.path) }
             try? FileManager.default.removeItem(at: outURL)
