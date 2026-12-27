@@ -24,6 +24,8 @@ struct StudioView: View {
     @State private var showPlayer = false
     @State private var showShare = false
     @State private var showTikTokShare = false
+    @State private var showMusicSheet = false
+    @State private var showAudioImporter = false
 
     var body: some View {
         NavigationView {
@@ -241,6 +243,87 @@ struct StudioView: View {
                         .padding(12)
                         .background(Color(UIColor.secondarySystemBackground))
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        // Background Music Embed Card (Multi-Track Ordered + Auto-Loop + Volume Slider)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "music.note.list")
+                                    .foregroundColor(.pink)
+                                Text("Nhúng Nhạc Nền")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.secondary)
+
+                                if settings.enableCustomMusic && !settings.selectedMusicTracks.isEmpty {
+                                    Text("\(settings.selectedMusicTracks.count) bài • \(Int(settings.customMusicVolume * 100))%")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.pink.opacity(0.18))
+                                        .foregroundColor(.pink)
+                                        .clipShape(Capsule())
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    showMusicSheet = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "plus.circle.fill")
+                                        Text(settings.selectedMusicTracks.isEmpty ? "Chọn nhạc" : "Đổi nhạc")
+                                    }
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.pink.opacity(0.18))
+                                    .foregroundColor(.pink)
+                                    .clipShape(Capsule())
+                                }
+
+                                Toggle("", isOn: $settings.enableCustomMusic)
+                                    .labelsHidden()
+                                    .tint(.pink)
+                                    .onChange(of: settings.enableCustomMusic) { isOn in
+                                        if isOn && settings.selectedMusicTracks.isEmpty {
+                                            settings.selectedMusicTracks = BackgroundMusicTrack.bundledPresets
+                                        }
+                                    }
+                            }
+
+                            if settings.enableCustomMusic {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "speaker.fill")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                        Slider(value: $settings.customMusicVolume, in: 0.0...1.0, step: 0.02)
+                                            .tint(.pink)
+                                        Image(systemName: "speaker.wave.3.fill")
+                                            .font(.caption2)
+                                            .foregroundColor(.pink)
+                                        Text("\(Int(settings.customMusicVolume * 100))%")
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .frame(width: 38, alignment: .trailing)
+                                    }
+
+                                    let tracks = settings.selectedMusicTracks
+                                    if tracks.isEmpty {
+                                        Text("Chưa chọn bài nhạc nào — bấm 'Chọn nhạc' để thêm.")
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                    } else {
+                                        let summary = tracks.enumerated().map { "\($0.offset + 1). \($0.element.title)" }.joined(separator: "  →  ")
+                                        Text("Thứ tự phát (tự lặp khi hết): \(summary)")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(Color(UIColor.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
 
                     // Main Action OR Live Progress Card
@@ -422,6 +505,9 @@ struct StudioView: View {
             }
             .sheet(isPresented: $showDownloadedPicker) {
                 downloadedVideoPickerSheet
+            }
+            .sheet(isPresented: $showMusicSheet) {
+                musicPlaylistSheet
             }
             .sheet(isPresented: $showThumbPreview) {
                 NavigationView {
@@ -770,6 +856,158 @@ struct StudioView: View {
                         self.showThumbPreview = true
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Multi-Track Background Music Picker & Order Sheet
+    private var musicPlaylistSheet: some View {
+        NavigationView {
+            List {
+                Section(header: Text("Âm lượng nhạc nền")) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "speaker.fill").foregroundColor(.secondary)
+                        Slider(value: $settings.customMusicVolume, in: 0.0...1.0, step: 0.02)
+                            .tint(.pink)
+                        Text("\(Int(settings.customMusicVolume * 100))%")
+                            .font(.subheadline.monospacedDigit().weight(.bold))
+                            .foregroundColor(.pink)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                    Text("Khuyên dùng 15%–25% để nhạc nền cuốn mà không át giọng lồng tiếng. Tự động lặp lại danh sách nếu video dài hơn nhạc.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Section(header: Text("Nhạc Remix có sẵn (bấm để thêm/bỏ)")) {
+                    ForEach(BackgroundMusicTrack.bundledPresets) { preset in
+                        let isSelected = settings.selectedMusicTracks.contains(where: { $0.id == preset.id })
+                        Button {
+                            var list = settings.selectedMusicTracks
+                            if let idx = list.firstIndex(where: { $0.id == preset.id }) {
+                                list.remove(at: idx)
+                            } else {
+                                list.append(preset)
+                                settings.enableCustomMusic = true
+                            }
+                            settings.selectedMusicTracks = list
+                        } label: {
+                            HStack {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
+                                    .foregroundColor(isSelected ? .pink : .secondary)
+                                Text(preset.title)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                if let pos = settings.selectedMusicTracks.firstIndex(where: { $0.id == preset.id }) {
+                                    Text("#\(pos + 1)")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.pink.opacity(0.18))
+                                        .foregroundColor(.pink)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        showAudioImporter = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "folder.badge.plus")
+                                .foregroundColor(.cyan)
+                            Text("Thêm nhạc từ Tệp (.mp3, .m4a, .wav)...")
+                                .fontWeight(.semibold)
+                                .foregroundColor(.cyan)
+                        }
+                    }
+                }
+
+                Section(
+                    header: Text("Thứ tự phát nhạc (\(settings.selectedMusicTracks.count) bài)"),
+                    footer: Text("Nhạc phát nối tiếp từ bài #1 → bài cuối rồi tự lặp lại từ #1 cho đến hết video. Dung lượng video xuất ra giữ nguyên gọn nhẹ.")
+                ) {
+                    let tracks = settings.selectedMusicTracks
+                    if tracks.isEmpty {
+                        Text("Chưa có bài nào. Chọn nhạc có sẵn ở trên hoặc thêm từ Tệp.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, item in
+                            HStack(spacing: 8) {
+                                Text("\(idx + 1)")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 22, height: 22)
+                                    .background(Color.pink.opacity(0.2))
+                                    .foregroundColor(.pink)
+                                    .clipShape(Circle())
+
+                                Text(item.title)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+
+                                Spacer()
+
+                                if idx > 0 {
+                                    Button {
+                                        var list = settings.selectedMusicTracks
+                                        list.swapAt(idx, idx - 1)
+                                        settings.selectedMusicTracks = list
+                                    } label: {
+                                        Image(systemName: "arrow.up.circle.fill")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                if idx < tracks.count - 1 {
+                                    Button {
+                                        var list = settings.selectedMusicTracks
+                                        list.swapAt(idx, idx + 1)
+                                        settings.selectedMusicTracks = list
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                Button {
+                                    var list = settings.selectedMusicTracks
+                                    list.remove(at: idx)
+                                    settings.selectedMusicTracks = list
+                                    if list.isEmpty { settings.enableCustomMusic = false }
+                                } label: {
+                                    Image(systemName: "trash.circle.fill")
+                                        .foregroundColor(.red.opacity(0.85))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Nhúng Nhạc Nền")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Xong") { showMusicSheet = false }
+                        .fontWeight(.bold)
+                }
+            }
+            .sheet(isPresented: $showAudioImporter) {
+                AudioDocumentPicker(
+                    onPick: { newTracks in
+                        var list = settings.selectedMusicTracks
+                        list.append(contentsOf: newTracks)
+                        settings.selectedMusicTracks = list
+                        settings.enableCustomMusic = true
+                    },
+                    onError: { msg in
+                        engine.errorMessage = msg
+                    }
+                )
             }
         }
     }

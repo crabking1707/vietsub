@@ -134,6 +134,8 @@ final class VideoProcessingEngine: ObservableObject {
         let ttClientKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let ttPrivacy = settings.tiktokPrivacyLevel
+        let customMusicURLs = settings.resolvedCustomMusicURLs()
+        let customMusicVolume = Float(settings.customMusicVolume)
 
         currentTask = Task {
             // Clean any stale job_* temp folders from prior runs before allocating new space
@@ -290,7 +292,10 @@ final class VideoProcessingEngine: ObservableObject {
                         blurTopRatio: blurTopRatio,
                         blurHeightRatio: blurHeightRatio,
                         useFullHD: useFullHD,
-                        slowDownVideoToMatchVoice: slowDownVideo
+                        slowDownVideoToMatchVoice: slowDownVideo,
+                        customMusicURLs: customMusicURLs,
+                        customMusicVolume: customMusicVolume,
+                        musicGlobalOffset: globalOutputCursor
                     ) { frac in
                         Task { @MainActor in
                             self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
@@ -1042,8 +1047,50 @@ final class VideoProcessingEngine: ObservableObject {
             .replacingOccurrences(of: "？", with: "?")
             .replacingOccurrences(of: "：", with: ": ")
 
-        // Fix common stiff CN->VN literal translations in donghua/review stories
+        // Fix common stiff CN->VN literal translations & robotic pronouns into natural Vietnamese
         let fixes: [(String, String)] = [
+            // Natural family / royal / relatable pronouns & forms of address
+            ("người cha già", "lão cha"),
+            ("Người cha già", "Lão cha"),
+            ("ông bố già", "lão cha"),
+            ("Ông bố già", "Lão cha"),
+            ("cha già của", "lão cha của"),
+            ("Cha già của", "Lão cha của"),
+            ("cha già", "lão cha"),
+            ("Cha già", "Lão cha"),
+            ("mẹ hoàng hậu", "mẫu hậu"),
+            ("Mẹ hoàng hậu", "Mẫu hậu"),
+            ("hoàng hậu mẹ", "mẫu hậu"),
+            ("Hoàng hậu mẹ", "Mẫu hậu"),
+            ("mẹ nữ hoàng", "mẫu hậu"),
+            ("cha hoàng đế", "phụ hoàng"),
+            ("Cha hoàng đế", "Phụ hoàng"),
+            ("hoàng đế cha", "phụ hoàng"),
+            ("Hoàng đế cha", "Phụ hoàng"),
+            ("cha của tôi", "cha tôi"),
+            ("Cha của tôi", "Cha tôi"),
+            ("mẹ của tôi", "mẹ tôi"),
+            ("Mẹ của tôi", "Mẹ tôi"),
+            ("bà của tôi", "bà tôi"),
+            ("Bà của tôi", "Bà tôi"),
+            ("ông của tôi", "ông tôi"),
+            ("Ông của tôi", "Ông tôi"),
+            ("cha của cậu", "lão cha cậu"),
+            ("anh trai lớn", "đại ca"),
+            ("Anh trai lớn", "Đại ca"),
+            ("em gái nhỏ", "tiểu muội"),
+            ("Em gái nhỏ", "Tiểu muội"),
+            ("bạn đang làm cái gì vậy", "cậu đang làm cái gì vậy"),
+            ("Bạn đang làm cái gì vậy", "Cậu đang làm cái gì vậy"),
+            ("bạn đang làm gì vậy", "cậu đang làm gì vậy"),
+            ("Bạn đang làm gì vậy", "Cậu đang làm gì vậy"),
+            ("bạn nói gì vậy", "cậu nói gì vậy"),
+            ("Bạn nói gì vậy", "Cậu nói gì vậy"),
+            ("bạn muốn làm gì", "cậu muốn làm gì"),
+            ("Bạn muốn làm gì", "Cậu muốn làm gì"),
+            ("bạn nghĩ bạn là ai", "ngươi tưởng mình là ai"),
+            ("Bạn nghĩ bạn là ai", "Ngươi tưởng mình là ai"),
+            // Donghua / system / review storytelling idioms
             ("vật chủ", "ký chủ"),
             ("Vật chủ", "Ký chủ"),
             ("chủ nhà", "ký chủ"),
@@ -1056,6 +1103,8 @@ final class VideoProcessingEngine: ObservableObject {
             ("hệ thống nhắc nhở", "hệ thống thông báo"),
             ("Hệ thống nhắc nhở", "Hệ thống thông báo"),
             ("nâng cấp thành công", "đột phá thành công"),
+            ("quá mạnh mẽ rồi", "quá bá đạo rồi"),
+            ("không có cách nào cả", "hết cách rồi"),
             ("không thể tin nổi được", "không thể tin nổi"),
             ("tôi đã nói rồi mà", "ta đã bảo rồi mà"),
             (" .", "."), (" ,", ","), (" !", "!"), (" ?", "?"), (" :", ":")
@@ -1198,7 +1247,11 @@ final class VideoProcessingEngine: ObservableObject {
         let prompt = """
         Bạn là biên dịch viên chuyên dịch hoạt hình 2D / review truyện Trung Quốc (kênh Cua Vietsub).
         Hãy dịch mảng JSON gồm ĐÚNG \(lines.count) câu sau sang tiếng Việt:
-        - Văn phong kể chuyện tự nhiên, cuốn hút, súc tích, kịch tính — tuyệt đối KHÔNG dịch cứng kiểu Google Dịch.
+        - Văn phong kể chuyện tự nhiên, gần gũi với khán giả Việt, cuốn hút, súc tích, kịch tính — tuyệt đối KHÔNG dịch cứng kiểu Google Dịch.
+        - Xưng hô và đại từ nhân xưng phải linh hoạt, gần gũi, đúng vai vế theo ngữ cảnh Việt Nam:
+          + Gia đình / hoàng tộc: dùng "lão cha", "cha", "mẹ", "mẫu hậu", "phụ hoàng", "ông", "bà", "chú", "cô", "anh", "chị", "em" (tránh dịch cứng kiểu "bố già", "mẹ hoàng hậu").
+          + Bạn bè / đồng lứa / lời kể review: dùng "cậu", "mình", "tớ", "hắn", "gã", "cô ta", "anh chàng", "nhỏ đó", "mày - tao" (khi thân thiết hoặc khịa/cãi nhau) thay vì lặp đi lặp lại khô khan "bạn / tôi / anh ấy / cô ấy".
+          + Bối cảnh cổ trang / tu tiên / hệ thống: dùng "ta - ngươi", "huynh - đệ", "tỷ - muội", "tiền bối - vãn bối", "sư phụ", "ký chủ", "tiểu tử", "lão quái", giữ mạch xưng hô nhất quán với 3 câu ngữ cảnh trước đó.
         - Tự sửa lỗi nhận diện chữ (OCR) dựa trên ngữ cảnh nếu câu gốc bị thiếu nét hoặc sai 1-2 ký tự.
         - Dùng đúng thuật ngữ truyện/hoạt hình Việt (Ký chủ, Hệ thống, Đột phá, Phản diện, Tuyệt kỹ, Hắc hóa, Linh khí...).
         - Câu gọn gàng để lồng tiếng đọc mượt, khớp nhịp; KHÔNG để sót chữ Trung Quốc; KHÔNG thêm số thứ tự hay giải thích.
@@ -1590,6 +1643,9 @@ final class VideoProcessingEngine: ObservableObject {
         blurHeightRatio: Double,
         useFullHD: Bool,
         slowDownVideoToMatchVoice: Bool,
+        customMusicURLs: [URL] = [],
+        customMusicVolume: Float = 0.0,
+        musicGlobalOffset: Double = 0.0,
         onProgress: @escaping (Double) -> Void
     ) async throws -> (mappedSegments: [SubtitleSegment], outputDuration: Double) {
         let composition = AVMutableComposition()
@@ -1794,6 +1850,66 @@ final class VideoProcessingEngine: ObservableObject {
             dubParam.setVolume(1.0, at: .zero)
             dubParam.audioTimePitchAlgorithm = .timeDomain
             audioMixParams.append(dubParam)
+        }
+
+        // Custom Background Music Playlist: plays tracks in selected order and loops seamlessly across the full video
+        if !customMusicURLs.isEmpty && customMusicVolume > 0.005 && finalChunkDuration > 0.1 {
+            var loadedTracks: [(track: AVAssetTrack, duration: Double)] = []
+            for mURL in customMusicURLs {
+                let mAsset = AVURLAsset(url: mURL)
+                if let mTrack = try? await mAsset.loadTracks(withMediaType: .audio).first,
+                   let mDurCM = try? await mAsset.load(.duration) {
+                    let mDur = CMTimeGetSeconds(mDurCM)
+                    if mDur.isFinite && mDur > 0.25 {
+                        loadedTracks.append((mTrack, mDur))
+                    }
+                }
+            }
+            let totalPlaylistDur = loadedTracks.reduce(0.0) { $0 + $1.duration }
+            if !loadedTracks.isEmpty && totalPlaylistDur > 0.25,
+               let customMusicTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                var posInPlaylist = musicGlobalOffset.truncatingRemainder(dividingBy: totalPlaylistDur)
+                if posInPlaylist < 0 { posInPlaylist += totalPlaylistDur }
+                var insertCursor = 0.0
+                var remaining = finalChunkDuration
+                var safetyGuard = 0
+
+                while remaining > 0.03 && safetyGuard < 2000 {
+                    safetyGuard += 1
+                    var acc = 0.0
+                    var pickedIdx = 0
+                    var trackOffset = 0.0
+                    for (idx, item) in loadedTracks.enumerated() {
+                        if posInPlaylist < acc + item.duration - 0.01 {
+                            pickedIdx = idx
+                            trackOffset = max(0.0, posInPlaylist - acc)
+                            break
+                        }
+                        acc += item.duration
+                    }
+                    let chosen = loadedTracks[pickedIdx]
+                    let avail = max(0.0, chosen.duration - trackOffset)
+                    if avail <= 0.02 {
+                        posInPlaylist = (acc + chosen.duration).truncatingRemainder(dividingBy: totalPlaylistDur)
+                        continue
+                    }
+                    let take = min(remaining, avail)
+                    let srcRange = CMTimeRange(
+                        start: CMTime(seconds: trackOffset, preferredTimescale: 600),
+                        duration: CMTime(seconds: take, preferredTimescale: 600)
+                    )
+                    let atTime = CMTime(seconds: insertCursor, preferredTimescale: 600)
+                    try? customMusicTrack.insertTimeRange(srcRange, of: chosen.track, at: atTime)
+
+                    insertCursor += take
+                    remaining -= take
+                    posInPlaylist = (posInPlaylist + take).truncatingRemainder(dividingBy: totalPlaylistDur)
+                }
+
+                let musicParam = AVMutableAudioMixInputParameters(track: customMusicTrack)
+                musicParam.setVolume(min(1.0, max(0.0, customMusicVolume)), at: .zero)
+                audioMixParams.append(musicParam)
+            }
         }
 
         let audioMix = AVMutableAudioMix()

@@ -188,3 +188,74 @@ struct ImagePhotoPicker: UIViewControllerRepresentable {
         }
     }
 }
+
+
+struct AudioDocumentPicker: UIViewControllerRepresentable {
+    var onPick: ([BackgroundMusicTrack]) -> Void
+    var onError: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([BackgroundMusicTrack]) -> Void
+        let onError: (String) -> Void
+
+        init(onPick: @escaping ([BackgroundMusicTrack]) -> Void, onError: @escaping (String) -> Void) {
+            self.onPick = onPick
+            self.onError = onError
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !urls.isEmpty else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fm = FileManager.default
+                let musicDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    .appendingPathComponent("NhacNen", isDirectory: true)
+                try? fm.createDirectory(at: musicDir, withIntermediateDirectories: true)
+
+                var added: [BackgroundMusicTrack] = []
+                for picked in urls {
+                    let accessed = picked.startAccessingSecurityScopedResource()
+                    defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+
+                    let ext = picked.pathExtension.isEmpty ? "m4a" : picked.pathExtension
+                    let rawTitle = picked.deletingPathExtension().lastPathComponent
+                    let safeName = "user_\(UUID().uuidString.prefix(6))_\(rawTitle).\(ext)"
+                    let dest = musicDir.appendingPathComponent(safeName)
+                    do {
+                        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                        try fm.copyItem(at: picked, to: dest)
+                        added.append(BackgroundMusicTrack(
+                            id: UUID().uuidString,
+                            title: rawTitle,
+                            fileName: safeName,
+                            isBundled: false
+                        ))
+                    } catch {
+                        DispatchQueue.main.async {
+                            self.onError("Không thể thêm nhạc \(rawTitle): \(error.localizedDescription)")
+                        }
+                    }
+                }
+                if !added.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onPick(added)
+                    }
+                }
+            }
+        }
+    }
+}

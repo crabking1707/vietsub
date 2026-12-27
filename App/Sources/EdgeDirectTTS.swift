@@ -3,6 +3,7 @@ import CryptoKit
 import AVFoundation
 
 /// Zero-Colab, 100% on-iPhone Vietnamese Review Voice Engine:
+/// 0) TikTok / CapCut TTS (BV074_streaming = Cô Gái Hoạt Ngôn, BV075_streaming = Thanh Niên Tự Tin)
 /// 1) Microsoft Edge Neural TTS (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural) directly via WebSocket
 /// 2) Automatic fallback: Google Translate TTS MP3 (free, zero API key, always online)
 /// 3) Automatic offline fallback: Serialized iOS AVSpeechSynthesizer -> 16-bit PCM WAV
@@ -46,14 +47,40 @@ enum EdgeDirectTTS {
 
         let ratePct = computeRatePercent(text: trimmed, slotDuration: slotDuration, naturalVoiceSpeed: naturalVoiceSpeed)
 
+        // Layer 0: TikTok / CapCut Native Voices (Cô Gái Hoạt Ngôn = BV074_streaming, Thanh Niên Tự Tin = BV075_streaming)
+        var effectiveEdgeVoice = neuralVoice
+        var effectivePitchHz = pitchHz
+        var effectiveRatePct = ratePct
+
+        if neuralVoice.hasPrefix("tiktok:") {
+            let ttVoice = String(neuralVoice.dropFirst("tiktok:".count))
+            for attempt in 1...2 {
+                if await synthesizeViaTikTokTTS(text: trimmed, outputURL: mp3URL, voice: ttVoice) {
+                    return mp3URL.lastPathComponent
+                }
+                if attempt == 1 {
+                    try? await Task.sleep(nanoseconds: 260_000_000)
+                }
+            }
+            // Seamless fallback to closest lively Edge Neural voice if TikTok TTS proxy is busy
+            if ttVoice == "BV074_streaming" {
+                effectiveEdgeVoice = "vi-VN-HoaiMyNeural"
+                effectivePitchHz = max(pitchHz, 6)
+                effectiveRatePct = min(65, max(ratePct, 16))
+            } else {
+                effectiveEdgeVoice = "vi-VN-NamMinhNeural"
+                effectivePitchHz = max(pitchHz, 2)
+            }
+        }
+
         // Layer 1: Direct Microsoft Edge Neural TTS (Nam Minh / Hoai My) with 1 quick retry for 100% consistent voice!
         for attempt in 1...2 {
             if await synthesizeViaEdgeWebSocket(
                 text: trimmed,
                 outputURL: mp3URL,
-                voice: neuralVoice,
-                ratePercent: ratePct,
-                pitchHz: pitchHz
+                voice: effectiveEdgeVoice,
+                ratePercent: effectiveRatePct,
+                pitchHz: effectivePitchHz
             ) {
                 return mp3URL.lastPathComponent
             }
@@ -203,17 +230,85 @@ enum EdgeDirectTTS {
         }
     }
 
-    /// Quick connectivity test for SettingsView
-    static func testDirectConnection(voice: String) async -> (Bool, String) {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cua_tts_test_\(UUID().uuidString.prefix(6)).mp3")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        if await synthesizeViaEdgeWebSocket(text: "Xin chào, mình là Cua Vietsub.", outputURL: tmp, voice: voice, ratePercent: 10, pitchHz: 0) {
-            return (true, "✅ Giọng Review Neural trực tiếp trên iPhone hoạt động 100% (không cần Colab)!")
+    // MARK: - Layer 0: TikTok / CapCut TTS (BV074_streaming = Cô Gái Hoạt Ngôn, BV075_streaming = Thanh Niên Tự Tin)
+    static func synthesizeViaTikTokTTS(
+        text: String,
+        outputURL: URL,
+        voice: String = "BV074_streaming"
+    ) async -> Bool {
+        let chunks = splitTextForTTS(text, maxChars: 210)
+        guard !chunks.isEmpty else { return false }
+
+        let endpoints = [
+            "https://tiktok-tts.weilnet.workers.dev/api/generation",
+            "https://gesserit.co/api/tiktok-tts"
+        ]
+
+        var combinedMP3 = Data()
+        for chunk in chunks {
+            var chunkAudio: Data? = nil
+            for ep in endpoints {
+                guard let url = URL(string: ep) else { continue }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 12
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                let payload: [String: Any] = ["text": chunk, "voice": voice]
+                req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+                if let (data, resp) = try? await sharedSession.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let b64 = (json["data"] as? String) ?? (json["base64"] as? String)
+                    if let b64 = b64, !b64.isEmpty,
+                       let mp3 = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                       mp3.count > 400 {
+                        chunkAudio = mp3
+                        break
+                    }
+                }
+            }
+            guard let okData = chunkAudio else { return false }
+            combinedMP3.append(okData)
         }
-        if await synthesizeViaGoogleTTS(text: "Xin chào, mình là Cua Vietsub.", outputURL: tmp) {
-            return (true, "✅ Đang dùng giọng dự phòng Google TTS trực tiếp (không cần Colab)!")
+
+        guard combinedMP3.count > 400 else { return false }
+        do {
+            try combinedMP3.write(to: outputURL, options: .atomic)
+            return true
+        } catch {
+            return false
         }
-        return (false, "⚠️ Không kết nối được mạng — app sẽ tự dùng giọng iPhone Offline.")
+    }
+
+    /// Quick connectivity test + live sample audio for SettingsView
+    static func testDirectConnection(voice: String, pitchHz: Int = 0) async -> (Bool, String, URL?) {
+        let sample = "Xin chào, mình là Cua Vietsub. Hôm nay cùng cậu xem lão cha bá đạo này ra tay nhé!"
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cua_tts_preview.mp3")
+        try? FileManager.default.removeItem(at: tmp)
+
+        if voice.hasPrefix("tiktok:") {
+            let ttVoice = String(voice.dropFirst("tiktok:".count))
+            if await synthesizeViaTikTokTTS(text: sample, outputURL: tmp, voice: ttVoice) {
+                let label = ttVoice == "BV074_streaming" ? "Cô Gái Hoạt Ngôn" : "Thanh Niên Tự Tin"
+                return (true, "✅ Giọng \(label) (CapCut/TikTok) hoạt động 100%! Đang phát nghe thử...", tmp)
+            }
+            let fbVoice = ttVoice == "BV074_streaming" ? "vi-VN-HoaiMyNeural" : "vi-VN-NamMinhNeural"
+            let fbPitch = ttVoice == "BV074_streaming" ? max(pitchHz, 6) : max(pitchHz, 2)
+            if await synthesizeViaEdgeWebSocket(text: sample, outputURL: tmp, voice: fbVoice, ratePercent: 16, pitchHz: fbPitch) {
+                return (true, "⚠️ Server giọng TikTok đang bận — tự chuyển mượt sang giọng Nữ Hoạt Ngôn Neural (Hoài My +6Hz)!", tmp)
+            }
+        } else {
+            if await synthesizeViaEdgeWebSocket(text: sample, outputURL: tmp, voice: voice, ratePercent: 10, pitchHz: pitchHz) {
+                return (true, "✅ Giọng Review Neural trực tiếp trên iPhone hoạt động 100%! Đang phát nghe thử...", tmp)
+            }
+        }
+        if await synthesizeViaGoogleTTS(text: sample, outputURL: tmp) {
+            return (true, "✅ Đang dùng giọng dự phòng Google TTS trực tiếp (không cần Colab)!", tmp)
+        }
+        return (false, "⚠️ Không kết nối được mạng — app sẽ tự dùng giọng iPhone Offline.", nil)
     }
 
     private static func makeSecMsGec() -> String {

@@ -113,6 +113,41 @@ enum ExportResolution: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+
+struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
+    let id: String
+    var title: String
+    var fileName: String
+    var isBundled: Bool
+
+    var resolvedURL: URL? {
+        if isBundled {
+            let base = (fileName as NSString).deletingPathExtension
+            let ext = (fileName as NSString).pathExtension
+            return Bundle.main.url(forResource: base, withExtension: ext.isEmpty ? "m4a" : ext)
+        }
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("NhacNen", isDirectory: true)
+        let url = dir.appendingPathComponent(fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static let bundledPresets: [BackgroundMusicTrack] = [
+        BackgroundMusicTrack(
+            id: "bundled_vu_ai",
+            title: "Vũ Ái Remix — Châu Kiệt Luân",
+            fileName: "BGM_VuAi_Remix.m4a",
+            isBundled: true
+        ),
+        BackgroundMusicTrack(
+            id: "bundled_bien_hoa",
+            title: "Biển Hoa Remix — Châu Kiệt Luân",
+            fileName: "BGM_BienHoa_Remix.m4a",
+            isBundled: true
+        )
+    ]
+}
+
 final class AppSettings: ObservableObject {
     @AppStorage("watermarkText") var watermarkText: String = "Cua vietsub"
     @AppStorage("showWatermark") var showWatermark: Bool = true
@@ -152,4 +187,31 @@ final class AppSettings: ObservableObject {
     @AppStorage("tiktokClientSecret") var tiktokClientSecret: String = ""
     @AppStorage("tiktokRedirectURI") var tiktokRedirectURI: String = "https://crabking1707.github.io/vietsub/tiktok-callback.html"
     @AppStorage("tiktokPrivacyLevel") var tiktokPrivacyLevel: String = "PUBLIC_TO_EVERYONE"
+
+    // Custom Background Music Playlist (ordered + auto-loop across full video)
+    @AppStorage("enableCustomMusic") var enableCustomMusic: Bool = false
+    @AppStorage("customMusicVolume") var customMusicVolume: Double = 0.20
+    @AppStorage("customMusicPlaylistJSON") var customMusicPlaylistJSON: String = ""
+
+    var selectedMusicTracks: [BackgroundMusicTrack] {
+        get {
+            guard !customMusicPlaylistJSON.isEmpty,
+                  let data = customMusicPlaylistJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([BackgroundMusicTrack].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let str = String(data: data, encoding: .utf8) {
+                customMusicPlaylistJSON = str
+            }
+        }
+    }
+
+    func resolvedCustomMusicURLs() -> [URL] {
+        guard enableCustomMusic else { return [] }
+        return selectedMusicTracks.compactMap { $0.resolvedURL }
+    }
 }

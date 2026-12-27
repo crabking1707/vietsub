@@ -415,17 +415,18 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             try? FileManager.default.removeItem(at: outputURL)
         }
 
-        let preset = AVAssetExportPresetHEVC1920x1080
+        // Use standard H.264 720p + fast-start (moov atom at front) so TikTok iOS Inbox opens instantly without spinning "Đang tải"
+        let preset = AVAssetExportPreset1280x720
         let chosenPreset = AVAssetExportSession.exportPresets(compatibleWith: comp).contains(preset)
             ? preset
-            : AVAssetExportPreset1280x720
+            : AVAssetExportPresetMediumQuality
 
         guard let exporter = AVAssetExportSession(asset: comp, presetName: chosenPreset) else {
             throw NSError(domain: "TikTok", code: 11, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất video TikTok."])
         }
         exporter.outputURL = outputURL
         exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = false
+        exporter.shouldOptimizeForNetworkUse = true
         exporter.videoComposition = videoComp
         exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: totalDur, preferredTimescale: 600))
 

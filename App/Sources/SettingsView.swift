@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var serverCheckStatus: String = ""
     @State private var serverCheckSuccess: Bool = false
     @State private var isCheckingServer: Bool = false
+    @State private var previewPlayer: AVAudioPlayer? = nil
     @State private var geminiKeyDraft: String = ""
     @State private var showGeminiKey: Bool = false
     @State private var isVerifyingGeminiKey: Bool = false
@@ -25,7 +26,7 @@ struct SettingsView: View {
             Form {
                 Section(
                     header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện (Vanh Vietsub)"),
-                    footer: Text("Mặc định dùng Giọng Review Neural Trực Tiếp trên iPhone (Nam Minh / Hoài My — chuẩn Vanh Vietsub, tự chạy ngay trong app KHÔNG CẦN mở Colab hay trình duyệt).")
+                    footer: Text("Hỗ trợ trực tiếp giọng Cô Gái Hoạt Ngôn (CapCut/TikTok), Thanh Niên Tự Tin và Nam Minh / Hoài My Neural ngay trên iPhone — KHÔNG CẦN Colab. Nếu server TikTok bận, app tự chuyển mượt sang Hoài My Neural +6Hz.")
                 ) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Nguồn giọng lồng tiếng")
@@ -44,8 +45,10 @@ struct SettingsView: View {
                             Text("Chọn giọng Review Truyện (Trực tiếp trên iPhone)")
                                 .font(.subheadline)
                             Picker("Giọng Review", selection: $settings.reviewNeuralVoice) {
+                                Text("Cô Gái Hoạt Ngôn — Nữ CapCut/TikTok (Hot)").tag("tiktok:BV074_streaming")
+                                Text("Thanh Niên Tự Tin — Nam CapCut/TikTok").tag("tiktok:BV075_streaming")
                                 Text("Nam Minh — Nam trầm ấm (Giống Vanh Vietsub)").tag("vi-VN-NamMinhNeural")
-                                Text("Hoài My — Nữ truyền cảm").tag("vi-VN-HoaiMyNeural")
+                                Text("Hoài My — Nữ truyền cảm (Edge Neural)").tag("vi-VN-HoaiMyNeural")
                             }
                             .labelsHidden()
                             .pickerStyle(.menu)
@@ -62,7 +65,7 @@ struct SettingsView: View {
                                 } else {
                                     Image(systemName: "waveform.circle.fill")
                                 }
-                                Text(isCheckingServer ? "Đang kiểm tra giọng trực tiếp..." : "Kiểm tra giọng Review trực tiếp")
+                                Text(isCheckingServer ? "Đang tạo giọng nghe thử..." : "Nghe thử & Kiểm tra giọng trực tiếp")
                             }
                             .foregroundColor(.cyan)
                         }
@@ -567,13 +570,23 @@ struct SettingsView: View {
     private func testDirectEdgeVoice() {
         isCheckingServer = true
         serverCheckStatus = ""
+        previewPlayer?.stop()
         let voice = settings.reviewNeuralVoice
+        let pitch = settings.reviewPitchHz
         Task {
-            let (ok, msg) = await EdgeDirectTTS.testDirectConnection(voice: voice)
+            let (ok, msg, audioURL) = await EdgeDirectTTS.testDirectConnection(voice: voice, pitchHz: pitch)
             await MainActor.run {
                 self.isCheckingServer = false
                 self.serverCheckSuccess = ok
                 self.serverCheckStatus = msg
+                if let url = audioURL {
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    if let player = try? AVAudioPlayer(contentsOf: url) {
+                        self.previewPlayer = player
+                        player.play()
+                    }
+                }
             }
         }
     }
