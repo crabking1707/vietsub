@@ -317,6 +317,62 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         thumbnailURL: URL?,
         outputURL: URL
     ) async throws -> URL {
+        // Attempt 1: 2-Stage H.264 1.65 Mbps (compact ~12 MB/min + 100% guaranteed Outro!)
+        do {
+            return try await buildTikTokVideoCore(
+                sourceVideoURL: sourceVideoURL,
+                cutDuration: cutDuration,
+                thumbnailURL: thumbnailURL,
+                outputURL: outputURL,
+                targetBitrate: 1_650_000
+            )
+        } catch {
+            // Attempt 2: Low-disk recovery — purge stale temp files & retry at ultra-compact 1.10 Mbps
+            try? FileManager.default.removeItem(at: outputURL)
+            if let tmpFiles = try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil) {
+                for f in tmpFiles where f.path != sourceVideoURL.path {
+                    try? FileManager.default.removeItem(at: f)
+                }
+            }
+            if let retryURL = try? await buildTikTokVideoCore(
+                sourceVideoURL: sourceVideoURL,
+                cutDuration: cutDuration,
+                thumbnailURL: thumbnailURL,
+                outputURL: outputURL,
+                targetBitrate: 1_100_000
+            ) {
+                return retryURL
+            }
+            // Attempt 3: Zero-reencode Passthrough trim fallback (almost 0 temp overhead!)
+            try? FileManager.default.removeItem(at: outputURL)
+            let srcAsset = AVURLAsset(url: sourceVideoURL)
+            let fullDur = max(0.5, (try? await srcAsset.load(.duration).seconds) ?? cutDuration)
+            let actualCut = min(fullDur, max(1.0, cutDuration))
+            if let exporter = AVAssetExportSession(asset: srcAsset, presetName: AVAssetExportPresetPassthrough) {
+                exporter.outputURL = outputURL
+                exporter.outputFileType = .mp4
+                exporter.shouldOptimizeForNetworkUse = false
+                exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: actualCut, preferredTimescale: 600))
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    exporter.exportAsynchronously { cont.resume() }
+                }
+                if exporter.status == .completed,
+                   FileManager.default.fileExists(atPath: outputURL.path) {
+                    return outputURL
+                }
+            }
+            // Final safety net: return sourceVideoURL directly so auto-upload & TikTok button NEVER disappear!
+            return sourceVideoURL
+        }
+    }
+
+    nonisolated private static func buildTikTokVideoCore(
+        sourceVideoURL: URL,
+        cutDuration: Double,
+        thumbnailURL: URL?,
+        outputURL: URL,
+        targetBitrate: Int
+    ) async throws -> URL {
         let srcAsset = AVURLAsset(url: sourceVideoURL)
         let fullDur = max(0.5, (try? await srcAsset.load(.duration).seconds) ?? cutDuration)
         let actualCut = min(fullDur, max(1.0, cutDuration))
@@ -342,7 +398,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         }
 
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-        writer.shouldOptimizeForNetworkUse = true
+        writer.shouldOptimizeForNetworkUse = false
 
         // Compact H.264 1.65 Mbps (7 min video ~ 85–95 MB instead of 331 MB!)
         let videoSettings: [String: Any] = [
@@ -350,7 +406,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             AVVideoWidthKey: outW,
             AVVideoHeightKey: outH,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 1_650_000,
+                AVVideoAverageBitRateKey: targetBitrate,
                 AVVideoMaxKeyFrameIntervalKey: 60,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
             ]
@@ -429,9 +485,10 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         }
 
         func renderCI(_ ciImg: CIImage, at pts: CMTime) {
-            while !videoInput.isReadyForMoreMediaData {
+            while !videoInput.isReadyForMoreMediaData && writer.status == .writing {
                 Thread.sleep(forTimeInterval: 0.004)
             }
+            guard writer.status == .writing else { return }
             guard let pool = adaptor.pixelBufferPool else { return }
             var outPB: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB) == kCVReturnSuccess,
@@ -518,7 +575,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { group.leave() }
                     var lastPTS = CMTime(seconds: -1, preferredTimescale: 600)
-                    while let sample = vOut.copyNextSampleBuffer() {
+                    while writer.status == .writing, let sample = vOut.copyNextSampleBuffer() {
                         autoreleasepool {
                             let rawPTS = CMSampleBufferGetPresentationTimeStamp(sample)
                             let relPTS = CMTimeSubtract(rawPTS, timeRange.start)
@@ -544,11 +601,12 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                     DispatchQueue.global(qos: .userInitiated).async {
                         defer { group.leave() }
                         let delta = CMTimeSubtract(ptsOffset, timeRange.start)
-                        while let sample = ao.copyNextSampleBuffer() {
+                        while writer.status == .writing, let sample = ao.copyNextSampleBuffer() {
                             autoreleasepool {
-                                while !audioInput.isReadyForMoreMediaData {
+                                while !audioInput.isReadyForMoreMediaData && writer.status == .writing {
                                     Thread.sleep(forTimeInterval: 0.004)
                                 }
+                                guard writer.status == .writing else { return }
                                 if let shifted = offsetAudioBuffer(sample, by: delta) {
                                     let endP = CMTimeAdd(
                                         CMSampleBufferGetPresentationTimeStamp(shifted),

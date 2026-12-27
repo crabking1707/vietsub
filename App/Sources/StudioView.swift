@@ -452,41 +452,61 @@ struct StudioView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                 }
                             }
-                            if engine.lastTikTokOutputURL != nil {
-                                HStack(spacing: 8) {
-                                    Button {
-                                        if !engine.lastSharedCaption.isEmpty {
-                                            UIPasteboard.general.string = engine.lastSharedCaption
-                                        }
-                                        showTikTokShare = true
-                                    } label: {
-                                        Label("Đăng TikTok (Outro)", systemImage: "music.note.tv.fill")
-                                            .font(.subheadline.weight(.bold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 10)
-                                            .background(Color.pink.opacity(0.22))
-                                            .foregroundColor(.pink)
-                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            HStack(spacing: 8) {
+                                Button {
+                                    if !engine.lastSharedCaption.isEmpty {
+                                        UIPasteboard.general.string = engine.lastSharedCaption
                                     }
-
-                                    Button {
-                                        if !engine.lastSharedCaption.isEmpty {
-                                            UIPasteboard.general.string = engine.lastSharedCaption
-                                            copiedTikTokCaption = true
-                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
-                                                copiedTikTokCaption = false
-                                            }
-                                        }
-                                    } label: {
-                                        Label(copiedTikTokCaption ? "Đã copy!" : "Copy mô tả", systemImage: copiedTikTokCaption ? "checkmark" : "doc.on.doc")
-                                            .font(.caption.weight(.bold))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 10)
-                                            .background(copiedTikTokCaption ? Color.green.opacity(0.24) : Color.cyan.opacity(0.20))
-                                            .foregroundColor(copiedTikTokCaption ? .green : .cyan)
-                                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                                    }
+                                    showTikTokShare = true
+                                } label: {
+                                    Label("Đăng TikTok (Outro)", systemImage: "music.note.tv.fill")
+                                        .font(.subheadline.weight(.bold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(Color.pink.opacity(0.22))
+                                        .foregroundColor(.pink)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
                                 }
+
+                                Button {
+                                    if !engine.lastSharedCaption.isEmpty {
+                                        UIPasteboard.general.string = engine.lastSharedCaption
+                                        copiedTikTokCaption = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                            copiedTikTokCaption = false
+                                        }
+                                    }
+                                } label: {
+                                    Label(copiedTikTokCaption ? "Đã copy!" : "Copy mô tả", systemImage: copiedTikTokCaption ? "checkmark" : "doc.on.doc")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 10)
+                                        .background(copiedTikTokCaption ? Color.green.opacity(0.24) : Color.cyan.opacity(0.20))
+                                        .foregroundColor(copiedTikTokCaption ? .green : .cyan)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
+
+                            if TikTokManager.shared.isSignedIn {
+                                Button {
+                                    engine.retryTikTokAutoUpload(settings: settings)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if engine.isRetryingTikTokUpload {
+                                            ProgressView().tint(.white)
+                                        } else {
+                                            Image(systemName: "paperplane.fill")
+                                        }
+                                        Text(engine.isRetryingTikTokUpload ? "Đang tự gửi lên TikTok..." : "Tự động gửi lên TikTok ngay")
+                                            .font(.caption.weight(.bold))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(Color.pink)
+                                    .foregroundColor(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                                }
+                                .disabled(engine.isRetryingTikTokUpload)
                             }
                         }
                         .padding(14)
@@ -721,7 +741,7 @@ struct StudioView: View {
                 }
             }
             .sheet(isPresented: $showTikTokShare) {
-                if let ttURL = engine.lastTikTokOutputURL {
+                if let ttURL = engine.lastTikTokOutputURL ?? engine.lastOutputURL {
                     ShareSheet(items: [ttURL])
                 }
             }

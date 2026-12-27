@@ -13,7 +13,7 @@ struct ContentView: View {
 
             DouyinBrowserView()
                 .tabItem {
-                    Label("Douyin", systemImage: "play.tv.fill")
+                    Label("Douyin • Bili", systemImage: "play.tv.fill")
                 }
                 .tag(1)
 

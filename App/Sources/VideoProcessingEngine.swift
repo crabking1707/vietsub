@@ -9,6 +9,48 @@ private final class AtomicCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
+    @Published var isRetryingTikTokUpload: Bool = false
+
+    func retryTikTokAutoUpload(settings: AppSettings) {
+        guard let targetURL = lastTikTokOutputURL ?? lastOutputURL else { return }
+        let ttClientKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TikTokManager.defaultClientKey
+            : settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttPrivacy = settings.tiktokPrivacyLevel
+        let titleForTT = lastSharedCaption.components(separatedBy: "\n").first ?? "Cua Vietsub"
+
+        isRetryingTikTokUpload = true
+        statusDetail = "Đang gửi video lên TikTok..."
+        UIPasteboard.general.string = lastSharedCaption
+
+        Task {
+            do {
+                let mode = try await TikTokManager.shared.uploadAndPublishPublic(
+                    videoURL: targetURL,
+                    sharedTitle: titleForTT,
+                    privacyLevel: ttPrivacy,
+                    clientKey: ttClientKey,
+                    clientSecret: ttClientSecret,
+                    onStatus: { liveMsg in
+                        Task { @MainActor in
+                            self.statusDetail = liveMsg
+                        }
+                    }
+                )
+                await MainActor.run {
+                    self.isRetryingTikTokUpload = false
+                    self.statusDetail = "✅ TikTok: \(mode) (đã copy sẵn mô tả!)"
+                }
+            } catch {
+                await MainActor.run {
+                    self.isRetryingTikTokUpload = false
+                    self.statusDetail = "⚠️ Lỗi gửi TikTok: \(error.localizedDescription) — bấm Đăng TikTok (Outro) để đăng thủ công."
+                }
+            }
+        }
+    }
+
     func cancel() {
         lock.lock()
         cancelled = true
@@ -391,6 +433,13 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
 
+                // Free all intermediate chunks/TTS temp files before TikTok export so iPhone storage never hits "Ổ đĩa đầy"
+                if let tempItems = try? FileManager.default.contentsOfDirectory(at: FileStorageManager.shared.tempFolderURL, includingPropertiesForKeys: nil) {
+                    for f in tempItems where f.path != finalVideoURL.path && f.path != inputURL.path {
+                        try? FileManager.default.removeItem(at: f)
+                    }
+                }
+
                 if autoTikTok {
                     stage = .publishingTikTok
                     let finalDur = max(globalOutputCursor, totalDuration)
@@ -443,7 +492,11 @@ final class VideoProcessingEngine: ObservableObject {
                             statusParts.append("TikTok đã xuất (\(cutLabel) + Outro + copy tiêu đề) → bấm Đăng TikTok")
                         }
                     } catch {
-                        statusParts.append("Lỗi ghép TikTok: \(error.localizedDescription)")
+                        lastTikTokOutputURL = finalVideoURL
+                        let titleForTT = sharedMeta?.title ?? baseName
+                        lastSharedCaption = TikTokManager.buildSharedCaption(title: titleForTT)
+                        UIPasteboard.general.string = lastSharedCaption
+                        statusParts.append("Lỗi ghép Outro TikTok (\(error.localizedDescription)) — đã dùng video chính để đăng TikTok")
                     }
                 }
 
@@ -982,7 +1035,7 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    // MARK: - TURBO STAGE 2: Context-Aware Pro Translation + Storytelling Polish
+    // MARK: - TURBO STAGE 2: Max-Quality Context-Aware Translation + Hán-Việt Character Glossary
     nonisolated private static func translateSegmentsTurbo(
         _ segments: [SubtitleSegment],
         sourceLang: String,
@@ -992,12 +1045,33 @@ final class VideoProcessingEngine: ObservableObject {
         guard !segments.isEmpty else { return [] }
         var output = segments
 
-        let batchSize = geminiAPIKey.isEmpty ? 20 : 30
-        let batches: [(startIdx: Int, contextBefore: [String], lines: [String])] = stride(from: 0, to: segments.count, by: batchSize).map { lo in
+        let fullRawScript = segments.map(\.sourceText).joined(separator: " ")
+        let isGuZhenRenContext = fullRawScript.contains("白凝冰")
+            || fullRawScript.contains("白色冰")
+            || fullRawScript.contains("方源")
+            || fullRawScript.contains("蛊")
+            || fullRawScript.contains("古月")
+            || fullRawScript.contains("春秋蝉")
+
+        // Pass 0: Extract Unified Story Context & Hán-Việt Character Name Glossary across entire video (1 fast Gemini call!)
+        let storyGlossary: String
+        if !geminiAPIKey.isEmpty {
+            storyGlossary = await Self.extractStoryGlossaryWithGemini(
+                allLines: segments.map(\.sourceText),
+                apiKey: geminiAPIKey
+            )
+        } else {
+            storyGlossary = ""
+        }
+
+        let batchSize = geminiAPIKey.isEmpty ? 20 : 28
+        let batches: [(startIdx: Int, contextBefore: [String], contextAfter: [String], lines: [String])] = stride(from: 0, to: segments.count, by: batchSize).map { lo in
             let hi = min(segments.count, lo + batchSize)
-            let ctxStart = max(0, lo - 3)
-            let ctx = lo > 0 ? segments[ctxStart..<lo].map(\.sourceText) : []
-            return (lo, ctx, segments[lo..<hi].map(\.sourceText))
+            let ctxStart = max(0, lo - 5)
+            let ctxBefore = lo > 0 ? segments[ctxStart..<lo].map(\.sourceText) : []
+            let ctxAfterEnd = min(segments.count, hi + 2)
+            let ctxAfter = hi < ctxAfterEnd ? segments[hi..<ctxAfterEnd].map(\.sourceText) : []
+            return (lo, ctxBefore, ctxAfter, segments[lo..<hi].map(\.sourceText))
         }
 
         var completedBatches = 0
@@ -1009,9 +1083,17 @@ final class VideoProcessingEngine: ObservableObject {
                 nextB += 1
                 group.addTask {
                     let res = geminiAPIKey.isEmpty
-                        ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang)
-                        : await Self.translateBatchWithGemini(lines: b.lines, contextBefore: b.contextBefore, apiKey: geminiAPIKey, sourceLang: sourceLang)
-                    return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0) })
+                        ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRenContext)
+                        : await Self.translateBatchWithGemini(
+                            lines: b.lines,
+                            contextBefore: b.contextBefore,
+                            contextAfter: b.contextAfter,
+                            storyGlossary: storyGlossary,
+                            apiKey: geminiAPIKey,
+                            sourceLang: sourceLang,
+                            isGuZhenRen: isGuZhenRenContext
+                        )
+                    return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0, isGuZhenRen: isGuZhenRenContext) })
                 }
             }
             for await (startIdx, translated) in group {
@@ -1025,9 +1107,17 @@ final class VideoProcessingEngine: ObservableObject {
                     nextB += 1
                     group.addTask {
                         let res = geminiAPIKey.isEmpty
-                            ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang)
-                            : await Self.translateBatchWithGemini(lines: b.lines, contextBefore: b.contextBefore, apiKey: geminiAPIKey, sourceLang: sourceLang)
-                        return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0) })
+                            ? await Self.translateBatchFree(lines: b.lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRenContext)
+                            : await Self.translateBatchWithGemini(
+                                lines: b.lines,
+                                contextBefore: b.contextBefore,
+                                contextAfter: b.contextAfter,
+                                storyGlossary: storyGlossary,
+                                apiKey: geminiAPIKey,
+                                sourceLang: sourceLang,
+                                isGuZhenRen: isGuZhenRenContext
+                            )
+                        return (b.startIdx, res.map { Self.polishVietnameseSubtitle($0, isGuZhenRen: isGuZhenRenContext) })
                     }
                 }
             }
@@ -1035,8 +1125,102 @@ final class VideoProcessingEngine: ObservableObject {
         return output
     }
 
+    /// Pass 0: Fast full-script analysis to lock story genre, Hán-Việt character names (even OCR/ASR typos), and consistent pronoun pairs
+    nonisolated private static func extractStoryGlossaryWithGemini(allLines: [String], apiKey: String) async -> String {
+        guard !allLines.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
+            return ""
+        }
+        // Sample up to 90 evenly spaced lines covering start, middle, and end
+        let maxSample = 90
+        var sampled: [String] = []
+        if allLines.count <= maxSample {
+            sampled = allLines
+        } else {
+            let step = Double(allLines.count - 1) / Double(maxSample - 1)
+            for i in 0..<maxSample {
+                let idx = min(allLines.count - 1, Int((Double(i) * step).rounded()))
+                sampled.append(allLines[idx])
+            }
+        }
+        let sampleText = sampled.joined(separator: "\n")
+        let prompt = """
+        Phân tích nhanh kịch bản phụ đề tiếng Trung dưới đây để lập Bảng Thuật Ngữ & Tên Nhân Vật thống nhất cho cả bộ phim (trả về ngắn gọn dạng văn bản dưới 12 dòng):
+        1. Thể loại & bối cảnh (VD: Tu tiên / Cổ Chân Nhân / Học đường hiện đại / Gaming / Ký túc xá sinh tồn / Hệ thống...).
+        2. Danh sách TÊN NHÂN VẬT & địa danh / tông môn (kèm sửa lỗi nhận diện chữ OCR/ASR nếu có) sang Hán-Việt CHUẨN (TUYỆT ĐỐI không dịch nghĩa đen tên người! VD: 汉北塔/韩贝塔 -> Hàn Bối Tháp, 方源/起源(tên người) -> Phương Nguyên, 白凝冰/白色冰 -> Bạch Ngưng Băng, 萧炎 -> Tiêu Viêm, 韩立 -> Hàn Lập, 叶凡 -> Diệp Phàm, 石昊 -> Thạch Hạo).
+        3. Quy tắc xưng hô chính giữa các nhân vật (VD: Phương Nguyên - Bạch Ngưng Băng: ta - ngươi; Nam chính - Hoa khôi: tôi - cậu / anh - em).
+
+        Kịch bản mẫu:
+        \(sampleText.prefix(4500))
+        """
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": prompt]]]],
+            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 420]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 18
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cands = json["candidates"] as? [[String: Any]],
+              let content = cands.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let txt = parts.first?["text"] as? String else {
+            return ""
+        }
+        return txt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Normalizes common OCR/ASR mangled Chinese character names BEFORE Free Google Translate so names stay accurate Hán-Việt
+    nonisolated private static func normalizeChineseCharacterNames(_ raw: String, isGuZhenRen: Bool) -> String {
+        var s = raw
+        let directMap: [(String, String)] = [
+            ("汉北塔", "Hàn Bối Tháp"),
+            ("韩贝塔", "Hàn Bối Tháp"),
+            ("韩北塔", "Hàn Bối Tháp"),
+            ("汉贝塔", "Hàn Bối Tháp"),
+            ("白凝冰", "Bạch Ngưng Băng"),
+            ("白色冰", "Bạch Ngưng Băng"),
+            ("白宁冰", "Bạch Ngưng Băng"),
+            ("白灵冰", "Bạch Ngưng Băng"),
+            ("方源", "Phương Nguyên"),
+            ("古月方源", "Cổ Nguyệt Phương Nguyên"),
+            ("古月方正", "Cổ Nguyệt Phương Chính"),
+            ("萧炎", "Tiêu Viêm"),
+            ("唐三", "Đường Tam"),
+            ("小舞", "Tiểu Vũ"),
+            ("韩立", "Hàn Lập"),
+            ("叶凡", "Diệp Phàm"),
+            ("石昊", "Thạch Hạo"),
+            ("林动", "Lâm Động"),
+            ("王林", "Vương Lâm"),
+            ("罗峰", "La Phong"),
+            ("牧尘", "Mục Trần"),
+            ("楚风", "Sở Phong"),
+            ("顾长歌", "Cố Trường Ca"),
+            ("白小纯", "Bạch Tiểu Thuần"),
+            ("陈平安", "Trần Bình An"),
+            ("李火旺", "Lý Hỏa Vượng")
+        ]
+        for (zh, vn) in directMap {
+            if s.contains(zh) {
+                s = s.replacingOccurrences(of: zh, with: vn)
+            }
+        }
+        // Context-aware ASR typo: "起源" heard instead of "方源" (Phương Nguyên)
+        if s.contains("起源") {
+            let personCues = ["起源说", "起源道", "起源冷", "起源笑", "起源看", "起源的", "起源一", "起源直接", "起源立", "起源把", "起源将", "起源在", "起源是", "起源却", "起源并", "是起源", "叫起源", "叫作起源", "名为起源", "起源师兄", "起源大人", "起源！", "起源，"]
+            if isGuZhenRen || personCues.contains(where: { s.contains($0) }) || s.trimmingCharacters(in: .whitespacesAndNewlines) == "起源" {
+                s = s.replacingOccurrences(of: "起源", with: "Phương Nguyên")
+            }
+        }
+        return s
+    }
+
     /// Cleans OCR artifacts & stiff machine-translation phrasing into crisp Vietnamese storytelling subtitles
-    nonisolated private static func polishVietnameseSubtitle(_ raw: String) -> String {
+    nonisolated private static func polishVietnameseSubtitle(_ raw: String, isGuZhenRen: Bool = false) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return s }
 
@@ -1053,6 +1237,25 @@ final class VideoProcessingEngine: ObservableObject {
 
         // Fix common stiff CN->VN literal translations & robotic pronouns into natural Vietnamese
         let fixes: [(String, String)] = [
+            // Canonical Hán-Việt character names (fixes literal Google Translate / OCR manglings!)
+            ("Tháp Hán Bắc", "Hàn Bối Tháp"),
+            ("tháp Hán Bắc", "Hàn Bối Tháp"),
+            ("Tháp Bắc Hán", "Hàn Bối Tháp"),
+            ("Hán Bắc Tháp", "Hàn Bối Tháp"),
+            ("Hán Bối Tháp", "Hàn Bối Tháp"),
+            ("Hàn Beta", "Hàn Bối Tháp"),
+            ("Hàn Bê Ta", "Hàn Bối Tháp"),
+            ("Băng màu trắng", "Bạch Ngưng Băng"),
+            ("băng màu trắng", "Bạch Ngưng Băng"),
+            ("Băng Trắng", "Bạch Ngưng Băng"),
+            ("Trắng ngưng băng", "Bạch Ngưng Băng"),
+            ("Trắng Ngưng Băng", "Bạch Ngưng Băng"),
+            ("Bạch sắc băng", "Bạch Ngưng Băng"),
+            ("Bạch Sắc Băng", "Bạch Ngưng Băng"),
+            ("Phương Nguồn", "Phương Nguyên"),
+            ("Nguồn phương", "Phương Nguyên"),
+            ("Tiêu Viêm lửa", "Tiêu Viêm"),
+            ("Ba Đường", "Đường Tam"),
             // Natural family / royal / relatable pronouns & forms of address
             ("người cha già", "lão cha"),
             ("Người cha già", "Lão cha"),
@@ -1116,6 +1319,11 @@ final class VideoProcessingEngine: ObservableObject {
         for (bad, good) in fixes {
             s = s.replacingOccurrences(of: bad, with: good)
         }
+        if isGuZhenRen {
+            s = s.replacingOccurrences(of: "Khởi Nguyên", with: "Phương Nguyên")
+                .replacingOccurrences(of: "khởi nguyên", with: "Phương Nguyên")
+                .replacingOccurrences(of: "băng trắng", with: "Bạch Ngưng Băng")
+        }
 
         // Collapse multiple spaces & capitalize first letter naturally
         while s.contains("  ") {
@@ -1176,9 +1384,10 @@ final class VideoProcessingEngine: ObservableObject {
         return result
     }
 
-    nonisolated private static func translateBatchFree(lines: [String], sourceLang: String = "zh-CN") async -> [String] {
+    nonisolated private static func translateBatchFree(lines: [String], sourceLang: String = "zh-CN", isGuZhenRen: Bool = false) async -> [String] {
         let sl = sourceLang.lowercased().hasPrefix("zh") ? "zh-CN" : "auto"
-        let joined = lines.joined(separator: "\n")
+        let normalizedLines = lines.map { Self.normalizeChineseCharacterNames($0, isGuZhenRen: isGuZhenRen) }
+        let joined = normalizedLines.joined(separator: "\n")
         if let encoded = joined.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
            let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=\(sl)&tl=vi&dt=t&q=\(encoded)") {
             do {
@@ -1206,13 +1415,13 @@ final class VideoProcessingEngine: ObservableObject {
         }
 
         // Fallback: throttled 6-worker single-line translation (prevents Google Translate HTTP 429)
-        var result = lines
+        var result = normalizedLines
         await withTaskGroup(of: (Int, String).self) { group in
             var nextI = 0
             let limit = 6
             while nextI < min(limit, lines.count) {
                 let idx = nextI
-                let text = lines[idx]
+                let text = normalizedLines[idx]
                 nextI += 1
                 group.addTask { (idx, await Self.translateSingleFree(text: text, sourceLang: sourceLang)) }
             }
@@ -1232,36 +1441,53 @@ final class VideoProcessingEngine: ObservableObject {
     nonisolated private static func translateBatchWithGemini(
         lines: [String],
         contextBefore: [String],
+        contextAfter: [String] = [],
+        storyGlossary: String = "",
         apiKey: String,
-        sourceLang: String = "zh-CN"
+        sourceLang: String = "zh-CN",
+        isGuZhenRen: Bool = false
     ) async -> [String] {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
-            return await translateBatchFree(lines: lines, sourceLang: sourceLang)
+            return await translateBatchFree(lines: lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRen)
         }
 
-        let contextBlock = contextBefore.isEmpty
+        let glossaryBlock = storyGlossary.isEmpty
             ? ""
-            : "Ngữ cảnh 3 câu ngay trước đó (CHỈ để giữ mạch xưng hô/tên nhân vật, KHÔNG dịch lại):\n" + contextBefore.joined(separator: "\n") + "\n\n"
+            : "BẢNG THUẬT NGỮ & TÊN NHÂN VẬT THỐNG NHẤT CỦA BỘ PHIM (BẮT BUỘC TUÂN THỦ):\n\(storyGlossary)\n\n"
+        let beforeBlock = contextBefore.isEmpty
+            ? ""
+            : "Ngữ cảnh 5 câu ngay trước đó (CHỈ để giữ mạch truyện/xưng hô, KHÔNG dịch lại):\n" + contextBefore.joined(separator: "\n") + "\n\n"
+        let afterBlock = contextAfter.isEmpty
+            ? ""
+            : "Ngữ cảnh 2 câu tiếp theo (CHỈ để hiểu tròn ý câu cuối, KHÔNG dịch lại):\n" + contextAfter.joined(separator: "\n") + "\n\n"
 
         guard let inputJSONData = try? JSONSerialization.data(withJSONObject: lines),
               let inputJSONString = String(data: inputJSONData, encoding: .utf8) else {
-            return await translateBatchFree(lines: lines, sourceLang: sourceLang)
+            return await translateBatchFree(lines: lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRen)
         }
 
         let prompt = """
-        Bạn là biên dịch viên chuyên dịch hoạt hình 2D / review truyện Trung Quốc (kênh Cua Vietsub).
-        Hãy dịch mảng JSON gồm ĐÚNG \(lines.count) câu sau sang tiếng Việt:
-        - Văn phong kể chuyện tự nhiên, gần gũi với khán giả Việt, cuốn hút, súc tích, kịch tính — tuyệt đối KHÔNG dịch cứng kiểu Google Dịch.
-        - Xưng hô và đại từ nhân xưng phải linh hoạt, gần gũi, đúng vai vế theo ngữ cảnh Việt Nam:
-          + Gia đình / hoàng tộc: dùng "lão cha", "cha", "mẹ", "mẫu hậu", "phụ hoàng", "ông", "bà", "chú", "cô", "anh", "chị", "em" (tránh dịch cứng kiểu "bố già", "mẹ hoàng hậu").
-          + Bạn bè / đồng lứa / lời kể review: dùng "cậu", "mình", "tớ", "hắn", "gã", "cô ta", "anh chàng", "nhỏ đó", "mày - tao" (khi thân thiết hoặc khịa/cãi nhau) thay vì lặp đi lặp lại khô khan "bạn / tôi / anh ấy / cô ấy".
-          + Bối cảnh cổ trang / tu tiên / hệ thống: dùng "ta - ngươi", "huynh - đệ", "tỷ - muội", "tiền bối - vãn bối", "sư phụ", "ký chủ", "tiểu tử", "lão quái", giữ mạch xưng hô nhất quán với 3 câu ngữ cảnh trước đó.
-        - Tự sửa lỗi nhận diện chữ (OCR) dựa trên ngữ cảnh nếu câu gốc bị thiếu nét hoặc sai 1-2 ký tự.
-        - Dùng đúng thuật ngữ truyện/hoạt hình Việt (Ký chủ, Hệ thống, Đột phá, Phản diện, Tuyệt kỹ, Hắc hóa, Linh khí...).
-        - Câu gọn gàng để lồng tiếng đọc mượt, khớp nhịp; KHÔNG để sót chữ Trung Quốc; KHÔNG thêm số thứ tự hay giải thích.
-        - Trả về DUY NHẤT một mảng JSON gồm đúng \(lines.count) chuỗi tiếng Việt tương ứng 1-1.
+        Bạn là biên dịch viên trưởng chuyên dịch hoạt hình 2D / tiên hiệp / review truyện Trung Quốc (kênh Cua Vietsub).
+        Hãy dịch mảng JSON gồm ĐÚNG \(lines.count) câu sau sang tiếng Việt ở chất lượng CAO NHẤT:
 
-        \(contextBlock)Mảng câu cần dịch:
+        1. SÁT NGHĨA & CHUẨN BỐI CẢNH:
+           - Dịch ĐẦY ĐỦ, CHÍNH XÁC từng ý, hành động, con số và sắc thái cảm xúc của câu gốc (hài hước, mỉa mai, căng thẳng, cảm động, nghiêm túc). Tuyệt đối KHÔNG bịa thêm ý hoặc lược bỏ tình tiết quan trọng, nhưng diễn đạt cực kỳ tự nhiên, mượt mà, chuẩn tiếng Việt — KHÔNG dịch cứng kiểu Google Dịch.
+        2. TÊN NHÂN VẬT, ĐỊA DANH & CHIÊU THỨC CHUẨN HÁN-VIỆT (QUAN TRỌNG NHẤT):
+           - MỌI tên nhân vật, họ tên, tông môn, cảnh giới, chiêu thức tiếng Trung PHẢI phiên âm Hán-Việt CHUẨN và viết hoa chữ cái đầu. TUYỆT ĐỐI KHÔNG dịch nghĩa đen tên người!
+           - Tự nhận diện và sửa lỗi OCR / nhận diện giọng nói (ASR) cho tên nhân vật dựa vào ngữ cảnh toàn truyện. Ví dụ bắt buộc:
+             + 汉北塔 / 韩贝塔 / 韩北塔 -> Hàn Bối Tháp (KHÔNG dịch "Tháp Hán Bắc")
+             + 方源 / 起源 (khi dùng làm tên nhân vật) -> Phương Nguyên (KHÔNG dịch "Khởi nguyên" / "Nguồn gốc")
+             + 白凝冰 / 白色冰 / 白宁冰 -> Bạch Ngưng Băng (KHÔNG dịch "Băng trắng" / "Băng màu trắng")
+             + 萧炎 -> Tiêu Viêm, 唐三 -> Đường Tam, 韩立 -> Hàn Lập, 叶凡 -> Diệp Phàm, 石昊 -> Thạch Hạo, 顾长歌 -> Cố Trường Ca.
+        3. XƯNG HÔ LINH HOẠT, ĐÚNG VAI VẾ & NHẤT QUÁN:
+           - Bối cảnh hiện đại / học đường / gaming / ngôn tình: "tôi - cậu", "anh - em", "mình - cậu", "mày - tao" (bạn thân/cà khịa), "hắn / cô ấy / nhỏ đó".
+           - Bối cảnh cổ trang / tu tiên / hệ thống / Cổ Chân Nhân: "ta - ngươi", "huynh - đệ", "tỷ - muội", "tiền bối - vãn bối", "đạo hữu", "ký chủ", "lão quái", "bổn tọa".
+           - Gia đình / hoàng tộc: "lão cha", "cha", "mẹ", "mẫu hậu", "phụ hoàng", "đại ca", "tiểu muội".
+        4. ĐỊNH DẠNG ĐẦU RA:
+           - Câu súc tích, ngắt nhịp đẹp để lồng tiếng đọc tự nhiên; KHÔNG để sót chữ Trung Quốc; KHÔNG thêm số thứ tự hay giải thích.
+           - Trả về DUY NHẤT một mảng JSON gồm ĐÚNG \(lines.count) chuỗi tiếng Việt tương ứng 1-1.
+
+        \(glossaryBlock)\(beforeBlock)\(afterBlock)Mảng câu cần dịch:
         \(inputJSONString)
         """
 
@@ -1269,7 +1495,7 @@ final class VideoProcessingEngine: ObservableObject {
             "contents": [["parts": [["text": prompt]]]],
             "generationConfig": [
                 "responseMimeType": "application/json",
-                "temperature": 0.35
+                "temperature": 0.20
             ]
         ]
 
@@ -1324,7 +1550,7 @@ final class VideoProcessingEngine: ObservableObject {
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
         }
-        return await translateBatchFree(lines: lines, sourceLang: sourceLang)
+        return await translateBatchFree(lines: lines, sourceLang: sourceLang, isGuZhenRen: isGuZhenRen)
     }
 
     nonisolated private static func translateSingleFree(text: String, sourceLang: String = "zh-CN") async -> String {

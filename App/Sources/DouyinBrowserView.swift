@@ -5,7 +5,7 @@ import AVKit
 
 enum BrowsePlatform: String, CaseIterable, Identifiable {
     case douyin = "Douyin"
-    case bilibili = "Bilibili TQ"
+    case bilibili = "Bili Trung"
     var id: String { rawValue }
 }
 
@@ -57,13 +57,18 @@ enum DouyinSearchStyle: String, CaseIterable, Identifiable {
 }
 
 final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    @Published var currentPageURL: String = "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video"
+    @Published var currentPageURL: String
     @Published var detectedVideoURL: String = ""
     @Published var detectedTitle: String = ""
     @Published var canGoBack: Bool = false
     @Published var isLoading: Bool = false
 
     weak var webView: WKWebView?
+
+    init(initialURL: String = "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video") {
+        self.currentPageURL = initialURL
+        super.init()
+    }
 
     func loadURL(_ urlString: String) {
         guard let url = URL(string: urlString) else { return }
@@ -392,7 +397,12 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
 
 struct DouyinBrowserView: View {
     @EnvironmentObject var storage: FileStorageManager
-    @StateObject private var web = DouyinWebController()
+    @StateObject private var douyinWeb = DouyinWebController(initialURL: "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video")
+    @StateObject private var biliWeb = DouyinWebController(initialURL: "https://m.bilibili.com/search?keyword=%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB%20%E5%90%88%E9%9B%86")
+
+    private var web: DouyinWebController {
+        platform == .douyin ? douyinWeb : biliWeb
+    }
 
     @State private var platform: BrowsePlatform = .douyin
     @State private var searchText: String = ""
@@ -413,7 +423,8 @@ struct DouyinBrowserView: View {
     @State private var mergeProgressText: String = ""
 
     private let topics: [DouyinTopicChip] = [
-        DouyinTopicChip(label: "Hàn Beta / Chibi", zhQuery: "沙雕动画 合集"),
+        DouyinTopicChip(label: "Hàn Bối Tháp / Chibi", zhQuery: "沙雕动画 合集"),
+        DouyinTopicChip(label: "Cổ Chân Nhân / Phương Nguyên", zhQuery: "蛊真人 方源 动画"),
         DouyinTopicChip(label: "Học Đường Tình Yêu", zhQuery: "沙雕动画 校园 恋爱 甜宠"),
         DouyinTopicChip(label: "Ký Túc Xá Sinh Tồn", zhQuery: "沙雕动画 宿舍 生存"),
         DouyinTopicChip(label: "Quy Tắc Quái Đàm", zhQuery: "沙雕动画 规则怪谈 合集"),
@@ -426,8 +437,29 @@ struct DouyinBrowserView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                // Top Search Bar (Type Vietnamese or Chinese -> Auto opens Douyin video search!)
+                // Top Sub-Tabs (Douyin | Bili Trung) + Search Bar (Independent Persistent Pages!)
                 VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ForEach(BrowsePlatform.allCases) { p in
+                            let active = (platform == p)
+                            Button {
+                                platform = p
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: p == .douyin ? "music.note" : "tv.fill")
+                                        .font(.caption.weight(.bold))
+                                    Text(p.rawValue)
+                                        .font(.subheadline.weight(.bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(active ? (p == .douyin ? Color.cyan : Color.pink) : Color(UIColor.tertiarySystemBackground))
+                                .foregroundColor(active ? (p == .douyin ? .black : .white) : .primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                        }
+                    }
+
                     HStack(spacing: 8) {
                         if web.canGoBack {
                             Button {
@@ -435,17 +467,32 @@ struct DouyinBrowserView: View {
                             } label: {
                                 Image(systemName: "chevron.left")
                                     .font(.headline)
-                                    .foregroundColor(.cyan)
+                                    .foregroundColor(platform == .douyin ? .cyan : .pink)
                                     .padding(8)
                                     .background(Color(UIColor.tertiarySystemBackground))
                                     .clipShape(Circle())
                             }
                         }
 
+                        Button {
+                            if platform == .douyin {
+                                douyinWeb.loadURL("https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video")
+                            } else {
+                                biliWeb.loadURL("https://m.bilibili.com/")
+                            }
+                        } label: {
+                            Image(systemName: "house.fill")
+                                .font(.subheadline)
+                                .foregroundColor(platform == .douyin ? .cyan : .pink)
+                                .padding(8)
+                                .background(Color(UIColor.tertiarySystemBackground))
+                                .clipShape(Circle())
+                        }
+
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass")
                                 .foregroundColor(.secondary)
-                            TextField("Gõ chủ đề (VD: học sinh tình yêu, ký túc xá...)", text: $searchText)
+                            TextField(platform == .douyin ? "Tìm trên Douyin (gõ tiếng Việt/Trung)..." : "Tìm trên Bili Trung (gõ tiếng Việt/Trung)...", text: $searchText)
                                 .font(.subheadline)
                                 .submitLabel(.search)
                                 .onSubmit { performSearch() }
@@ -471,35 +518,11 @@ struct DouyinBrowserView: View {
                             } else {
                                 Text("Tìm")
                                     .font(.subheadline.weight(.bold))
-                                    .foregroundColor(.black)
+                                    .foregroundColor(platform == .douyin ? .black : .white)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 8)
-                                    .background(Color.cyan)
+                                    .background(platform == .douyin ? Color.cyan : Color.pink)
                                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                        }
-                    }
-
-                    // Platform Switcher: Douyin <-> Bilibili Trung Quốc
-                    HStack(spacing: 8) {
-                        ForEach(BrowsePlatform.allCases) { p in
-                            let active = (platform == p)
-                            Button {
-                                platform = p
-                                let q = lastBuiltZhQuery.isEmpty ? "沙雕动画 合集" : lastBuiltZhQuery
-                                openPlatformSearch(zhQuery: q)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: p == .douyin ? "music.note" : "tv.fill")
-                                        .font(.caption2.weight(.bold))
-                                    Text(p.rawValue)
-                                        .font(.caption.weight(.bold))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(active ? (p == .douyin ? Color.cyan : Color.pink) : Color(UIColor.tertiarySystemBackground))
-                                .foregroundColor(active ? (p == .douyin ? .black : .white) : .primary)
-                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             }
                         }
                     }
@@ -558,9 +581,16 @@ struct DouyinBrowserView: View {
                 .padding(.vertical, 8)
                 .background(Color(UIColor.secondarySystemBackground))
 
-                // Embedded Douyin Web Browser
+                // Two Independent Persistent Web Browsers (Douyin & Bili Trung stay alive when switching!)
                 ZStack(alignment: .top) {
-                    DouyinWebViewRepresentable(controller: web)
+                    DouyinWebViewRepresentable(controller: douyinWeb)
+                        .opacity(platform == .douyin ? 1 : 0)
+                        .allowsHitTesting(platform == .douyin)
+
+                    DouyinWebViewRepresentable(controller: biliWeb)
+                        .opacity(platform == .bilibili ? 1 : 0)
+                        .allowsHitTesting(platform == .bilibili)
+
                     if web.isLoading {
                         ProgressView()
                             .padding(8)
@@ -907,9 +937,9 @@ struct DouyinBrowserView: View {
         let encoded = zhQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? zhQuery
         switch platform {
         case .douyin:
-            web.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
+            douyinWeb.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
         case .bilibili:
-            web.loadURL("https://m.bilibili.com/search?keyword=\(encoded)")
+            biliWeb.loadURL("https://m.bilibili.com/search?keyword=\(encoded)")
         }
     }
 
