@@ -1161,11 +1161,11 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
         }
 
-        // Resize input cleanly to 1280x720 JPEG for FLUX.2 multipart upload
+        // Resize input cleanly to 1024x576 (chuẩn 16:9, chỉ 4 tile 512x512 -> tiết kiệm tối đa Neurons, ~75-80 ảnh/ngày!)
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1
-        let resized = UIGraphicsImageRenderer(size: CGSize(width: 1280, height: 720), format: fmt).image { _ in
-            inputArtwork.draw(in: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let resized = UIGraphicsImageRenderer(size: CGSize(width: 1024, height: 576), format: fmt).image { _ in
+            inputArtwork.draw(in: CGRect(x: 0, y: 0, width: 1024, height: 576))
         }
         guard let imgJPEG = resized.jpegData(compressionQuality: 0.88) else {
             return (nil, "", "Không nén được ảnh gốc đầu vào")
@@ -1176,10 +1176,10 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         """
 
         // FLUX.2 family natively supports multipart/form-data image editing (`input_image_0`) on Cloudflare Workers AI!
+        // Ưu tiên FLUX.2 Klein 4B trước (rẻ hơn ~10x so với 9B, đủ ~75-80 ảnh/ngày miễn phí mà vẫn giữ nguyên cấu trúc)
         let models: [(id: String, shortName: String)] = [
-            ("@cf/black-forest-labs/flux-2-klein-9b", "FLUX.2 Klein 9B"),
             ("@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 Klein 4B"),
-            ("@cf/black-forest-labs/flux-2-dev", "FLUX.2 Dev")
+            ("@cf/black-forest-labs/flux-2-klein-9b", "FLUX.2 Klein 9B")
         ]
 
         var lastErr = "không nhận được ảnh từ Cloudflare"
@@ -1195,8 +1195,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
 
             appendField("prompt", editPrompt)
-            appendField("width", "1280")
-            appendField("height", "720")
+            appendField("width", "1024")
+            appendField("height", "576")
             appendField("guidance", "3.5")
 
             body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -1230,6 +1230,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     }
                     lastErr = "\(m.shortName) trả về dữ liệu không phải ảnh"
                 } else {
+                    if code == 429 {
+                        return (nil, "", "Hết hạn mức 10.000 Neurons miễn phí hôm nay (tự nạp lại lúc 07:00 sáng)")
+                    }
                     if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let errs = j["errors"] as? [[String: Any]],
                        let msg = errs.first?["message"] as? String {

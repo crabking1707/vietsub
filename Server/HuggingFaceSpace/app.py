@@ -1,24 +1,41 @@
 import os, uuid, re, base64, shutil, asyncio, subprocess
 from pathlib import Path
 import httpx
-import edge_tts
-from faster_whisper import WhisperModel
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import Response, FileResponse, HTMLResponse
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
+
+# ZeroGPU helper (safe on both ZeroGPU and regular CPU/GPU servers)
+try:
+    import spaces
+    GPU_DECORATOR = spaces.GPU(duration=120)
+except Exception:
+    def GPU_DECORATOR(fn):
+        return fn
 
 def detect_gpu():
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=3)
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=3
+        )
         if out.returncode == 0 and out.stdout.strip():
             return True, out.stdout.strip().splitlines()[0]
     except Exception:
         pass
+    if os.environ.get("SPACES_ZERO_GPU", "").lower() in ("1", "true"):
+        return False, "Hugging Face ZeroGPU (Gradio 6)"
     return False, "Hugging Face Space 24/7 (2 vCPU • 16GB RAM)"
 
 HAS_CUDA, GPU_NAME = detect_gpu()
-NVENC_CHECK = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
-HAS_NVENC = HAS_CUDA and ("h264_nvenc" in NVENC_CHECK.stdout)
+try:
+    NVENC_CHECK = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        capture_output=True, text=True, timeout=5
+    )
+    HAS_NVENC = HAS_CUDA and ("h264_nvenc" in NVENC_CHECK.stdout)
+except Exception:
+    HAS_NVENC = False
 
 WHISPER_MODEL_NAME = "large-v3-turbo" if HAS_CUDA else os.environ.get("WHISPER_MODEL", "base")
 _whisper_model = None
@@ -26,6 +43,7 @@ _whisper_model = None
 def get_whisper():
     global _whisper_model
     if _whisper_model is None:
+        from faster_whisper import WhisperModel
         _whisper_model = WhisperModel(
             WHISPER_MODEL_NAME,
             device="cuda" if HAS_CUDA else "cpu",
@@ -34,7 +52,7 @@ def get_whisper():
         )
     return _whisper_model
 
-app = FastAPI(title="CuaVietsub Turbo 24/7 Server")
+router = APIRouter()
 WORK_ROOT = Path("/tmp/cuavietsub_hf")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 JOBS = {}
@@ -45,28 +63,19 @@ class TTSRequest(BaseModel):
     rate: str = "+6%"
     pitch: str = "+0Hz"
 
-@app.get("/", response_class=HTMLResponse)
-async def root():
-    return f"""
-    <html><body style='font-family:sans-serif;background:#111;color:#fff;padding:32px'>
-    <h2>⚡ CuaVietsub Turbo 24/7 Server đang hoạt động!</h2>
-    <p>Phần cứng: <b>{GPU_NAME}</b> | Whisper: <b>{WHISPER_MODEL_NAME}</b> | 720p 30fps</p>
-    <p>Copy đường link trang này dán vào <b>CuaVietsub → Cài Đặt → Tăng Tốc Siêu Tốc</b>.</p>
-    </body></html>
-    """
-
-@app.get("/health")
+@router.get("/health")
 async def health():
     return {
         "status": "ok",
         "gpu": GPU_NAME,
         "nvenc": HAS_NVENC,
         "whisper": WHISPER_MODEL_NAME,
-        "mode": "CuaVietsub 24/7 Turbo (720p 30fps)"
+        "mode": "CuaVietsub 24/7 Turbo (720p 30fps • 4x12MB • 48x TTS)"
     }
 
-@app.post("/tts")
+@router.post("/tts")
 async def tts(req: TTSRequest):
+    import edge_tts
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Empty text")
@@ -148,7 +157,8 @@ async def translate_all_parallel(segments, api_key: str):
         s["vi"] = vi
     return segments
 
-async def synthesize_all_32x(segments, out_dir: Path, voice: str, rate: str, pitch: str):
+async def synthesize_all_48x(segments, out_dir: Path, voice: str, rate: str, pitch: str):
+    import edge_tts
     sem = asyncio.Semaphore(48)
     async def one(idx, seg):
         txt = seg["vi"].strip()
@@ -202,7 +212,7 @@ def transcribe_whisper(media_path: str, source_lang: str):
     )
     return [{"start": float(s.start), "end": float(s.end), "source": s.text.strip(), "vi": ""} for s in segs_gen if s.text.strip()]
 
-@app.post("/hybrid/audio_pipeline")
+@router.post("/hybrid/audio_pipeline")
 async def hybrid_audio_pipeline(
     audio: UploadFile = File(...),
     gemini_api_key: str = Form(""),
@@ -219,7 +229,7 @@ async def hybrid_audio_pipeline(
             shutil.copyfileobj(audio.file, f)
         segs = await asyncio.to_thread(transcribe_whisper, str(in_audio), source_lang)
         segs = await translate_all_parallel(segs, gemini_api_key.strip())
-        segs = await synthesize_all_32x(segs, job_dir, voice, rate, pitch)
+        segs = await synthesize_all_48x(segs, job_dir, voice, rate, pitch)
         resp_items = []
         for s in segs:
             b64 = ""
@@ -273,8 +283,8 @@ async def run_full_turbo_job(job_id: str, params: dict):
         segs = await asyncio.to_thread(transcribe_whisper, str(in_mp4), params["source_lang"])
         job.update(progress=0.38, message=f"Đang dịch song song {len(segs)} câu...")
         segs = await translate_all_parallel(segs, params["gemini_api_key"])
-        job.update(progress=0.56, message=f"Đang tạo giọng 32 luồng ({len(segs)} câu)...")
-        segs = await synthesize_all_32x(segs, jdir, params["voice"], params["rate"], params["pitch"])
+        job.update(progress=0.56, message=f"Đang tạo giọng 48 luồng ({len(segs)} câu)...")
+        segs = await synthesize_all_48x(segs, jdir, params["voice"], params["rate"], params["pitch"])
 
         job.update(progress=0.74, message="Đang xuất video 720p 30fps siêu tốc...")
         probe = subprocess.run(
@@ -322,7 +332,7 @@ async def run_full_turbo_job(job_id: str, params: dict):
     except Exception as e:
         job.update(state="error", error=str(e), message=f"Lỗi: {e}")
 
-@app.post("/turbo/upload_chunk")
+@router.post("/turbo/upload_chunk")
 async def turbo_upload_chunk(
     upload_id: str = Form(...),
     chunk_index: int = Form(...),
@@ -343,7 +353,7 @@ async def turbo_upload_chunk(
             f.write(buf)
     return {"ok": True, "upload_id": safe_id, "chunk_index": chunk_index, "total_chunks": total_chunks}
 
-@app.post("/turbo/start_chunked")
+@router.post("/turbo/start_chunked")
 async def turbo_start_chunked(
     upload_id: str = Form(...),
     total_chunks: int = Form(...),
@@ -386,7 +396,7 @@ async def turbo_start_chunked(
     asyncio.create_task(run_full_turbo_job(job_id, params))
     return {"job_id": job_id}
 
-@app.post("/turbo/submit")
+@router.post("/turbo/submit")
 async def turbo_submit(
     video: UploadFile = File(...),
     gemini_api_key: str = Form(""),
@@ -416,21 +426,61 @@ async def turbo_submit(
     asyncio.create_task(run_full_turbo_job(job_id, params))
     return {"job_id": job_id}
 
-@app.get("/turbo/status/{job_id}")
+@router.get("/turbo/status/{job_id}")
 async def turbo_status(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail="Job not found")
     j = JOBS[job_id]
     return {"state": j["state"], "progress": j["progress"], "message": j["message"], "error": j.get("error", "")}
 
-@app.get("/turbo/segments/{job_id}")
+@router.get("/turbo/segments/{job_id}")
 async def turbo_segments(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail="Job not found")
     return JOBS[job_id].get("segments", [])
 
-@app.get("/turbo/download/{job_id}")
+@router.get("/turbo/download/{job_id}")
 async def turbo_download(job_id: str):
     if job_id not in JOBS or not os.path.exists(JOBS[job_id].get("output", "")):
         raise HTTPException(status_code=404, detail="Output not ready")
     return FileResponse(JOBS[job_id]["output"], media_type="video/mp4", filename=f"cuavietsub_{job_id}.mp4")
+
+@GPU_DECORATOR
+def check_status():
+    return f"✅ Đang chạy ổn định • Phần cứng: {GPU_NAME} • Whisper: {WHISPER_MODEL_NAME}"
+
+import gradio as gr
+
+with gr.Blocks(title="CuaVietsub Turbo 24/7") as demo:
+    gr.Markdown(
+        f"""
+        ## ⚡ CuaVietsub Turbo 24/7 Server đang hoạt động!
+        - **Phần cứng:** {GPU_NAME}
+        - **Whisper:** {WHISPER_MODEL_NAME}
+        - **Tốc độ:** Tải song song 4 luồng × 12 MB • TTS 48 luồng • Dịch 12 luồng
+        - Dán link Space này vào **CuaVietsub → Cài Đặt → Tăng Tốc Siêu Tốc**.
+        """
+    )
+    btn = gr.Button("Kiểm tra trạng thái Server")
+    out = gr.Textbox(label="Trạng thái")
+    btn.click(fn=check_status, outputs=out)
+
+# Khởi chạy trực tiếp qua Gradio (KHÔNG gọi uvicorn.run để tránh đụng cổng 7860 / Errno 98!)
+# Sau đó gắn toàn bộ API FastAPI (/health, /tts, /hybrid/*, /turbo/*) thẳng vào server Gradio.
+if __name__ == "__main__":
+    demo.queue()
+    try:
+        g_app, _, _ = demo.launch(server_name="0.0.0.0", prevent_thread_lock=True)
+    except TypeError:
+        g_app, _, _ = demo.launch(prevent_thread_lock=True)
+    try:
+        g_app.router.routes[0:0] = router.routes
+        print("[BOOT] Attached CuaVietsub FastAPI routes (/health, /tts, /hybrid/*, /turbo/*) onto Gradio app!", flush=True)
+    except Exception as _re:
+        print(f"[BOOT] Warning attaching routes: {_re}", flush=True)
+    if hasattr(demo, "block_thread"):
+        demo.block_thread()
+    else:
+        import time
+        while True:
+            time.sleep(3600)

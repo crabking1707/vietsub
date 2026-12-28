@@ -615,7 +615,7 @@ struct SettingsView: View {
     private var cloudflareAISection: some View {
         Section(
             header: Text("Cloudflare Workers AI (Tạo ảnh bìa AI 16:9)"),
-            footer: Text("Miễn phí 10.000 Neurons/ngày (~230 ảnh FLUX.1 Schnell/ngày). Dán API Token (cfut_...) rồi bấm Xác nhận — app sẽ tự nhận Account ID hoặc bạn có thể dán Account ID thủ công.")
+            footer: Text("Miễn phí 10.000 Neurons/ngày (~75–80 ảnh FLUX.2 Klein 4B/ngày, tự nạp lại 07:00 sáng). Dán API Token (cfut_...) rồi bấm Xác nhận — app sẽ tự nhận Account ID hoặc bạn có thể dán Account ID thủ công.")
         ) {
             HStack(spacing: 8) {
                 Group {
