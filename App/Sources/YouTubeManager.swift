@@ -1876,7 +1876,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     }
 
     /// 5 phong cách Neon Anime 3D tự động chọn theo màu sắc & độ sáng của từng khung hình ảnh
-    private enum NeonAnimeMood: CaseIterable {
+    private enum NeonAnimeMood: CaseIterable, Sendable {
         case sakuraRomantic   // Tông sáng/hồng/pastel: Xanh #087BFF + Tím #842BFF + Hồng #FF35BC + Hoa anh đào & Tim
         case infernoAction    // Tông đỏ/cam/chiến đấu: Đỏ rực #FF2A3C + Cam lửa #FF7A00 + Vàng #FFD21A + Tàn lửa & Tia tốc độ
         case cyberMidnight    // Tông tối/đêm/xanh lạnh: Cyan điện #00E5FF + Xanh #087BFF + Tím #A020F0 + Khung HUD Cyberpunk
