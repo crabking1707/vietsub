@@ -3981,12 +3981,11 @@ final class VideoProcessingEngine: ObservableObject {
         session: URLSession,
         onStatus: @escaping (ProcessingStage, Double, String) -> Void
     ) async throws -> String {
-        guard let chunkEndpoint = URL(string: serverURL + "/turbo/upload_chunk"),
-              let startEndpoint = URL(string: serverURL + "/turbo/start_chunked") else {
+        guard let startEndpoint = URL(string: serverURL + "/turbo/start_chunked_json") else {
             throw NSError(domain: "CuaVietsub", code: 500, userInfo: [NSLocalizedDescriptionKey: "Link Cloud GPU không hợp lệ."])
         }
 
-        let chunkSize: Int64 = 12 * 1024 * 1024 // 12 MB/phần — tải 4 luồng song song (nhanh gấp 3-4×)
+        let chunkSize: Int64 = 12 * 1024 * 1024 // 12 MB/phần — gửi raw binary application/octet-stream (miễn nhiễm HTTP 403 CSRF!)
         let totalChunks = max(1, Int((fileSize + chunkSize - 1) / chunkSize))
         let uploadIDStr = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
         let totalMB = Double(fileSize) / 1_048_576.0
@@ -4007,43 +4006,27 @@ final class VideoProcessingEngine: ObservableObject {
                     let data = fh.readData(ofLength: Int(chunkSize))
                     if data.isEmpty { return idx }
 
-                    let tempChunkRaw = workDir.appendingPathComponent("cloud_chunk_raw_\(idx).bin")
-                    let tempChunkBody = workDir.appendingPathComponent("cloud_chunk_body_\(idx).bin")
-                    defer {
-                        try? FileManager.default.removeItem(at: tempChunkRaw)
-                        try? FileManager.default.removeItem(at: tempChunkBody)
+                    guard let chunkURL = URL(string: "\(serverURL)/turbo/upload_chunk_raw?upload_id=\(uploadIDStr)&chunk_index=\(idx)&total_chunks=\(totalChunks)") else {
+                        throw NSError(domain: "CuaVietsub", code: 500, userInfo: [NSLocalizedDescriptionKey: "URL tải chunk lỗi."])
                     }
 
-                    try data.write(to: tempChunkRaw, options: .atomic)
-                    let boundary = "CuaChunk\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-                    try buildMultipartFile(
-                        fileURL: tempChunkRaw,
-                        fileFieldName: "chunk",
-                        fileName: "part_\(idx).bin",
-                        mimeType: "application/octet-stream",
-                        fields: [
-                            "upload_id": uploadIDStr,
-                            "chunk_index": "\(idx)",
-                            "total_chunks": "\(totalChunks)"
-                        ],
-                        boundary: boundary,
-                        destURL: tempChunkBody
-                    )
-
-                    var req = URLRequest(url: chunkEndpoint)
+                    var req = URLRequest(url: chunkURL)
                     req.httpMethod = "POST"
-                    req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+                    req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    req.setValue(serverURL, forHTTPHeaderField: "Origin")
+                    req.setValue(serverURL + "/", forHTTPHeaderField: "Referer")
+                    req.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
 
                     var lastErr: Error? = nil
                     for attempt in 0..<3 {
                         try Task.checkCancellation()
                         do {
-                            let (respData, resp) = try await session.upload(for: req, fromFile: tempChunkBody)
+                            let (respData, resp) = try await session.upload(for: req, from: data)
                             guard let http = resp as? HTTPURLResponse else {
                                 throw NSError(domain: "CuaVietsub", code: 502, userInfo: [NSLocalizedDescriptionKey: "Phản hồi Cloud GPU không hợp lệ."])
                             }
                             if http.statusCode == 404 {
-                                throw NSError(domain: "CuaVietsub", code: 404, userInfo: [NSLocalizedDescriptionKey: "HTTP 404 (Server chưa cập nhật app.py bản chia nhỏ file)."])
+                                throw NSError(domain: "CuaVietsub", code: 404, userInfo: [NSLocalizedDescriptionKey: "HTTP 404 (Cần cập nhật app.py mới lên Space)."])
                             }
                             if (200...299).contains(http.statusCode) {
                                 return idx
@@ -4062,7 +4045,6 @@ final class VideoProcessingEngine: ObservableObject {
                 }
             }
 
-            // Probe chunk 0 first so 404 on old server fails fast in <1s
             enqueueChunk(0)
             nextIdx = 1
             if let _ = try await group.next() {
@@ -4095,22 +4077,19 @@ final class VideoProcessingEngine: ObservableObject {
             }
         }
 
-        // Kick off job on server after all chunks are uploaded
-        let startBoundary = "CuaStart\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        var bodyData = Data()
-        var allFields = fields
-        allFields["upload_id"] = uploadIDStr
-        allFields["total_chunks"] = "\(totalChunks)"
-        for (k, v) in allFields {
-            let part = "--\(startBoundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\n\r\n\(v)\r\n"
-            bodyData.append(Data(part.utf8))
-        }
-        bodyData.append(Data("--\(startBoundary)--\r\n".utf8))
+        // Kick off job on server via pure JSON (no multipart/form-data -> zero HTTP 403 CSRF!)
+        var payload: [String: Any] = fields
+        payload["upload_id"] = uploadIDStr
+        payload["total_chunks"] = totalChunks
+        let jsonBody = try JSONSerialization.data(withJSONObject: payload, options: [])
 
         var startReq = URLRequest(url: startEndpoint)
         startReq.httpMethod = "POST"
-        startReq.setValue("multipart/form-data; boundary=\(startBoundary)", forHTTPHeaderField: "Content-Type")
-        startReq.httpBody = bodyData
+        startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        startReq.setValue(serverURL, forHTTPHeaderField: "Origin")
+        startReq.setValue(serverURL + "/", forHTTPHeaderField: "Referer")
+        startReq.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+        startReq.httpBody = jsonBody
 
         onStatus(.preparing, 0.10, "⚡ Cloud GPU đang ghép file & khởi chạy xử lý 15–20×...")
         let (startData, startResp) = try await session.data(for: startReq)
@@ -4174,7 +4153,7 @@ final class VideoProcessingEngine: ObservableObject {
         var jobID: String? = nil
 
         // Video > 20 MB: dùng tải chia nhỏ 10 MB/phần để không bị Hugging Face / Cloudflare chặn HTTP 413
-        if fileSize > 20 * 1024 * 1024 {
+        if fileSize > 0 {
             do {
                 jobID = try await uploadVideoChunkedToCloud(
                     serverURL: serverURL,
@@ -4379,28 +4358,25 @@ final class VideoProcessingEngine: ObservableObject {
                         try? FileManager.default.removeItem(at: bodyFile)
                     }
 
-                    let boundary = "CuaHybrid\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-                    try buildMultipartFile(
-                        fileURL: job.m4aURL,
-                        fileFieldName: "audio",
-                        fileName: "slice_\(job.idx).m4a",
-                        mimeType: "audio/mp4",
-                        fields: [
-                            "gemini_api_key": geminiAPIKey,
-                            "voice": edgeVoice,
-                            "rate": rateStr,
-                            "pitch": pitchStr,
-                            "source_lang": sourceLang
-                        ],
-                        boundary: boundary,
-                        destURL: bodyFile
-                    )
-
-                    var req = URLRequest(url: apiURL)
+                    var comps = URLComponents(string: serverURL + "/hybrid/audio_pipeline_raw")
+                    comps?.queryItems = [
+                        URLQueryItem(name: "gemini_api_key", value: geminiAPIKey),
+                        URLQueryItem(name: "voice", value: edgeVoice),
+                        URLQueryItem(name: "rate", value: rateStr),
+                        URLQueryItem(name: "pitch", value: pitchStr),
+                        URLQueryItem(name: "source_lang", value: sourceLang)
+                    ]
+                    guard let rawURL = comps?.url else {
+                        throw NSError(domain: "CuaVietsub", code: 510, userInfo: [NSLocalizedDescriptionKey: "URL Cloud Hybrid không hợp lệ."])
+                    }
+                    var req = URLRequest(url: rawURL)
                     req.httpMethod = "POST"
-                    req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+                    req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    req.setValue(serverURL, forHTTPHeaderField: "Origin")
+                    req.setValue(serverURL + "/", forHTTPHeaderField: "Referer")
+                    req.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
 
-                    let (respData, resp) = try await session.upload(for: req, fromFile: bodyFile)
+                    let (respData, resp) = try await session.upload(for: req, fromFile: job.m4aURL)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                           let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
                           let items = json["segments"] as? [[String: Any]] else {

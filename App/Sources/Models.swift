@@ -103,6 +103,7 @@ enum ProcessingStage: String, Sendable {
 enum ThumbnailStyle: String, CaseIterable, Identifiable {
     case tuTienRed = "Tu Tiên Đỏ Rực (Chữ Nghiêng Glow Đỏ)"
     case mangaMultiGlow = "Manga Chia Khung (Glow Vàng-Tím-Đỏ)"
+    case neonAnime3D = "Neon Anime 3D (Khung Glow Xanh-Tím + Chữ 3 Màu)"
     case aiAnimePro = "AI 4K 16:9 (Gemini Chỉnh Nét + Đổi Chữ & Màu)"
     case crimsonPink = "Đỏ Hồng (Sinh Tồn / Kinh Dị)"
     case neonEmerald = "Xanh Ngọc (Huyền Ảo / Sơn Hải)"
@@ -114,6 +115,7 @@ enum ThumbnailStyle: String, CaseIterable, Identifiable {
         switch self {
         case .tuTienRed: return "Tu Tiên Đỏ"
         case .mangaMultiGlow: return "Manga Đa Sắc"
+        case .neonAnime3D: return "Neon Anime 3D"
         case .aiAnimePro: return "AI 4K 16:9"
         case .crimsonPink: return "Đỏ Hồng"
         case .neonEmerald: return "Xanh Ngọc"

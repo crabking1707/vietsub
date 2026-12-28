@@ -465,6 +465,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     ) async -> ThumbnailGenerationResult {
         let isTuTienRed = (styleRaw == ThumbnailStyle.tuTienRed.rawValue)
         let isMangaMulti = (styleRaw == ThumbnailStyle.mangaMultiGlow.rawValue)
+        let isNeonAnime3D = (styleRaw == ThumbnailStyle.neonAnime3D.rawValue)
         let isAIRedraw = (styleRaw == ThumbnailStyle.aiAnimePro.rawValue)
         let isEmerald = (styleRaw == ThumbnailStyle.neonEmerald.rawValue)
         let isGolden = (styleRaw == ThumbnailStyle.goldenFlame.rawValue)
@@ -521,7 +522,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         guard let rawCG = bestCG else { return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: "Không trích xuất được khung hình video.") }
 
         // For Manga Split-Panel style, grab 3 extra dramatic side-panel frames from the video!
-        if isMangaMulti {
+        if isMangaMulti || isNeonAnime3D {
             let panelFracs: [Double] = [0.17, 0.51, 0.81]
             let shift = Double(frameOffsetSeed % 3) * 0.05
             for f in panelFracs {
@@ -557,24 +558,33 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             let cg = ctx.cgContext
             let srcW = CGFloat(enhancedCG.width)
             let srcH = CGFloat(enhancedCG.height)
-            let scale = max(size.width / max(1, srcW), size.height / max(1, srcH)) * 1.08
+            let zoomMul: CGFloat = isNeonAnime3D ? 1.16 : 1.08
+            let yOffset: CGFloat = isNeonAnime3D ? -22 : 16
+            let scale = max(size.width / max(1, srcW), size.height / max(1, srcH)) * zoomMul
             let drawW = srcW * scale
             let drawH = srcH * scale
             UIImage(cgImage: enhancedCG).draw(in: CGRect(
                 x: (size.width - drawW) / 2,
-                y: (size.height - drawH) / 2 + 16,
+                y: (size.height - drawH) / 2 + yOffset,
                 width: drawW,
                 height: drawH
             ))
 
-            func drawComicPanel(_ panelCG: CGImage, in rect: CGRect, angleDeg: CGFloat) {
+            func drawComicPanel(_ panelCG: CGImage, in rect: CGRect, angleDeg: CGFloat, neonGlow: UIColor? = nil) {
                 cg.saveGState()
                 let center = CGPoint(x: rect.midX, y: rect.midY)
                 cg.translateBy(x: center.x, y: center.y)
                 cg.rotate(by: angleDeg * .pi / 180.0)
                 let localRect = CGRect(x: -rect.width / 2, y: -rect.height / 2, width: rect.width, height: rect.height)
-                let path = UIBezierPath(roundedRect: localRect, cornerRadius: 8)
-                cg.setShadow(offset: CGSize(width: 0, height: 4), blur: 12, color: UIColor.black.withAlphaComponent(0.75).cgColor)
+                let path = UIBezierPath(roundedRect: localRect, cornerRadius: neonGlow != nil ? 12 : 8)
+                if let glow = neonGlow {
+                    cg.setShadow(offset: .zero, blur: 24, color: glow.cgColor)
+                    glow.withAlphaComponent(0.95).setStroke()
+                    path.lineWidth = 8.0
+                    path.stroke()
+                } else {
+                    cg.setShadow(offset: CGSize(width: 0, height: 4), blur: 12, color: UIColor.black.withAlphaComponent(0.75).cgColor)
+                }
                 UIColor.white.setFill()
                 path.fill()
                 cg.setShadow(offset: .zero, blur: 0, color: nil)
@@ -600,14 +610,18 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 cg.restoreGState()
             }
 
-            if isMangaMulti && !extraPanelCGs.isEmpty {
+            if (isMangaMulti || isNeonAnime3D) && !extraPanelCGs.isEmpty {
+                let cyanGlow: UIColor? = isNeonAnime3D ? UIColor(red: 0.0, green: 0.80, blue: 1.0, alpha: 1.0) : nil
+                let purpleGlow: UIColor? = isNeonAnime3D ? UIColor(red: 0.72, green: 0.20, blue: 1.0, alpha: 1.0) : nil
                 let p0 = extraPanelCGs[0]
-                drawComicPanel(p0, in: CGRect(x: -14, y: 12, width: 320, height: 270), angleDeg: -4.5)
+                drawComicPanel(p0, in: CGRect(x: -8, y: 14, width: 312, height: 258), angleDeg: -3.5, neonGlow: cyanGlow)
                 if extraPanelCGs.count > 1 {
-                    drawComicPanel(extraPanelCGs[1], in: CGRect(x: -14, y: 315, width: 300, height: 255), angleDeg: 3.5)
+                    drawComicPanel(extraPanelCGs[1], in: CGRect(x: -8, y: 306, width: 296, height: 248), angleDeg: 3.5, neonGlow: cyanGlow)
                 }
                 if extraPanelCGs.count > 2 {
-                    drawComicPanel(extraPanelCGs[2], in: CGRect(x: 968, y: 14, width: 325, height: 350), angleDeg: 4.0)
+                    let rightY: CGFloat = isNeonAnime3D ? 128 : 14
+                    let rightH: CGFloat = isNeonAnime3D ? 278 : 350
+                    drawComicPanel(extraPanelCGs[2], in: CGRect(x: 966, y: rightY, width: 318, height: rightH), angleDeg: 4.0, neonGlow: purpleGlow)
                 }
             }
         }
@@ -654,8 +668,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             ))
 
             // 2. Subtle luminous top/bottom contrast vignette (keeps anime bright & vivid, never muddy!)
-            let topAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti) ? 0.42 : 0.72
-            let botAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti) ? 0.56 : 0.80
+            let topAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti || isNeonAnime3D) ? 0.36 : 0.72
+            let botAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti || isNeonAnime3D) ? 0.58 : 0.80
             let topGrad = [UIColor.black.withAlphaComponent(topAlpha).cgColor, UIColor.clear.cgColor] as CFArray
             if let gTop = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: topGrad, locations: [0.0, 0.28]) {
                 cg.drawLinearGradient(gTop, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size.height), options: [])
@@ -781,6 +795,215 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     alignment: .center,
                     extraSlant: true
                 )
+            } else if isNeonAnime3D {
+                // STYLE: Neon Anime 3D (Khung Glow Xanh-Tím + Sticker Anime + Badge Đỏ Cọ Vẽ + Chữ 3 Màu Trắng-Vàng-Hồng 3D)
+                let fullHeadline = (split.top + " " + split.bottom)
+                    .replacingOccurrences(of: brand.uppercased(), with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let words = fullHeadline.split(separator: " ").map(String.init)
+                let displayHeadline = fullHeadline.isEmpty ? split.top : fullHeadline
+
+                // 1. Anime Comic Stickers (Hearts, Exclamation !!, Anger Mark)
+                func drawNeonHeart(center: CGPoint, size hs: CGFloat, angleDeg: CGFloat) {
+                    cg.saveGState()
+                    cg.translateBy(x: center.x, y: center.y)
+                    cg.rotate(by: angleDeg * .pi / 180.0)
+                    let p = UIBezierPath()
+                    p.move(to: CGPoint(x: 0, y: hs * 0.45))
+                    p.addCurve(to: CGPoint(x: -hs * 0.52, y: -hs * 0.15),
+                               controlPoint1: CGPoint(x: -hs * 0.55, y: hs * 0.18),
+                               controlPoint2: CGPoint(x: -hs * 0.55, y: -hs * 0.05))
+                    p.addCurve(to: CGPoint(x: 0, y: -hs * 0.18),
+                               controlPoint1: CGPoint(x: -hs * 0.48, y: -hs * 0.48),
+                               controlPoint2: CGPoint(x: -hs * 0.08, y: -hs * 0.42))
+                    p.addCurve(to: CGPoint(x: hs * 0.52, y: -hs * 0.15),
+                               controlPoint1: CGPoint(x: hs * 0.08, y: -hs * 0.42),
+                               controlPoint2: CGPoint(x: hs * 0.48, y: -hs * 0.48))
+                    p.addCurve(to: CGPoint(x: 0, y: hs * 0.45),
+                               controlPoint1: CGPoint(x: hs * 0.55, y: -hs * 0.05),
+                               controlPoint2: CGPoint(x: hs * 0.55, y: hs * 0.18))
+                    p.close()
+                    cg.setShadow(offset: .zero, blur: 14, color: UIColor(red: 1.0, green: 0.12, blue: 0.72, alpha: 0.95).cgColor)
+                    UIColor.white.setStroke()
+                    p.lineWidth = max(4.0, hs * 0.13)
+                    p.lineJoinStyle = .round
+                    p.stroke()
+                    cg.setShadow(offset: .zero, blur: 0, color: nil)
+                    UIColor(red: 1.0, green: 0.16, blue: 0.68, alpha: 1.0).setFill()
+                    p.fill()
+                    cg.restoreGState()
+                }
+
+                func drawAngerVein(center: CGPoint, radius r: CGFloat) {
+                    cg.saveGState()
+                    cg.translateBy(x: center.x, y: center.y)
+                    let arcs: [(CGPoint, CGPoint, CGPoint)] = [
+                        (CGPoint(x: -r * 0.85, y: -r * 0.25), CGPoint(x: -r * 0.25, y: -r * 0.85), CGPoint(x: -r * 0.18, y: -r * 0.18)),
+                        (CGPoint(x: r * 0.25, y: -r * 0.85), CGPoint(x: r * 0.85, y: -r * 0.25), CGPoint(x: r * 0.18, y: -r * 0.18)),
+                        (CGPoint(x: -r * 0.85, y: r * 0.25), CGPoint(x: -r * 0.25, y: r * 0.85), CGPoint(x: -r * 0.18, y: r * 0.18)),
+                        (CGPoint(x: r * 0.25, y: r * 0.85), CGPoint(x: r * 0.85, y: r * 0.25), CGPoint(x: r * 0.18, y: r * 0.18))
+                    ]
+                    for (p1, p2, ctrl) in arcs {
+                        let ap = UIBezierPath()
+                        ap.move(to: p1)
+                        ap.addQuadCurve(to: p2, controlPoint: ctrl)
+                        ap.lineCapStyle = .round
+                        UIColor.white.setStroke()
+                        ap.lineWidth = 10.5
+                        ap.stroke()
+                        UIColor(red: 0.95, green: 0.08, blue: 0.12, alpha: 1.0).setStroke()
+                        ap.lineWidth = 5.5
+                        ap.stroke()
+                    }
+                    cg.restoreGState()
+                }
+
+                // Place stickers around panels & characters like viral anime thumbnails
+                drawNeonHeart(center: CGPoint(x: 865, y: 66), size: 54, angleDeg: -10)
+                drawNeonHeart(center: CGPoint(x: 1228, y: 125), size: 46, angleDeg: 14)
+                drawNeonHeart(center: CGPoint(x: 560, y: 360), size: 42, angleDeg: -16)
+                drawNeonHeart(center: CGPoint(x: 595, y: 405), size: 28, angleDeg: 12)
+                drawNeonHeart(center: CGPoint(x: 1148, y: 492), size: 46, angleDeg: -8)
+                drawAngerVein(center: CGPoint(x: 342, y: 205), radius: 26)
+
+                // Bold yellow "!!" comic exclamation near top-left panel
+                drawViralText(
+                    "!!",
+                    in: CGRect(x: 285, y: 12, width: 110, height: 95),
+                    font: heavyItalicFont(66),
+                    fillColor: UIColor(red: 1.0, green: 0.88, blue: 0.05, alpha: 1.0),
+                    strokeColor: .black,
+                    strokeWidth: 13.0,
+                    glowColor: UIColor(red: 1.0, green: 0.72, blue: 0.0, alpha: 0.85),
+                    glowBlur: 14,
+                    alignment: .center,
+                    extraSlant: true
+                )
+
+                // 2. Top-Right Red Jagged Brush Ribbon + Bright Yellow "TẬP ..."
+                let epTitle = "TẬP \(epSpaced)"
+                let epFont = heavyItalicFont(62)
+                let epTextW = NSString(string: epTitle).size(withAttributes: [.font: epFont]).width
+                let badgeW = min(430, max(270, epTextW + 76))
+                let badgeRect = CGRect(x: size.width - badgeW - 18, y: 18, width: badgeW, height: 86)
+                cg.saveGState()
+                cg.translateBy(x: badgeRect.midX, y: badgeRect.midY)
+                cg.rotate(by: -2.2 * .pi / 180.0)
+                let br = CGRect(x: -badgeRect.width / 2, y: -badgeRect.height / 2, width: badgeRect.width, height: badgeRect.height)
+                let brushPath = UIBezierPath()
+                brushPath.move(to: CGPoint(x: br.minX + 12, y: br.minY + 6))
+                brushPath.addLine(to: CGPoint(x: br.maxX - 4, y: br.minY))
+                brushPath.addLine(to: CGPoint(x: br.maxX - 14, y: br.midY - 6))
+                brushPath.addLine(to: CGPoint(x: br.maxX + 4, y: br.midY + 8))
+                brushPath.addLine(to: CGPoint(x: br.maxX - 10, y: br.maxY - 2))
+                brushPath.addLine(to: CGPoint(x: br.minX, y: br.maxY + 4))
+                brushPath.addLine(to: CGPoint(x: br.minX + 16, y: br.midY + 6))
+                brushPath.addLine(to: CGPoint(x: br.minX - 6, y: br.midY - 10))
+                brushPath.close()
+                cg.setShadow(offset: CGSize(width: 0, height: 4), blur: 18, color: UIColor(red: 1.0, green: 0.05, blue: 0.12, alpha: 0.95).cgColor)
+                UIColor(red: 0.92, green: 0.04, blue: 0.10, alpha: 0.96).setFill()
+                brushPath.fill()
+                cg.restoreGState()
+
+                drawViralText(
+                    epTitle,
+                    in: CGRect(x: badgeRect.minX + 6, y: badgeRect.minY + 4, width: badgeRect.width - 12, height: badgeRect.height),
+                    font: epFont,
+                    fillColor: UIColor(red: 1.0, green: 0.90, blue: 0.08, alpha: 1.0),
+                    strokeColor: .black,
+                    strokeWidth: 14.0,
+                    glowColor: UIColor(red: 1.0, green: 0.25, blue: 0.0, alpha: 0.75),
+                    glowBlur: 12,
+                    alignment: .center,
+                    extraSlant: true
+                )
+
+                // 3. Bottom Electric Cyan-Blue -> Neon Magenta Energy Splash behind Title
+                cg.saveGState()
+                let splashRect = CGRect(x: 10, y: 562, width: size.width - 20, height: 138)
+                let splashPath = UIBezierPath(roundedRect: splashRect, cornerRadius: 42)
+                cg.setShadow(offset: .zero, blur: 32, color: UIColor(red: 0.0, green: 0.78, blue: 1.0, alpha: 0.85).cgColor)
+                splashPath.addClip()
+                let splashColors = [
+                    UIColor(red: 0.0, green: 0.76, blue: 1.0, alpha: 0.78).cgColor,
+                    UIColor(red: 0.38, green: 0.32, blue: 1.0, alpha: 0.72).cgColor,
+                    UIColor(red: 1.0, green: 0.10, blue: 0.78, alpha: 0.82).cgColor
+                ] as CFArray
+                if let sg = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: splashColors, locations: [0.0, 0.48, 1.0]) {
+                    cg.drawLinearGradient(
+                        sg,
+                        start: CGPoint(x: splashRect.minX, y: splashRect.midY),
+                        end: CGPoint(x: splashRect.maxX, y: splashRect.midY),
+                        options: []
+                    )
+                }
+                cg.restoreGState()
+
+                // 4. Bottom 3-Color Bold Italic 3D Headline (Trắng Glow Xanh -> Vàng Gold -> Hồng Neon)
+                var botSize: CGFloat = 94
+                if displayHeadline.count > 18 { botSize = 78 }
+                if displayHeadline.count > 28 { botSize = 62 }
+                if displayHeadline.count > 38 { botSize = 52 }
+                let botRect = CGRect(x: 24, y: 568, width: size.width - 48, height: 136)
+
+                if words.count >= 3 {
+                    let c1 = max(1, Int((Double(words.count) * 0.40).rounded()))
+                    let c2 = max(c1 + 1, min(words.count - 1, Int((Double(words.count) * 0.80).rounded())))
+                    let seg1 = words[0..<c1].joined(separator: " ")
+                    let seg2 = words[c1..<c2].joined(separator: " ")
+                    let seg3 = words[c2...].joined(separator: " ")
+
+                    let parts: [(text: String, fill: UIColor, glow: UIColor)] = [
+                        (seg1 + " ", .white, UIColor(red: 0.0, green: 0.82, blue: 1.0, alpha: 1.0)),
+                        (seg2 + " ", UIColor(red: 1.0, green: 0.88, blue: 0.08, alpha: 1.0), UIColor(red: 1.0, green: 0.56, blue: 0.0, alpha: 1.0)),
+                        (seg3, UIColor(red: 1.0, green: 0.30, blue: 0.90, alpha: 1.0), UIColor(red: 1.0, green: 0.05, blue: 0.68, alpha: 1.0))
+                    ]
+
+                    var fittedFontSize = botSize
+                    var fittedFont = heavyItalicFont(fittedFontSize)
+                    var totalW = parts.reduce(CGFloat(0)) { acc, p in
+                        acc + NSString(string: p.text).size(withAttributes: [.font: fittedFont]).width
+                    }
+                    let maxAllowedW = size.width - 56.0
+                    if totalW > maxAllowedW && totalW > 1 {
+                        fittedFontSize = max(34.0, (botSize * (maxAllowedW / totalW)).rounded(.down))
+                        fittedFont = heavyItalicFont(fittedFontSize)
+                        totalW = parts.reduce(CGFloat(0)) { acc, p in
+                            acc + NSString(string: p.text).size(withAttributes: [.font: fittedFont]).width
+                        }
+                    }
+
+                    var cursorX = max(24.0, (size.width - totalW) / 2.0)
+                    for part in parts {
+                        let w = NSString(string: part.text).size(withAttributes: [.font: fittedFont]).width + 18
+                        drawViralText(
+                            part.text,
+                            in: CGRect(x: cursorX, y: botRect.minY, width: w, height: botRect.height),
+                            font: fittedFont,
+                            fillColor: part.fill,
+                            strokeColor: .black,
+                            strokeWidth: 17.0,
+                            glowColor: part.glow,
+                            glowBlur: 28,
+                            alignment: .left,
+                            extraSlant: true
+                        )
+                        cursorX += w - 18
+                    }
+                } else {
+                    drawViralText(
+                        displayHeadline,
+                        in: botRect,
+                        font: heavyItalicFont(botSize),
+                        fillColor: .white,
+                        strokeColor: .black,
+                        strokeWidth: 17.0,
+                        glowColor: UIColor(red: 0.0, green: 0.82, blue: 1.0, alpha: 1.0),
+                        glowBlur: 28,
+                        alignment: .center,
+                        extraSlant: true
+                    )
+                }
             } else if isMangaMulti {
                 // STYLE B: Manga Chia Khung + Multi-Color Rainbow Neon Glow (Gold -> Purple -> Red like TÔI "ĂN" LUÔN CẢ BỆNH NHÂN!)
                 let fullHeadline = (split.top + " " + split.bottom)

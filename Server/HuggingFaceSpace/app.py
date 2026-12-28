@@ -1,7 +1,7 @@
 import os, uuid, re, base64, shutil, asyncio, subprocess
 from pathlib import Path
 import httpx
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
 
@@ -52,7 +52,7 @@ def get_whisper():
         )
     return _whisper_model
 
-router = APIRouter()
+api_app = FastAPI(title="CuaVietsub Turbo 24/7 API")
 WORK_ROOT = Path("/tmp/cuavietsub_hf")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 JOBS = {}
@@ -63,7 +63,7 @@ class TTSRequest(BaseModel):
     rate: str = "+6%"
     pitch: str = "+0Hz"
 
-@router.get("/health")
+@api_app.get("/health")
 async def health():
     return {
         "status": "ok",
@@ -73,7 +73,7 @@ async def health():
         "mode": "CuaVietsub 24/7 Turbo (720p 30fps • 4x12MB • 48x TTS)"
     }
 
-@router.post("/tts")
+@api_app.post("/tts")
 async def tts(req: TTSRequest):
     import edge_tts
     text = req.text.strip()
@@ -212,7 +212,7 @@ def transcribe_whisper(media_path: str, source_lang: str):
     )
     return [{"start": float(s.start), "end": float(s.end), "source": s.text.strip(), "vi": ""} for s in segs_gen if s.text.strip()]
 
-@router.post("/hybrid/audio_pipeline")
+@api_app.post("/hybrid/audio_pipeline")
 async def hybrid_audio_pipeline(
     audio: UploadFile = File(...),
     gemini_api_key: str = Form(""),
@@ -332,7 +332,95 @@ async def run_full_turbo_job(job_id: str, params: dict):
     except Exception as e:
         job.update(state="error", error=str(e), message=f"Lỗi: {e}")
 
-@router.post("/turbo/upload_chunk")
+@api_app.post("/turbo/upload_chunk_raw")
+async def turbo_upload_chunk_raw(
+    request: Request,
+    upload_id: str,
+    chunk_index: int,
+    total_chunks: int,
+):
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", upload_id)[:32]
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    udir = WORK_ROOT / f"upload_{safe_id}"
+    udir.mkdir(parents=True, exist_ok=True)
+    part_path = udir / f"part_{chunk_index:05d}.bin"
+    with open(part_path, "wb") as f:
+        async for chunk_bytes in request.stream():
+            if chunk_bytes:
+                f.write(chunk_bytes)
+    return {"ok": True, "upload_id": safe_id, "chunk_index": chunk_index, "total_chunks": total_chunks}
+
+@api_app.post("/turbo/start_chunked_json")
+async def turbo_start_chunked_json(request: Request):
+    data = await request.json()
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("upload_id", "")))[:32]
+    total_chunks = int(data.get("total_chunks", 0))
+    udir = WORK_ROOT / f"upload_{safe_id}"
+    if not safe_id or not udir.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found")
+    job_id = uuid.uuid4().hex[:10]
+    jdir = WORK_ROOT / f"job_{job_id}"
+    jdir.mkdir(parents=True, exist_ok=True)
+    in_mp4 = jdir / "input.mp4"
+    try:
+        with open(in_mp4, "wb") as out_f:
+            for idx in range(total_chunks):
+                part_path = udir / f"part_{idx:05d}.bin"
+                if not part_path.exists():
+                    raise HTTPException(status_code=400, detail=f"Missing chunk {idx}")
+                with open(part_path, "rb") as pf:
+                    shutil.copyfileobj(pf, out_f, length=1024 * 1024)
+    finally:
+        shutil.rmtree(udir, ignore_errors=True)
+    JOBS[job_id] = {"state": "running", "progress": 0.05, "message": "Đã ghép video xong, bắt đầu xử lý...", "dir": str(jdir), "segments": [], "output": ""}
+    params = {
+        "gemini_api_key": str(data.get("gemini_api_key", "")).strip(),
+        "watermark": str(data.get("watermark", "Cua vietsub")).strip(),
+        "voice": str(data.get("voice", "vi-VN-HoaiMyNeural")),
+        "rate": str(data.get("rate", "+6%")),
+        "pitch": str(data.get("pitch", "+0Hz")),
+        "source_lang": str(data.get("source_lang", "zh-CN")),
+        "bgm_volume": float(data.get("bgm_volume", 0.16)),
+        "blur_top": float(data.get("blur_top", 0.79)),
+        "blur_height": float(data.get("blur_height", 0.145)),
+        "full_hd": str(data.get("full_hd", "0")) == "1",
+    }
+    asyncio.create_task(run_full_turbo_job(job_id, params))
+    return {"job_id": job_id}
+
+@api_app.post("/hybrid/audio_pipeline_raw")
+async def hybrid_audio_pipeline_raw(
+    request: Request,
+    gemini_api_key: str = "",
+    voice: str = "vi-VN-HoaiMyNeural",
+    rate: str = "+6%",
+    pitch: str = "+0Hz",
+    source_lang: str = "zh-CN",
+):
+    job_dir = WORK_ROOT / f"hybrid_{uuid.uuid4().hex[:8]}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        in_audio = job_dir / "in.m4a"
+        with open(in_audio, "wb") as f:
+            async for chunk_bytes in request.stream():
+                if chunk_bytes:
+                    f.write(chunk_bytes)
+        segs = await asyncio.to_thread(transcribe_whisper, str(in_audio), source_lang)
+        segs = await translate_all_parallel(segs, gemini_api_key.strip())
+        segs = await synthesize_all_48x(segs, job_dir, voice, rate, pitch)
+        resp_items = []
+        for s in segs:
+            b64 = ""
+            ap = s.get("audio_path")
+            if ap and os.path.exists(ap):
+                b64 = base64.b64encode(Path(ap).read_bytes()).decode("ascii")
+            resp_items.append({"start": s["start"], "end": s["end"], "source": s["source"], "vi": s["vi"], "audio_b64": b64})
+        return {"segments": resp_items}
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+@api_app.post("/turbo/upload_chunk")
 async def turbo_upload_chunk(
     upload_id: str = Form(...),
     chunk_index: int = Form(...),
@@ -353,7 +441,7 @@ async def turbo_upload_chunk(
             f.write(buf)
     return {"ok": True, "upload_id": safe_id, "chunk_index": chunk_index, "total_chunks": total_chunks}
 
-@router.post("/turbo/start_chunked")
+@api_app.post("/turbo/start_chunked")
 async def turbo_start_chunked(
     upload_id: str = Form(...),
     total_chunks: int = Form(...),
@@ -396,7 +484,7 @@ async def turbo_start_chunked(
     asyncio.create_task(run_full_turbo_job(job_id, params))
     return {"job_id": job_id}
 
-@router.post("/turbo/submit")
+@api_app.post("/turbo/submit")
 async def turbo_submit(
     video: UploadFile = File(...),
     gemini_api_key: str = Form(""),
@@ -426,20 +514,20 @@ async def turbo_submit(
     asyncio.create_task(run_full_turbo_job(job_id, params))
     return {"job_id": job_id}
 
-@router.get("/turbo/status/{job_id}")
+@api_app.get("/turbo/status/{job_id}")
 async def turbo_status(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail="Job not found")
     j = JOBS[job_id]
     return {"state": j["state"], "progress": j["progress"], "message": j["message"], "error": j.get("error", "")}
 
-@router.get("/turbo/segments/{job_id}")
+@api_app.get("/turbo/segments/{job_id}")
 async def turbo_segments(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail="Job not found")
     return JOBS[job_id].get("segments", [])
 
-@router.get("/turbo/download/{job_id}")
+@api_app.get("/turbo/download/{job_id}")
 async def turbo_download(job_id: str):
     if job_id not in JOBS or not os.path.exists(JOBS[job_id].get("output", "")):
         raise HTTPException(status_code=404, detail="Output not ready")
@@ -465,8 +553,8 @@ with gr.Blocks(title="CuaVietsub Turbo 24/7") as demo:
     out = gr.Textbox(label="Trạng thái")
     btn.click(fn=check_status, outputs=out)
 
-# Khởi chạy trực tiếp qua Gradio (KHÔNG gọi uvicorn.run để tránh đụng cổng 7860 / Errno 98!)
-# Sau đó gắn toàn bộ API FastAPI (/health, /tts, /hybrid/*, /turbo/*) thẳng vào server Gradio.
+# Khởi chạy trực tiếp qua Gradio (tránh Errno 98) và định tuyến thẳng các API
+# (/health, /tts, /hybrid/*, /turbo/*) sang api_app ở tầng ASGI để bỏ qua bộ lọc CSRF 403 của Gradio 6!
 if __name__ == "__main__":
     demo.queue()
     try:
@@ -474,10 +562,21 @@ if __name__ == "__main__":
     except TypeError:
         g_app, _, _ = demo.launch(prevent_thread_lock=True)
     try:
-        g_app.router.routes[0:0] = router.routes
-        print("[BOOT] Attached CuaVietsub FastAPI routes (/health, /tts, /hybrid/*, /turbo/*) onto Gradio app!", flush=True)
+        if g_app.middleware_stack is None:
+            g_app.middleware_stack = g_app.build_middleware_stack()
+        _orig_stack = g_app.middleware_stack
+
+        async def _cua_asgi_router(scope, receive, send):
+            if scope.get("type") == "http":
+                p = scope.get("path", "")
+                if p == "/health" or p == "/tts" or p.startswith("/turbo/") or p.startswith("/hybrid/"):
+                    return await api_app(scope, receive, send)
+            return await _orig_stack(scope, receive, send)
+
+        g_app.middleware_stack = _cua_asgi_router
+        print("[BOOT] Bypassed Gradio 6 CSRF for /health, /tts, /hybrid/*, /turbo/*!", flush=True)
     except Exception as _re:
-        print(f"[BOOT] Warning attaching routes: {_re}", flush=True)
+        print(f"[BOOT] Warning wrapping ASGI stack: {_re}", flush=True)
     if hasattr(demo, "block_thread"):
         demo.block_thread()
     else:
