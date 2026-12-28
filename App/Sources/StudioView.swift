@@ -1067,6 +1067,7 @@ struct StudioView: View {
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
         let videoTypes = [UTType.movie.identifier, UTType.mpeg4Movie.identifier, UTType.quickTimeMovie.identifier, UTType.video.identifier]
+        let tempDir = FileStorageManager.shared.tempFolderURL
         for typeId in videoTypes where provider.hasItemConformingToTypeIdentifier(typeId) {
             provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, error in
                 if let error {
@@ -1074,7 +1075,7 @@ struct StudioView: View {
                     return
                 }
                 guard let url else { return }
-                let dest = FileStorageManager.shared.tempFolderURL
+                let dest = tempDir
                     .appendingPathComponent("drop_\(UUID().uuidString.prefix(6))_\(url.lastPathComponent)")
                 do {
                     if FileManager.default.fileExists(atPath: dest.path) { try FileManager.default.removeItem(at: dest) }

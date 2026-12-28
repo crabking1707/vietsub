@@ -226,6 +226,7 @@ struct SettingsView: View {
                     footer: Text("Mặc định TẮT: Giữ nguyên 100% tốc độ & thời lượng video gốc, tự tăng tốc nhẹ giọng đọc ở các câu dài để khớp thoại mượt mà.")
                 ) {
                     Toggle("Giảm tốc độ video mặc định (mặc định 0.6x)", isOn: $settings.slowDownVideoToMatchVoice)
+                        .tint(.cyan)
                     if settings.slowDownVideoToMatchVoice {
                         Picker("Tốc độ video", selection: $settings.defaultVideoSpeed) {
                             Text("0.6× (Mặc định)").tag(0.6)
@@ -235,7 +236,6 @@ struct SettingsView: View {
                         }
                         .pickerStyle(.segmented)
                     }
-                        .tint(.cyan)
                 }
 
                 Section(
