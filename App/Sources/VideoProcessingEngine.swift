@@ -149,6 +149,8 @@ final class VideoProcessingEngine: ObservableObject {
         statusDetail = "Đang phân tích video..."
 
         let watermarkText = settings.watermarkText
+        let watermarkXRatio = settings.watermarkXRatio
+        let watermarkYRatio = settings.watermarkYRatio
         let showWatermark = settings.showWatermark
         let sourceLang = settings.sourceLanguage
         let recogMode = RecognitionMode(rawValue: settings.recognitionMode) ?? .autoTurbo
@@ -462,6 +464,8 @@ final class VideoProcessingEngine: ObservableObject {
                                 chunkDir: chunkDir,
                                 outputURL: chunkOutURL,
                                 watermarkText: showWatermark ? watermarkText : "",
+                                watermarkXRatio: watermarkXRatio,
+                                watermarkYRatio: watermarkYRatio,
                                 bgmVolume: bgmVolume,
                                 blurTopRatio: blurTopRatio,
                                 blurHeightRatio: blurHeightRatio,
@@ -490,6 +494,8 @@ final class VideoProcessingEngine: ObservableObject {
                                     chunkDir: chunkDir,
                                     outputURL: chunkOutURL,
                                     watermarkText: showWatermark ? watermarkText : "",
+                                    watermarkXRatio: watermarkXRatio,
+                                    watermarkYRatio: watermarkYRatio,
                                     bgmVolume: bgmVolume,
                                     blurTopRatio: blurTopRatio,
                                     blurHeightRatio: blurHeightRatio,
@@ -814,13 +820,14 @@ final class VideoProcessingEngine: ObservableObject {
             }
             if rawSegments.count < 5 && recogMode != .ocrOnly {
                 if reportUI {
-                    self.statusDetail = "🎙️ Đang tách âm thanh 16kHz + lọc VAD + căn chỉnh lời thoại..."
+                    self.statusDetail = "🎙️ Đang tách âm 16kHz -> WSOLA 0.6× -> cắt khoảng lặng RMS & chép lời..."
                 }
                 let speechSegs = try? await self.transcribeChunkParallel(
                     asset: asset,
                     chunkStart: cStart,
                     chunkDuration: cDur,
                     sourceLang: sourceLang,
+                    geminiAPIKey: geminiKey,
                     workDir: cDir,
                     onProgress: { frac in
                         guard reportUI else { return }
@@ -1316,65 +1323,140 @@ final class VideoProcessingEngine: ObservableObject {
         chunkStart: Double,
         chunkDuration: Double,
         sourceLang: String,
+        geminiAPIKey: String = "",
         workDir: URL,
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
-        let auth: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { cont in
-            SFSpeechRecognizer.requestAuthorization { status in cont.resume(returning: status) }
-        }
-        guard auth == .authorized else {
-            throw NSError(domain: "CuaVietsub", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa cấp quyền Nhận diện Giọng nói trong Cài đặt iPhone."])
-        }
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLang)), recognizer.isAvailable else {
-            throw NSError(domain: "CuaVietsub", code: 402, userInfo: [NSLocalizedDescriptionKey: "Bộ nhận diện ngôn ngữ \(sourceLang) chưa sẵn sàng."])
-        }
-
         let isCJK = sourceLang.hasPrefix("zh") || sourceLang.hasPrefix("ja") || sourceLang.hasPrefix("ko")
         let sampleRate = 16000
+        let stretchRate = 0.6
         onProgress(0.05)
 
-        // STEP 1: Lightweight Audio Extraction (16kHz Mono 16-bit PCM directly from audio track, no video decode)
+        // BƯỚC 1: Tách âm thanh 16kHz Mono 16-bit PCM trực tiếp theo từng đoạn (nhẹ RAM iPhone)
         let pcmSamples = (try? await Self.extractPCM16kMono(asset: asset, start: chunkStart, duration: chunkDuration)) ?? []
         try Task.checkCancellation()
         onProgress(0.15)
 
-        var sliceURLs: [(idx: Int, relStart: Double, url: URL)] = []
+        var sliceURLs: [(idx: Int, stretchedStartSec: Double, url: URL, isStretched: Bool)] = []
 
         if !pcmSamples.isEmpty {
-            // STEP 2: On-Device VAD (Adaptive noise floor, skip silences/BGM, split at natural pauses into 6-14s clips)
-            let vadSegments = Self.detectVADSpeechSegments(samples: pcmSamples, sampleRate: sampleRate)
-            for (sIdx, seg) in vadSegments.enumerated() {
+            // BƯỚC 2: Giảm tốc âm thanh xuống 0.6× giữ nguyên cao độ giọng bằng WSOLA (Hann 800, hop 400, search ±160)
+            let stretchedPCM = Self.timeStretchWSOLA(samples: pcmSamples, rate: stretchRate)
+            try Task.checkCancellation()
+            onProgress(0.28)
+
+            // BƯỚC 3: Chia chunk ~90s tại đúng khoảng lặng nhỏ tiếng nhất (dò RMS cửa sổ 200ms trong ±6s)
+            let targetChunkSec: Double = geminiAPIKey.isEmpty ? 18.0 : 90.0
+            let rmsChunks = Self.splitAudioAtSilenceRMS(
+                samples: stretchedPCM,
+                sampleRate: sampleRate,
+                targetChunkSec: targetChunkSec,
+                searchWindowSec: 6.0
+            )
+
+            for (sIdx, seg) in rmsChunks.enumerated() {
                 try Task.checkCancellation()
-                let lo = max(0, min(seg.startSample, pcmSamples.count))
-                let hi = max(lo, min(seg.endSample, pcmSamples.count))
-                guard hi - lo >= sampleRate / 5 else { continue } // skip < 0.2s
-                let relStart = Double(lo) / Double(sampleRate)
-                let sliceBytes = Array(pcmSamples[lo..<hi]).withUnsafeBytes { Data($0) }
+                let lo = max(0, min(seg.startSample, stretchedPCM.count))
+                let hi = max(lo, min(seg.endSample, stretchedPCM.count))
+                guard hi - lo >= sampleRate / 4 else { continue }
+                let stretchedStartSec = Double(lo) / Double(sampleRate)
+                let sliceBytes = Array(stretchedPCM[lo..<hi]).withUnsafeBytes { Data($0) }
                 let wavData = Self.makeWAVData(fromPCM: sliceBytes, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16)
-                let url = workDir.appendingPathComponent("vad_slice_\(sIdx).wav")
+                let url = workDir.appendingPathComponent("wsola06_chunk_\(sIdx).wav")
                 try wavData.write(to: url, options: .atomic)
-                sliceURLs.append((sIdx, relStart, url))
+                sliceURLs.append((sIdx, stretchedStartSec, url, true))
             }
         }
 
-        // Safe fallback if audio track couldn't be decoded to raw PCM
-        if sliceURLs.isEmpty {
-            let sliceLen = 14.0
-            let sliceCount = max(1, Int(ceil(chunkDuration / sliceLen)))
-            for sIdx in 0..<sliceCount {
+        // BƯỚC 4A: Ưu tiên chép lời bằng Gemini Audio STT (temperature 0.1, JSON segments) nếu có Gemini API Key
+        if !geminiAPIKey.isEmpty && !sliceURLs.isEmpty {
+            var geminiAll: [[SubtitleSegment]] = Array(repeating: [], count: sliceURLs.count)
+            var geminiSuccessCount = 0
+            for (slotIdx, item) in sliceURLs.enumerated() {
                 try Task.checkCancellation()
-                let relStart = Double(sIdx) * sliceLen
-                let relDur = min(sliceLen, chunkDuration - relStart)
-                let url = workDir.appendingPathComponent("slice_\(sIdx).m4a")
-                try await exportAudioSlice(asset: asset, start: chunkStart + relStart, duration: relDur, outputURL: url)
-                sliceURLs.append((sIdx, relStart, url))
+                if let wavData = try? Data(contentsOf: item.url) {
+                    let segs = await Self.transcribeAudioChunkWithGemini(
+                        wavData: wavData,
+                        sourceLang: sourceLang,
+                        apiKey: geminiAPIKey
+                    )
+                    if !segs.isEmpty {
+                        geminiSuccessCount += 1
+                        let mapped = segs.map { seg -> SubtitleSegment in
+                            let origStart = (item.stretchedStartSec + seg.start) * stretchRate
+                            let origEnd = max(origStart + 0.20, (item.stretchedStartSec + seg.end) * stretchRate)
+                            return SubtitleSegment(
+                                start: min(chunkDuration, max(0.0, origStart)),
+                                end: min(chunkDuration, max(origStart + 0.20, origEnd)),
+                                sourceText: seg.text,
+                                vietnameseText: "",
+                                audioFileName: nil
+                            )
+                        }
+                        geminiAll[slotIdx] = mapped
+                    }
+                }
+                onProgress(0.30 + 0.68 * (Double(slotIdx + 1) / Double(max(1, sliceURLs.count))))
+            }
+            if geminiSuccessCount > 0 {
+                for item in sliceURLs { try? FileManager.default.removeItem(at: item.url) }
+                var merged = geminiAll.flatMap { $0 }.sorted { $0.start < $1.start }
+                for i in 0..<(max(0, merged.count - 1)) {
+                    if merged[i].end > merged[i + 1].start - 0.03 {
+                        merged[i].end = max(merged[i].start + 0.22, merged[i + 1].start - 0.03)
+                    }
+                }
+                return merged
+            }
+        }
+
+        // BƯỚC 4B: Fallback sang Apple SFSpeechRecognizer (vẫn tận dụng audio WSOLA 0.6× nghe rõ hơn + quy đổi ×0.6)
+        let auth: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { cont in
+            SFSpeechRecognizer.requestAuthorization { status in cont.resume(returning: status) }
+        }
+        guard auth == .authorized else {
+            for item in sliceURLs { try? FileManager.default.removeItem(at: item.url) }
+            throw NSError(domain: "CuaVietsub", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa cấp quyền Nhận diện Giọng nói trong Cài đặt iPhone."])
+        }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLang)), recognizer.isAvailable else {
+            for item in sliceURLs { try? FileManager.default.removeItem(at: item.url) }
+            throw NSError(domain: "CuaVietsub", code: 402, userInfo: [NSLocalizedDescriptionKey: "Bộ nhận diện ngôn ngữ \(sourceLang) chưa sẵn sàng."])
+        }
+
+        // Nếu đang là chunk dài 90s (từ Gemini path fail), cắt lại thành lát 18s cho Apple SFSpeechRecognizer
+        if sliceURLs.isEmpty || (!geminiAPIKey.isEmpty && !pcmSamples.isEmpty) {
+            for item in sliceURLs { try? FileManager.default.removeItem(at: item.url) }
+            sliceURLs.removeAll()
+            if !pcmSamples.isEmpty {
+                let stretchedPCM = Self.timeStretchWSOLA(samples: pcmSamples, rate: stretchRate)
+                let shortChunks = Self.splitAudioAtSilenceRMS(samples: stretchedPCM, sampleRate: sampleRate, targetChunkSec: 16.0, searchWindowSec: 3.0)
+                for (sIdx, seg) in shortChunks.enumerated() {
+                    let lo = max(0, min(seg.startSample, stretchedPCM.count))
+                    let hi = max(lo, min(seg.endSample, stretchedPCM.count))
+                    guard hi - lo >= sampleRate / 5 else { continue }
+                    let sliceBytes = Array(stretchedPCM[lo..<hi]).withUnsafeBytes { Data($0) }
+                    let wavData = Self.makeWAVData(fromPCM: sliceBytes, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16)
+                    let url = workDir.appendingPathComponent("apple_wsola_\(sIdx).wav")
+                    try wavData.write(to: url, options: .atomic)
+                    sliceURLs.append((sIdx, Double(lo) / Double(sampleRate), url, true))
+                }
+            } else {
+                let sliceLen = 14.0
+                let sliceCount = max(1, Int(ceil(chunkDuration / sliceLen)))
+                for sIdx in 0..<sliceCount {
+                    try Task.checkCancellation()
+                    let relStart = Double(sIdx) * sliceLen
+                    let relDur = min(sliceLen, chunkDuration - relStart)
+                    let url = workDir.appendingPathComponent("slice_\(sIdx).m4a")
+                    try await exportAudioSlice(asset: asset, start: chunkStart + relStart, duration: relDur, outputURL: url)
+                    sliceURLs.append((sIdx, relStart, url, false))
+                }
             }
         }
 
         guard !sliceURLs.isEmpty else { return [] }
-        onProgress(0.25)
+        onProgress(0.32)
 
-        // STEP 3 & 4: Parallel ASR (3 workers) + Millisecond Word-Level Timestamp Alignment
         var allSlices: [[SubtitleSegment]] = Array(repeating: [], count: sliceURLs.count)
         let totalSlices = sliceURLs.count
         var doneCount = 0
@@ -1387,46 +1469,287 @@ final class VideoProcessingEngine: ObservableObject {
                 let slotIdx = nextIdx
                 nextIdx += 1
                 group.addTask {
-                    let segs = await Self.recognizeShortAudioSlice(
+                    let rawSegs = await Self.recognizeShortAudioSlice(
                         recognizer: recognizer,
                         audioURL: item.url,
-                        offsetInChunk: item.relStart,
+                        offsetInChunk: item.stretchedStartSec,
                         isCJK: isCJK
                     )
                     try? FileManager.default.removeItem(at: item.url)
-                    return (slotIdx, segs)
+                    let scale = item.isStretched ? stretchRate : 1.0
+                    let mapped = rawSegs.map { seg in
+                        SubtitleSegment(
+                            start: seg.start * scale,
+                            end: max(seg.start * scale + 0.22, seg.end * scale),
+                            sourceText: seg.sourceText,
+                            vietnameseText: seg.vietnameseText,
+                            audioFileName: seg.audioFileName
+                        )
+                    }
+                    return (slotIdx, mapped)
                 }
             }
             for await (slotIdx, segs) in group {
                 allSlices[slotIdx] = segs
                 doneCount += 1
-                onProgress(0.25 + 0.75 * (Double(doneCount) / Double(max(1, totalSlices))))
+                onProgress(0.32 + 0.68 * (Double(doneCount) / Double(max(1, totalSlices))))
                 if nextIdx < sliceURLs.count {
                     let item = sliceURLs[nextIdx]
                     let nextSlotIdx = nextIdx
                     nextIdx += 1
                     group.addTask {
-                        let segs = await Self.recognizeShortAudioSlice(
+                        let rawSegs = await Self.recognizeShortAudioSlice(
                             recognizer: recognizer,
                             audioURL: item.url,
-                            offsetInChunk: item.relStart,
+                            offsetInChunk: item.stretchedStartSec,
                             isCJK: isCJK
                         )
                         try? FileManager.default.removeItem(at: item.url)
-                        return (nextSlotIdx, segs)
+                        let scale = item.isStretched ? stretchRate : 1.0
+                        let mapped = rawSegs.map { seg in
+                            SubtitleSegment(
+                                start: seg.start * scale,
+                                end: max(seg.start * scale + 0.22, seg.end * scale),
+                                sourceText: seg.sourceText,
+                                vietnameseText: seg.vietnameseText,
+                                audioFileName: seg.audioFileName
+                            )
+                        }
+                        return (nextSlotIdx, mapped)
                     }
                 }
             }
         }
 
         var merged = allSlices.flatMap { $0 }.sorted { $0.start < $1.start }
-        // Guarantee strictly non-overlapping millisecond timestamps across VAD slice boundaries
         for i in 0..<(max(0, merged.count - 1)) {
             if merged[i].end > merged[i + 1].start - 0.03 {
                 merged[i].end = max(merged[i].start + 0.25, merged[i + 1].start - 0.03)
             }
         }
         return merged
+    }
+
+    /// BƯỚC 2: WSOLA Pitch-Preserving Time-Stretch (0.6×): Hann 800 mẫu (50ms), hop 400 mẫu (25ms), dò pha ±160 mẫu (±10ms)
+    nonisolated static func timeStretchWSOLA(samples: [Int16], rate: Double = 0.6) -> [Int16] {
+        guard samples.count > 1600, rate > 0.2, rate < 1.0 else { return samples }
+        let winSize = 800
+        let synthHop = 400
+        let analysisHop = max(1, Int((Double(synthHop) * rate).rounded()))
+        let searchTol = 160
+
+        var hann = [Float](repeating: 0, count: winSize)
+        let twoPi = Float.pi * 2.0
+        for i in 0..<winSize {
+            hann[i] = 0.5 * (1.0 - cosf(twoPi * Float(i) / Float(winSize - 1)))
+        }
+
+        let inFloat: [Float] = samples.map { Float($0) / 32768.0 }
+        let outLen = Int(Double(samples.count) / rate) + winSize
+        var outBuf = [Float](repeating: 0, count: outLen)
+        var normBuf = [Float](repeating: 0, count: outLen)
+
+        var outPos = 0
+        var inNominal = 0
+        var prevInEnd = 0
+        let maxInStart = max(0, inFloat.count - winSize)
+
+        while inNominal <= maxInStart && outPos + winSize <= outLen {
+            var bestIn = inNominal
+            if outPos > 0 {
+                // Đoạn tham chiếu nối tiếp tự nhiên của khung trước (natural continuation)
+                let refStart = min(maxInStart, max(0, prevInEnd - synthHop))
+                let loSearch = max(0, inNominal - searchTol)
+                let hiSearch = min(maxInStart, inNominal + searchTol)
+                var bestCorr: Float = -Float.greatestFiniteMagnitude
+
+                // Dò bước 2 mẫu để tăng tốc 2× trên CPU iPhone mà vẫn cực mượt
+                var cand = loSearch
+                while cand <= hiSearch {
+                    var dot: Float = 0
+                    var e1: Float = 1e-6
+                    var e2: Float = 1e-6
+                    var k = 0
+                    while k < synthHop {
+                        let a = inFloat[refStart + k]
+                        let b = inFloat[cand + k]
+                        dot += a * b
+                        e1 += a * a
+                        e2 += b * b
+                        k += 2
+                    }
+                    let corr = dot / sqrtf(e1 * e2)
+                    if corr > bestCorr {
+                        bestCorr = corr
+                        bestIn = cand
+                    }
+                    cand += 2
+                }
+            }
+
+            for i in 0..<winSize {
+                let w = hann[i]
+                outBuf[outPos + i] += inFloat[bestIn + i] * w
+                normBuf[outPos + i] += w
+            }
+
+            prevInEnd = bestIn + winSize
+            outPos += synthHop
+            inNominal += analysisHop
+        }
+
+        let finalLen = min(outLen, outPos + synthHop)
+        var result = [Int16](repeating: 0, count: finalLen)
+        for i in 0..<finalLen {
+            let v = normBuf[i] > 1e-4 ? (outBuf[i] / normBuf[i]) : outBuf[i]
+            let clamped = max(-1.0, min(1.0, v))
+            result[i] = Int16(clamped * 32767.0)
+        }
+        return result
+    }
+
+    /// BƯỚC 3: Chia đoạn thông minh tại khoảng lặng (RMS cửa sổ 200ms trong vùng ±6s quanh điểm cắt mục tiêu)
+    nonisolated static func splitAudioAtSilenceRMS(
+        samples: [Int16],
+        sampleRate: Int = 16000,
+        targetChunkSec: Double = 90.0,
+        searchWindowSec: Double = 6.0
+    ) -> [(startSample: Int, endSample: Int)] {
+        guard !samples.isEmpty else { return [] }
+        let targetLen = max(sampleRate * 5, Int(targetChunkSec * Double(sampleRate)))
+        if samples.count <= targetLen {
+            return [(0, samples.count)]
+        }
+        let searchPad = Int(searchWindowSec * Double(sampleRate))
+        let rmsWin = max(160, (sampleRate * 200) / 1000) // 200ms = 3200 mẫu ở 16kHz
+        let rmsStep = max(80, rmsWin / 2)
+
+        var chunks: [(startSample: Int, endSample: Int)] = []
+        var cursor = 0
+        while cursor < samples.count {
+            let remaining = samples.count - cursor
+            if remaining <= targetLen + searchPad {
+                chunks.append((cursor, samples.count))
+                break
+            }
+            let idealCut = cursor + targetLen
+            let lo = max(cursor + sampleRate * 3, idealCut - searchPad)
+            let hi = min(samples.count - rmsWin, idealCut + searchPad)
+
+            var bestCut = idealCut
+            var minRMS: Double = Double.greatestFiniteMagnitude
+            if lo < hi {
+                var pos = lo
+                while pos <= hi {
+                    var sumSq: Double = 0
+                    let endPos = min(samples.count, pos + rmsWin)
+                    var j = pos
+                    while j < endPos {
+                        let v = Double(samples[j])
+                        sumSq += v * v
+                        j += 4
+                    }
+                    if sumSq < minRMS {
+                        minRMS = sumSq
+                        bestCut = pos + rmsWin / 2
+                    }
+                    pos += rmsStep
+                }
+            }
+            chunks.append((cursor, bestCut))
+            cursor = bestCut
+        }
+        return chunks
+    }
+
+    /// BƯỚC 4A: Chép lời nguyên bản từng chunk WAV 0.6× bằng Gemini Audio STT (temperature 0.1, JSON segments)
+    nonisolated private static func transcribeAudioChunkWithGemini(
+        wavData: Data,
+        sourceLang: String,
+        apiKey: String
+    ) async -> [(start: Double, end: Double, text: String)] {
+        guard !apiKey.isEmpty, wavData.count > 1000, wavData.count < 16_000_000 else { return [] }
+        let b64 = wavData.base64EncodedString()
+        let models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+        let prompt = """
+        Chép lời thoại nguyên bản từ đoạn âm thanh (đã làm chậm 0.6×) bằng đúng ngôn ngữ gốc (\(sourceLang)).
+        QUY TẮC BẮT BUỘC:
+        - CHỈ chép lời nguyên bản, KHÔNG dịch sang tiếng Việt ở bước này.
+        - Chia câu gọn khoảng 2–6 giây trên đoạn âm thanh này, trả mốc start/end theo giây (số thực).
+        - KHÔNG bịa lời ở đoạn im lặng hoặc nhạc không lời.
+        - Trả về đúng JSON {"segments": [{"start": 0.0, "end": 3.2, "text": "..."}]}.
+        """
+        let body: [String: Any] = [
+            "contents": [[
+                "parts": [
+                    ["text": prompt],
+                    ["inlineData": ["mimeType": "audio/wav", "data": b64]]
+                ]
+            ]],
+            "generationConfig": [
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+                "responseSchema": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "segments": [
+                            "type": "ARRAY",
+                            "items": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "start": ["type": "NUMBER"],
+                                    "end": ["type": "NUMBER"],
+                                    "text": ["type": "STRING"]
+                                ],
+                                "required": ["start", "end", "text"]
+                            ]
+                        ]
+                    ],
+                    "required": ["segments"]
+                ]
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return [] }
+
+        for model in models {
+            for url in GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey) {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 45
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = bodyData
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200...299).contains(code),
+                          let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let cands = json["candidates"] as? [[String: Any]],
+                          let content = cands.first?["content"] as? [String: Any],
+                          let parts = content["parts"] as? [[String: Any]],
+                          let rawTxt = parts.first?["text"] as? String else { continue }
+                    let cleaned = rawTxt
+                        .replacingOccurrences(of: "```json", with: "")
+                        .replacingOccurrences(of: "```", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let jData = cleaned.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any],
+                          let arr = obj["segments"] as? [[String: Any]] else { continue }
+                    var out: [(start: Double, end: Double, text: String)] = []
+                    for item in arr {
+                        let st = (item["start"] as? Double) ?? (item["start"] as? NSNumber)?.doubleValue
+                        let en = (item["end"] as? Double) ?? (item["end"] as? NSNumber)?.doubleValue
+                        let tx = (item["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if let st, let en, !tx.isEmpty, en > st {
+                            out.append((start: st, end: en, text: tx))
+                        }
+                    }
+                    if !out.isEmpty { return out }
+                } catch {
+                    continue
+                }
+            }
+        }
+        return []
     }
 
     /// STEP 1 (Audio Extraction): Decode only the audio track into lightweight 16kHz Mono 16-bit PCM.
@@ -1800,8 +2123,45 @@ final class VideoProcessingEngine: ObservableObject {
                         output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
                     }
                 }
-                onProgress(Double(b + 1) / Double(totalBatches))
+                // Tự động retry 1 lượt cho các id bị thiếu trong lô trước khi fallback
+                let missingLocal = (0..<batchSlice.count).filter { translatedMap[lo + $0] == nil }
+                if !missingLocal.isEmpty && missingLocal.count < batchSlice.count {
+                    let retrySlice = missingLocal.map { batchSlice[$0] }
+                    let retryMap = await Self.translateBatchCapCutAI(
+                        batch: retrySlice,
+                        baseIndex: 0,
+                        previousContext: prevTranslated,
+                        storyGlossary: storyGlossary,
+                        apiKey: geminiAPIKey,
+                        sourceLang: sourceLang,
+                        aiStyle: aiStyle,
+                        aiPronouns: aiPronouns,
+                        tightDuration: tightDuration,
+                        antiRepeat: antiRepeat,
+                        isGuZhenRen: isGuZhenRenContext
+                    )
+                    for (rIdx, localIdx) in missingLocal.enumerated() {
+                        if let vi = retryMap[rIdx], !vi.isEmpty {
+                            var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
+                            cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
+                            output[lo + localIdx].vietnameseText = cleaned
+                        }
+                    }
+                }
+                onProgress(Double(b + 1) / Double(totalBatches) * 0.90)
             }
+
+            // BƯỚC 7 (Hậu kiểm tự động): Đo CPS > 20, quét lặp 2 từ mở đầu (bigram) & từ đệm dịch máy -> rút gọn / viết lại
+            if tightDuration || antiRepeat {
+                output = await Self.postEditTranslatedSegmentsWithGemini(
+                    output,
+                    contextSheet: storyGlossary,
+                    apiKey: geminiAPIKey,
+                    isGuZhenRen: isGuZhenRenContext
+                )
+            }
+            onProgress(1.0)
             return output
         }
 
@@ -1903,14 +2263,17 @@ final class VideoProcessingEngine: ObservableObject {
         let prevArr: [[String: Any]] = previousContext.map { ["orig": $0.orig, "vi": $0.vi] }
         let batchArr: [[String: Any]] = batch.enumerated().map { (offset, seg) in
             let dur = (max(0.2, seg.end - seg.start) * 100.0).rounded() / 100.0
+            let maxChars = max(10, Int((dur * 18.0).rounded()))
             return [
                 "id": baseIndex + offset,
                 "dur": dur,
+                "maxChars": maxChars,
                 "text": seg.sourceText
             ]
         }
         let payloadInput: [String: Any] = [
-            "previousContext": prevArr,
+            "context_sheet": storyGlossary,
+            "previous_context_do_not_translate": prevArr,
             "batch": batchArr
         ]
         guard let inputData = try? JSONSerialization.data(withJSONObject: payloadInput),
@@ -2028,10 +2391,12 @@ final class VideoProcessingEngine: ObservableObject {
         }
         let sampleText = sampled.joined(separator: "\n")
         let prompt = """
-        Phân tích nhanh kịch bản phụ đề tiếng Trung dưới đây để lập Bảng Thuật Ngữ & Tên Nhân Vật thống nhất cho cả bộ phim (trả về ngắn gọn dạng văn bản dưới 12 dòng):
-        1. Thể loại & bối cảnh (VD: Tu tiên / Cổ Chân Nhân / Học đường hiện đại / Gaming / Ký túc xá sinh tồn / Hệ thống...).
-        2. Danh sách TÊN NHÂN VẬT & địa danh / tông môn (kèm sửa lỗi nhận diện chữ OCR/ASR nếu có) sang Hán-Việt CHUẨN (TUYỆT ĐỐI không dịch nghĩa đen tên người! VD: 汉北塔/韩贝塔 -> Hàn Bối Tháp, 方源/起源(tên người) -> Phương Nguyên, 白凝冰/白色冰 -> Bạch Ngưng Băng, 萧炎 -> Tiêu Viêm, 韩立 -> Hàn Lập, 叶凡 -> Diệp Phàm, 石昊 -> Thạch Hạo).
-        3. Quy tắc xưng hô chính giữa các nhân vật (VD: Phương Nguyên - Bạch Ngưng Băng: ta - ngươi; Nam chính - Hoa khôi: tôi - cậu / anh - em).
+        Phân tích toàn cảnh kịch bản phụ đề dưới đây và khóa "Bản đồ Ngữ cảnh & Xưng hô" dạng JSON ngắn gọn (dưới 15 dòng) gồm đủ 5 mục:
+        1. "genre" & "tone": Thể loại & giọng điệu (VD: Anime đối kháng / Tu tiên / Học đường / Vlog / Review).
+        2. "characters": Danh sách nhân vật, địa danh, tông môn sang Hán-Việt CHUẨN (sửa lỗi OCR/ASR, KHÔNG dịch nghĩa đen tên người).
+        3. "relationships": Vai vế & quan hệ (ngang hàng, trên-dưới, thân mật hay trang trọng).
+        4. "pronoun_rules": Bảng gán chủ ngữ & xưng hô CỐ ĐỊNH xuyên suốt cho từng cặp nhân vật và ngôi thứ 3 (VD: ta - ngươi, tôi - cậu, anh - em, hắn/gã).
+        5. "pro_drop": Quy tắc lược bỏ chủ ngữ ẩn tự nhiên khi cùng 1 nhân vật hành động qua nhiều câu liền kề.
 
         Kịch bản mẫu:
         \(sampleText.prefix(4500))
@@ -2054,6 +2419,206 @@ final class VideoProcessingEngine: ObservableObject {
             return ""
         }
         return txt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// BƯỚC 7 (Hậu kiểm & Tự đối chiếu toàn diện):
+    /// 1) Quét câu vượt >20 CPS, lặp 2 từ mở đầu, dính từ đệm dịch máy, hoặc lệch tỷ lệ nghĩa orig/vi -> gửi kèm orig + prev + next cho AI tự đối chiếu & sửa.
+    /// 2) Tự phát hiện tên riêng/xưng hô bị lệch giữa các câu và trả về bảng Find/Replace đồng bộ toàn tập trước khi lồng tiếng.
+    nonisolated private static func postEditTranslatedSegmentsWithGemini(
+        _ segments: [SubtitleSegment],
+        contextSheet: String,
+        apiKey: String,
+        isGuZhenRen: Bool
+    ) async -> [SubtitleSegment] {
+        guard !segments.isEmpty, !apiKey.isEmpty,
+              let url = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: apiKey).first else {
+            return segments
+        }
+
+        let fillerWords = ["thực sự", "thật sự", "vô cùng", "cực kỳ", "rất là", "bạn thấy đấy", "bạn biết đấy", "về cơ bản", "một cách nhanh chóng"]
+        var flagged: [(idx: Int, reason: String, maxChars: Int)] = []
+        var prevBigram = ""
+
+        for (i, seg) in segments.enumerated() {
+            let vi = seg.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let orig = seg.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !vi.isEmpty else { continue }
+            let dur = max(0.3, seg.end - seg.start)
+            let cps = Double(vi.count) / dur
+            let maxChars = max(10, Int((dur * 18.0).rounded()))
+            let words = vi.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let bigram = words.count >= 2 ? "\(words[0]) \(words[1])" : ""
+            let lower = vi.lowercased()
+
+            var reasons: [String] = []
+            if cps > 20.5 && vi.count > maxChars + 4 {
+                reasons.append("quá dài (\(vi.count) ký tự > maxChars \(maxChars))")
+            }
+            if !bigram.isEmpty && bigram == prevBigram {
+                reasons.append("lặp 2 từ mở đầu '\(bigram)'")
+            }
+            if fillerWords.contains(where: { lower.contains($0) }) {
+                reasons.append("dính từ đệm dịch máy")
+            }
+            // Kiểm tra nghi ngờ sót nghĩa hoặc dịch quá lan man so với câu gốc
+            if orig.count >= 6 {
+                let origIsCJK = orig.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+                if origIsCJK && vi.count < max(4, orig.count) {
+                    reasons.append("nghi thiếu ý so với câu gốc")
+                } else if !origIsCJK && vi.count < max(4, orig.count / 3) {
+                    reasons.append("nghi sót nghĩa so với câu gốc")
+                }
+            }
+            prevBigram = bigram
+
+            if !reasons.isEmpty {
+                flagged.append((idx: i, reason: reasons.joined(separator: ", "), maxChars: maxChars))
+                if flagged.count >= 40 { break }
+            }
+        }
+
+        // Luôn lấy thêm tối đa 15 dòng mẫu rải đều để AI quét đồng bộ tên nhân vật & xưng hô (Find/Replace toàn tập)
+        var sampleLines: [String] = []
+        let sampleCount = min(15, segments.count)
+        if sampleCount > 0 {
+            let step = max(1, segments.count / sampleCount)
+            for idx in stride(from: 0, to: segments.count, by: step).prefix(sampleCount) {
+                sampleLines.append("[\(idx)] \(segments[idx].vietnameseText)")
+            }
+        }
+
+        guard !flagged.isEmpty || segments.count >= 12 else { return segments }
+
+        let itemsPayload: [[String: Any]] = flagged.map { f in
+            let prevText = f.idx > 0 ? segments[f.idx - 1].vietnameseText : ""
+            let nextText = (f.idx + 1) < segments.count ? segments[f.idx + 1].vietnameseText : ""
+            return [
+                "id": f.idx,
+                "orig": segments[f.idx].sourceText,
+                "vi": segments[f.idx].vietnameseText,
+                "maxChars": f.maxChars,
+                "issue": f.reason,
+                "prev": prevText,
+                "next": nextText
+            ]
+        }
+        let itemStr: String = {
+            guard !itemsPayload.isEmpty,
+                  let d = try? JSONSerialization.data(withJSONObject: itemsPayload),
+                  let s = String(data: d, encoding: .utf8) else { return "[]" }
+            return s
+        }()
+
+        let prompt = """
+        Thực hiện HẬU KIỂM & ĐỐI CHIẾU TỰ ĐỘNG bản dịch phụ đề tiếng Việt.
+        Bản đồ ngữ cảnh & xưng hô bắt buộc:
+        \(contextSheet.prefix(1200))
+
+        Nhiệm vụ 1 ("fixes"): Đối chiếu "orig" (câu gốc) với "vi" (bản dịch) trong danh sách bị gắn cờ dưới đây:
+        - Nếu nghi sót nghĩa / lệch vai vế: dịch lại chuẩn nghĩa theo "orig" và đúng xưng hô trong bản đồ ngữ cảnh.
+        - Nếu quá dài: rút gọn dưới "maxChars" nhưng vẫn đủ ý.
+        - Nếu lặp 2 từ mở đầu hoặc dính từ đệm dịch máy: đổi cách diễn đạt tự nhiên khớp "prev" và "next".
+
+        Nhiệm vụ 2 ("replacements"): Rà nhanh các dòng mẫu toàn tập dưới đây; nếu phát hiện tên nhân vật bị viết sai/không đồng nhất (VD: 2 cách viết khác nhau) hoặc đại từ sai rõ rệt, trả về cặp {"find": "...", "replace": "..."} để tự động thay thế đồng bộ toàn tập (để mảng rỗng [] nếu đã đồng nhất).
+
+        Dòng mẫu toàn tập:
+        \(sampleLines.joined(separator: "\n"))
+
+        Danh sách câu cần đối chiếu & sửa:
+        \(itemStr)
+        """
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": prompt]]]],
+            "generationConfig": [
+                "temperature": 0.15,
+                "responseMimeType": "application/json",
+                "responseSchema": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "fixes": [
+                            "type": "ARRAY",
+                            "items": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "id": ["type": "INTEGER"],
+                                    "vi": ["type": "STRING"]
+                                ],
+                                "required": ["id", "vi"]
+                            ]
+                        ],
+                        "replacements": [
+                            "type": "ARRAY",
+                            "items": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "find": ["type": "STRING"],
+                                    "replace": ["type": "STRING"]
+                                ],
+                                "required": ["find", "replace"]
+                            ]
+                        ]
+                    ],
+                    "required": ["fixes", "replacements"]
+                ]
+            ]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cands = json["candidates"] as? [[String: Any]],
+              let content = cands.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let rawTxt = parts.first?["text"] as? String else {
+            return segments
+        }
+        let cleaned = rawTxt
+            .replacingOccurrences(of: "```json", with: "")
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let objData = cleaned.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: objData) as? [String: Any] else {
+            return segments
+        }
+
+        var result = segments
+
+        // Áp dụng các dòng đã đối chiếu & sửa (fixes)
+        if let rows = obj["fixes"] as? [[String: Any]] {
+            let allowed = Set(flagged.map(\.idx))
+            for row in rows {
+                let rowId: Int? = (row["id"] as? Int) ?? (row["id"] as? NSNumber)?.intValue
+                if let id = rowId, allowed.contains(id), let vi = row["vi"] as? String {
+                    let t = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRen)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty && !t.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                        result[id].vietnameseText = t
+                    }
+                }
+            }
+        }
+
+        // Áp dụng Tìm/Thay thế đồng bộ tên riêng & xưng hô toàn tập (replacements)
+        if let reps = obj["replacements"] as? [[String: Any]] {
+            for rep in reps {
+                let findStr = (rep["find"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let replaceStr = (rep["replace"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                // An toàn: chỉ thay thế cụm >= 2 ký tự và khác nhau để tránh sửa nhầm chữ đơn
+                guard findStr.count >= 2, !replaceStr.isEmpty, findStr != replaceStr else { continue }
+                for i in result.indices {
+                    if result[i].vietnameseText.contains(findStr) {
+                        result[i].vietnameseText = result[i].vietnameseText.replacingOccurrences(of: findStr, with: replaceStr)
+                    }
+                }
+            }
+        }
+
+        return result
     }
 
     /// Normalizes common OCR/ASR mangled Chinese character names BEFORE Free Google Translate so names stay accurate Hán-Việt
@@ -2796,6 +3361,8 @@ final class VideoProcessingEngine: ObservableObject {
         chunkDir: URL,
         outputURL: URL,
         watermarkText: String,
+        watermarkXRatio: Double = 0.024,
+        watermarkYRatio: Double = 0.028,
         bgmVolume: Float,
         blurTopRatio: Double,
         blurHeightRatio: Double,
@@ -3112,7 +3679,7 @@ final class VideoProcessingEngine: ObservableObject {
             heightRatio: blurHeightRatio,
             alpha: turboFastRender ? 0.93 : 0.28
         ).cropped(to: stripRect)
-        let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText)
+        let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText, xRatio: watermarkXRatio, yRatio: watermarkYRatio)
         let renderCIContext: CIContext = {
             let opts: [CIContextOption: Any] = [
                 .cacheIntermediates: false,
@@ -3625,17 +4192,31 @@ final class VideoProcessingEngine: ObservableObject {
         content = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
 
         func parseTimecode(_ raw: String) -> Double? {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: ",", with: ".")
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? trimmed
+            let clean = token.replacingOccurrences(of: ",", with: ".")
             let parts = clean.split(separator: ":")
-            guard parts.count == 3,
-                  let h = Double(parts[0]),
-                  let m = Double(parts[1]),
-                  let s = Double(parts[2]) else { return nil }
-            return h * 3600.0 + m * 60.0 + s
+            if parts.count == 3,
+               let h = Double(parts[0]),
+               let m = Double(parts[1]),
+               let s = Double(parts[2]) {
+                return h * 3600.0 + m * 60.0 + s
+            }
+            if parts.count == 2,
+               let m = Double(parts[0]),
+               let s = Double(parts[1]) {
+                return m * 60.0 + s
+            }
+            return nil
         }
 
-        let blocks = content.components(separatedBy: "\n\n")
+        // Chuẩn hóa dòng trống có khoảng trắng trước khi tách khối
+        let normalizedContent = content.replacingOccurrences(
+            of: "\n[ \t]+\n",
+            with: "\n\n",
+            options: .regularExpression
+        )
+        let blocks = normalizedContent.components(separatedBy: "\n\n")
         var rawItems: [(start: Double, end: Double, text: String)] = []
         rawItems.reserveCapacity(blocks.count)
 
@@ -3653,7 +4234,7 @@ final class VideoProcessingEngine: ObservableObject {
             let timeParts = lines[arrowIdx].components(separatedBy: "-->")
             guard timeParts.count >= 2,
                   let st = parseTimecode(timeParts[0]),
-                  let en = parseTimecode(timeParts[1].components(separatedBy: " ").first ?? timeParts[1]) else { continue }
+                  let en = parseTimecode(timeParts[1]) else { continue }
 
             let textLines = lines[(arrowIdx + 1)...].joined(separator: " ")
             // Gỡ thẻ HTML cơ bản như <i>, <b>, <font ...>
@@ -4109,7 +4690,7 @@ final class VideoProcessingEngine: ObservableObject {
         return CIImage(image: img) ?? CIImage.empty()
     }
 
-    private static func makeWatermarkCIImage(size: CGSize, text: String) -> CIImage {
+    private static func makeWatermarkCIImage(size: CGSize, text: String, xRatio: Double = 0.024, yRatio: Double = 0.028) -> CIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
@@ -4126,7 +4707,13 @@ final class VideoProcessingEngine: ObservableObject {
                 .strokeWidth: -3.0,
                 .shadow: shadow
             ]
-            NSString(string: text).draw(at: CGPoint(x: size.width * 0.024, y: size.height * 0.028), withAttributes: attrs)
+            let nsText = NSString(string: text)
+            let textSize = nsText.size(withAttributes: attrs)
+            let maxX = max(4.0, size.width - textSize.width - 4.0)
+            let maxY = max(4.0, size.height - textSize.height - 4.0)
+            let drawX = max(4.0, min(maxX, size.width * CGFloat(xRatio)))
+            let drawY = max(4.0, min(maxY, size.height * CGFloat(yRatio)))
+            nsText.draw(at: CGPoint(x: drawX, y: drawY), withAttributes: attrs)
         }
         return CIImage(image: img) ?? CIImage.empty()
     }

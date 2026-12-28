@@ -63,7 +63,7 @@ struct SavedMediaItem: Identifiable, Hashable {
 enum RecognitionMode: String, CaseIterable, Identifiable, Sendable {
     case autoTurbo = "Tự động Siêu Tốc (Quét sub + Giọng)"
     case ocrOnly = "Chỉ quét sub gốc (Nhanh nhất cho phim Trung)"
-    case speechOnly = "Chỉ nhận diện giọng nói (Video không có sub)"
+    case speechOnly = "Chỉ nhận diện giọng nói (WSOLA 0.6× + AI STT)"
     var id: String { rawValue }
 }
 
@@ -231,6 +231,8 @@ enum CloudTurboMode: String, CaseIterable, Identifiable, Sendable {
 final class AppSettings: ObservableObject {
     @AppStorage("watermarkText") var watermarkText: String = "Cua vietsub"
     @AppStorage("showWatermark") var showWatermark: Bool = true
+    @AppStorage("watermarkXRatio_v1") var watermarkXRatio: Double = 0.024
+    @AppStorage("watermarkYRatio_v1") var watermarkYRatio: Double = 0.028
     @AppStorage("sourceLanguage") var sourceLanguage: String = "zh-CN"
     @AppStorage("recognitionMode") var recognitionMode: String = RecognitionMode.autoTurbo.rawValue
     @AppStorage("speechRate") var speechRate: Double = 0.55

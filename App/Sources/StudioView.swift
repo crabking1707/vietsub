@@ -900,21 +900,23 @@ struct StudioView: View {
             let barTop = max(0.0, min(h - barH, h * CGFloat(settings.blurTopRatio)))
 
             ZStack(alignment: .topLeading) {
+                if settings.showWatermark && !settings.watermarkText.isEmpty {
+                    let wmX = max(4.0, min(max(4.0, w - 70.0), w * CGFloat(settings.watermarkXRatio)))
+                    let wmY = max(4.0, min(max(4.0, h - 24.0), h * CGFloat(settings.watermarkYRatio)))
+                    Text(settings.watermarkText)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .shadow(color: .black, radius: 2, x: 1, y: 1)
+                        .offset(x: wmX, y: wmY)
+                }
+
                 HStack {
-                    if settings.showWatermark && !settings.watermarkText.isEmpty {
-                        Text(settings.watermarkText)
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.white)
-                            .shadow(color: .black, radius: 2, x: 1, y: 1)
-                            .padding(.leading, 12)
-                            .padding(.top, 10)
-                    }
                     Spacer()
                     if !engine.isProcessing {
                         HStack(spacing: 4) {
                             Image(systemName: "hand.draw.fill")
                                 .font(.system(size: 10, weight: .bold))
-                            Text("Chạm chỉnh sub")
+                            Text("Chỉnh sub & logo")
                                 .font(.system(size: 10, weight: .bold))
                         }
                         .foregroundColor(.white)
@@ -1340,11 +1342,14 @@ private struct SubtitlePositionEditorSheet: View {
     @State private var timeObserver: Any? = nil
     @State private var dragStartTopRatio: Double? = nil
     @State private var isDraggingBar: Bool = false
+    @State private var dragStartWMX: Double? = nil
+    @State private var dragStartWMY: Double? = nil
+    @State private var isDraggingWatermark: Bool = false
 
     var body: some View {
         NavigationView {
             VStack(spacing: 14) {
-                Text("Kéo trực tiếp thanh phụ đề lên/xuống trên video để che kín sub gốc")
+                Text("Kéo trực tiếp chữ watermark hoặc thanh phụ đề để đặt đúng vị trí trên video")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -1362,22 +1367,51 @@ private struct SubtitlePositionEditorSheet: View {
                             .frame(width: fitW, height: fitH)
                             .clipped()
 
-                        // Watermark preview
+                        // Interactive Draggable Watermark (X + Y)
                         if settings.showWatermark && !settings.watermarkText.isEmpty {
-                            VStack {
-                                HStack {
-                                    Text(settings.watermarkText)
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundColor(.white)
-                                        .shadow(color: .black, radius: 2, x: 1, y: 1)
-                                        .padding(.leading, 12)
-                                        .padding(.top, 10)
-                                    Spacer()
-                                }
-                                Spacer()
+                            let wmX = max(4.0, min(max(4.0, fitW - 70.0), fitW * CGFloat(settings.watermarkXRatio)))
+                            let wmY = max(4.0, min(max(4.0, fitH - 26.0), fitH * CGFloat(settings.watermarkYRatio)))
+                            ZStack(alignment: .topLeading) {
+                                Color.clear
+                                Text(settings.watermarkText)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .shadow(color: .black, radius: 2, x: 1, y: 1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(isDraggingWatermark ? Color.yellow.opacity(0.22) : Color.black.opacity(0.28))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(isDraggingWatermark ? Color.yellow : Color.cyan.opacity(0.8), lineWidth: isDraggingWatermark ? 2.0 : 1.2)
+                                    )
+                                    .offset(x: wmX, y: wmY)
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onChanged { val in
+                                                isDraggingWatermark = true
+                                                if dragStartWMX == nil {
+                                                    dragStartWMX = settings.watermarkXRatio
+                                                    dragStartWMY = settings.watermarkYRatio
+                                                }
+                                                let baseX = dragStartWMX ?? settings.watermarkXRatio
+                                                let baseY = dragStartWMY ?? settings.watermarkYRatio
+                                                let dx = Double(val.translation.width / max(1, fitW))
+                                                let dy = Double(val.translation.height / max(1, fitH))
+                                                settings.watermarkXRatio = min(0.86, max(0.0, baseX + dx))
+                                                settings.watermarkYRatio = min(0.90, max(0.0, baseY + dy))
+                                            }
+                                            .onEnded { _ in
+                                                dragStartWMX = nil
+                                                dragStartWMY = nil
+                                                isDraggingWatermark = false
+                                            }
+                                    )
                             }
                             .frame(width: fitW, height: fitH)
-                            .allowsHitTesting(false)
+                            .zIndex(5)
                         }
 
                         // Interactive Draggable & Resizable Subtitle Blur Bar
@@ -1532,13 +1566,15 @@ private struct SubtitlePositionEditorSheet: View {
                 Spacer()
             }
             .padding(.top, 10)
-            .navigationTitle("Chỉnh vị trí phụ đề")
+            .navigationTitle("Chỉnh vị trí sub & logo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Mặc định") {
                         settings.blurTopRatio = 0.79
                         settings.blurHeightRatio = 0.145
+                        settings.watermarkXRatio = 0.024
+                        settings.watermarkYRatio = 0.028
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
