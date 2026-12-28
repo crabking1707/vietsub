@@ -28,6 +28,10 @@ struct StudioView: View {
     @State private var showTikTokShare = false
     @State private var copiedTikTokCaption: Bool = false
     @State private var showMusicSheet = false
+    @State private var showSRTPicker = false
+    @State private var importedSRTFileName: String = ""
+    @State private var importedSRTSegments: [SubtitleSegment] = []
+    @State private var importedSRTIsVietnamese: Bool = false
     @State private var showAudioImporter = false
     @State private var showSubtitlePositionEditor = false
 
@@ -254,6 +258,83 @@ struct StudioView: View {
                         .background(Color(UIColor.secondarySystemBackground))
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
+                        // Import SRT Subtitle Card (Auto-detect Chinese -> Translate + Dub | Vietnamese -> Dub + Merge only)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "captions.bubble.fill")
+                                    .foregroundColor(.cyan)
+                                Text("Nhập Phụ Đề SRT")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.secondary)
+
+                                if !importedSRTSegments.isEmpty {
+                                    Text(importedSRTIsVietnamese ? "🇻🇳 Việt • \(importedSRTSegments.count) câu" : "🇨🇳 Trung • \(importedSRTSegments.count) câu")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background((importedSRTIsVietnamese ? Color.green : Color.orange).opacity(0.18))
+                                        .foregroundColor(importedSRTIsVietnamese ? .green : .orange)
+                                        .clipShape(Capsule())
+                                } else {
+                                    Text(String(format: "Tốc độ %.1f×", settings.slowDownVideoToMatchVoice ? settings.defaultVideoSpeed : 1.0))
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.cyan.opacity(0.14))
+                                        .foregroundColor(.cyan)
+                                        .clipShape(Capsule())
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    showSRTPicker = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: importedSRTSegments.isEmpty ? "doc.badge.plus" : "arrow.triangle.2.circlepath")
+                                        Text(importedSRTSegments.isEmpty ? "Chọn SRT" : "Đổi SRT")
+                                    }
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.cyan.opacity(0.18))
+                                    .foregroundColor(.cyan)
+                                    .clipShape(Capsule())
+                                }
+
+                                if !importedSRTSegments.isEmpty {
+                                    Button {
+                                        importedSRTSegments = []
+                                        importedSRTFileName = ""
+                                        importedSRTIsVietnamese = false
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.subheadline)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+
+                            if !importedSRTSegments.isEmpty {
+                                HStack(spacing: 6) {
+                                    Image(systemName: importedSRTIsVietnamese ? "waveform.circle.fill" : "sparkles")
+                                        .font(.caption2)
+                                        .foregroundColor(importedSRTIsVietnamese ? .green : .orange)
+                                    Text(
+                                        importedSRTIsVietnamese
+                                        ? "\(importedSRTFileName) — Tiếng Việt: bỏ qua dịch, chỉ lồng tiếng & ghép đoạn"
+                                        : "\(importedSRTFileName) — Tiếng Trung: tự động dịch tiếng Việt + lồng tiếng"
+                                    )
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(Color(UIColor.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
                         // Background Music Embed Card (Multi-Track Ordered + Auto-Loop + Volume Slider)
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
@@ -393,14 +474,20 @@ struct StudioView: View {
                                     videoURL: url,
                                     settings: settings,
                                     customThumbnailImage: customThumbPhoto,
-                                    thumbnailFrameSeed: thumbFrameSeed
+                                    thumbnailFrameSeed: thumbFrameSeed,
+                                    importedSRTSegments: importedSRTSegments.isEmpty ? nil : importedSRTSegments,
+                                    importedSRTIsVietnamese: importedSRTIsVietnamese
                                 )
                             }
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "wand.and.stars")
                                     .font(.headline)
-                                Text("Bắt Đầu Dịch & Lồng Tiếng")
+                                Text(
+                                    importedSRTSegments.isEmpty
+                                    ? "Bắt Đầu Dịch & Lồng Tiếng"
+                                    : (importedSRTIsVietnamese ? "Lồng Tiếng & Ghép Đoạn (SRT Việt)" : "Dịch & Lồng Tiếng (SRT Trung)")
+                                )
                                     .font(.headline)
                             }
                             .frame(maxWidth: .infinity)
@@ -558,6 +645,22 @@ struct StudioView: View {
             }
             .sheet(isPresented: $showMusicSheet) {
                 musicPlaylistSheet
+            }
+            .sheet(isPresented: $showSRTPicker) {
+                SRTDocumentPicker(
+                    onPick: { url, origName in
+                        let parsed = VideoProcessingEngine.parseSRTFile(url: url)
+                        if parsed.segments.isEmpty {
+                            engine.errorMessage = "File SRT không có câu phụ đề hợp lệ."
+                        } else {
+                            importedSRTSegments = parsed.segments
+                            importedSRTIsVietnamese = parsed.isVietnamese
+                            importedSRTFileName = origName
+                            engine.errorMessage = nil
+                        }
+                    },
+                    onError: { msg in engine.errorMessage = msg }
+                )
             }
             .sheet(isPresented: $showSubtitlePositionEditor) {
                 if let url = selectedVideoURL {

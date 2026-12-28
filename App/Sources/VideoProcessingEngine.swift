@@ -131,7 +131,9 @@ final class VideoProcessingEngine: ObservableObject {
         videoURL: URL,
         settings: AppSettings,
         customThumbnailImage: UIImage? = nil,
-        thumbnailFrameSeed: Int = 0
+        thumbnailFrameSeed: Int = 0,
+        importedSRTSegments: [SubtitleSegment]? = nil,
+        importedSRTIsVietnamese: Bool = false
     ) {
         guard !isProcessing else { return }
         isProcessing = true
@@ -169,6 +171,8 @@ final class VideoProcessingEngine: ObservableObject {
         let reviewPitchHz = settings.reviewPitchHz
         let geminiTTSVoice = settings.geminiTTSVoice
         let slowDownVideo = settings.slowDownVideoToMatchVoice
+        let targetVideoSpeed: Double = slowDownVideo ? max(0.5, min(1.0, settings.defaultVideoSpeed)) : 1.0
+        let hasImportedSRT = !(importedSRTSegments?.isEmpty ?? true)
         let autoYT = settings.autoUploadYouTube
         let ytClientID = settings.youtubeOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let ytPrivacy = settings.youtubePrivacyStatus
@@ -235,7 +239,7 @@ final class VideoProcessingEngine: ObservableObject {
                 // =========================================================================
                 // FAST PATH A: FULL CLOUD GPU (Colab T4 NVENC 300-500fps -> 15-20x Faster!)
                 // =========================================================================
-                if !cleanCloudURL.isEmpty && cloudMode == .fullCloudGPU {
+                if !hasImportedSRT && !cleanCloudURL.isEmpty && cloudMode == .fullCloudGPU {
                     do {
                         stage = .preparing
                         currentChunkInfo = "⚡ Full Cloud GPU T4 (Nhanh gấp 15–20×)"
@@ -280,7 +284,7 @@ final class VideoProcessingEngine: ObservableObject {
                     var hybridPrebuiltSegments: [SubtitleSegment]? = nil
                     let hybridAudioDir = jobTempDir.appendingPathComponent("hybrid_audio", isDirectory: true)
 
-                    if !cleanCloudURL.isEmpty && (cloudMode == .hybridAudio || cloudMode == .fullCloudGPU) {
+                    if !hasImportedSRT && !cleanCloudURL.isEmpty && (cloudMode == .hybridAudio || cloudMode == .fullCloudGPU) {
                         do {
                             try FileManager.default.createDirectory(at: hybridAudioDir, withIntermediateDirectories: true)
                             stage = .transcribing
@@ -365,6 +369,8 @@ final class VideoProcessingEngine: ObservableObject {
                                 cDur: chunkDur,
                                 cDir: chunkDir,
                                 prebuiltSegments: prebuiltSegments,
+                                importedSRTSegments: importedSRTSegments,
+                                importedSRTIsVietnamese: importedSRTIsVietnamese,
                                 recogMode: recogMode,
                                 sourceLang: sourceLang,
                                 blurTopRatio: blurTopRatio,
@@ -409,6 +415,8 @@ final class VideoProcessingEngine: ObservableObject {
                                     cDur: nextDur,
                                     cDir: nextDir,
                                     prebuiltSegments: nil,
+                                    importedSRTSegments: importedSRTSegments,
+                                    importedSRTIsVietnamese: importedSRTIsVietnamese,
                                     recogMode: recogMode,
                                     sourceLang: sourceLang,
                                     blurTopRatio: blurTopRatio,
@@ -458,8 +466,8 @@ final class VideoProcessingEngine: ObservableObject {
                                 blurTopRatio: blurTopRatio,
                                 blurHeightRatio: blurHeightRatio,
                                 useFullHD: useFullHD,
-                                slowDownVideoToMatchVoice: slowDownVideo,
-                                uniformSlowSpeed: nil,
+                                slowDownVideoToMatchVoice: false,
+                                uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
                                 customMusicURLs: customMusicURLs,
                                 customMusicVolume: customMusicVolume,
                                 musicGlobalOffset: globalOutputCursor,
@@ -690,6 +698,8 @@ final class VideoProcessingEngine: ObservableObject {
         cDur: Double,
         cDir: URL,
         prebuiltSegments: [SubtitleSegment]?,
+        importedSRTSegments: [SubtitleSegment]? = nil,
+        importedSRTIsVietnamese: Bool = false,
         recogMode: RecognitionMode,
         sourceLang: String,
         blurTopRatio: Double,
@@ -731,73 +741,122 @@ final class VideoProcessingEngine: ObservableObject {
         let baseP = Double(idx) / Double(totalChunks)
         let wP = 0.94 / Double(totalChunks)
 
-        if reportUI {
-            self.stage = .transcribing
-            self.statusDetail = turboRenderMode
-                ? "⚡ Đang quét phụ đề gốc (Neural Accurate 4 luồng)..."
-                : "Đang quét phụ đề gốc bằng Neural Engine..."
-        }
-        var rawSegments: [SubtitleSegment] = []
-        if recogMode == .autoTurbo || recogMode == .ocrOnly {
-            rawSegments = try await Self.extractSubtitlesViaOCR(
-                asset: asset,
-                chunkStart: cStart,
-                chunkDuration: cDur,
+        var translated: [SubtitleSegment] = []
+
+        if let srtAll = importedSRTSegments, !srtAll.isEmpty {
+            let cEnd = cStart + cDur
+            let chunkSRT: [SubtitleSegment] = srtAll.compactMap { seg in
+                guard seg.start >= cStart - 0.05 && seg.start < cEnd else { return nil }
+                let relStart = max(0.0, seg.start - cStart)
+                let relEnd = max(relStart + 0.18, min(cDur, seg.end - cStart))
+                return SubtitleSegment(
+                    start: relStart,
+                    end: relEnd,
+                    sourceText: seg.sourceText,
+                    vietnameseText: seg.vietnameseText,
+                    audioFileName: nil
+                )
+            }
+            if importedSRTIsVietnamese {
+                // SRT TIẾNG VIỆT: Bỏ qua hoàn toàn OCR & Dịch -> đi thẳng vào Lồng Tiếng & Ghép Đoạn!
+                translated = chunkSRT
+                if reportUI {
+                    self.progress = max(self.progress, baseP * 0.94 + wP * 0.42)
+                    self.statusDetail = "🇻🇳 Dùng thẳng \(translated.count) câu SRT tiếng Việt (bỏ qua dịch)..."
+                }
+            } else {
+                // SRT TIẾNG TRUNG: Bỏ qua OCR -> tự động dịch AI sang tiếng Việt!
+                if reportUI {
+                    self.stage = .translating
+                    self.statusDetail = "🇨🇳 Đang tự động dịch \(chunkSRT.count) câu từ file SRT tiếng Trung..."
+                }
+                translated = try await Self.translateSegmentsTurbo(
+                    chunkSRT,
+                    sourceLang: sourceLang,
+                    geminiAPIKey: geminiKey,
+                    aiStyle: aiStyle,
+                    aiPronouns: aiPronouns,
+                    tightDuration: aiTightDuration,
+                    antiRepeat: aiAntiRepeat
+                ) { frac in
+                    guard reportUI else { return }
+                    Task { @MainActor in
+                        self.progress = max(self.progress, baseP * 0.94 + wP * (0.15 + frac * 0.27))
+                    }
+                }
+                translated = Self.deduplicateTranslatedSegments(translated)
+                translated = Self.splitLongTranslatedSegments(translated)
+            }
+            try Task.checkCancellation()
+        } else {
+            if reportUI {
+                self.stage = .transcribing
+                self.statusDetail = turboRenderMode
+                    ? "⚡ Đang quét phụ đề gốc (Neural Accurate 4 luồng)..."
+                    : "Đang quét phụ đề gốc bằng Neural Engine..."
+            }
+            var rawSegments: [SubtitleSegment] = []
+            if recogMode == .autoTurbo || recogMode == .ocrOnly {
+                rawSegments = try await Self.extractSubtitlesViaOCR(
+                    asset: asset,
+                    chunkStart: cStart,
+                    chunkDuration: cDur,
+                    sourceLang: sourceLang,
+                    blurTopRatio: blurTopRatio,
+                    blurHeightRatio: blurHeightRatio,
+                    turboFast: turboRenderMode
+                ) { frac in
+                    guard reportUI else { return }
+                    Task { @MainActor in
+                        self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.25)
+                    }
+                }
+            }
+            if rawSegments.count < 5 && recogMode != .ocrOnly {
+                if reportUI {
+                    self.statusDetail = "🎙️ Đang tách âm thanh 16kHz + lọc VAD + căn chỉnh lời thoại..."
+                }
+                let speechSegs = try? await self.transcribeChunkParallel(
+                    asset: asset,
+                    chunkStart: cStart,
+                    chunkDuration: cDur,
+                    sourceLang: sourceLang,
+                    workDir: cDir,
+                    onProgress: { frac in
+                        guard reportUI else { return }
+                        Task { @MainActor in
+                            self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.28)
+                        }
+                    }
+                )
+                if let speechSegs = speechSegs, speechSegs.count > rawSegments.count {
+                    rawSegments = speechSegs
+                }
+            }
+            try Task.checkCancellation()
+
+            if reportUI {
+                self.stage = .translating
+                self.statusDetail = "✨ AI đang dịch tự nhiên \(rawSegments.count) câu (ngữ cảnh trượt 4 câu)..."
+            }
+            translated = try await Self.translateSegmentsTurbo(
+                rawSegments,
                 sourceLang: sourceLang,
-                blurTopRatio: blurTopRatio,
-                blurHeightRatio: blurHeightRatio,
-                turboFast: turboRenderMode
+                geminiAPIKey: geminiKey,
+                aiStyle: aiStyle,
+                aiPronouns: aiPronouns,
+                tightDuration: aiTightDuration,
+                antiRepeat: aiAntiRepeat
             ) { frac in
                 guard reportUI else { return }
                 Task { @MainActor in
-                    self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.25)
+                    self.progress = max(self.progress, baseP * 0.94 + wP * (0.28 + frac * 0.14))
                 }
             }
+            translated = Self.deduplicateTranslatedSegments(translated)
+            translated = Self.splitLongTranslatedSegments(translated)
+            try Task.checkCancellation()
         }
-        if rawSegments.count < 5 && recogMode != .ocrOnly {
-            if reportUI {
-                self.statusDetail = "🎙️ Đang tách âm thanh 16kHz + lọc VAD + căn chỉnh lời thoại..."
-            }
-            let speechSegs = try? await self.transcribeChunkParallel(
-                asset: asset,
-                chunkStart: cStart,
-                chunkDuration: cDur,
-                sourceLang: sourceLang,
-                workDir: cDir,
-                onProgress: { frac in
-                    guard reportUI else { return }
-                    Task { @MainActor in
-                        self.progress = max(self.progress, baseP * 0.94 + frac * wP * 0.28)
-                    }
-                }
-            )
-            if let speechSegs = speechSegs, speechSegs.count > rawSegments.count {
-                rawSegments = speechSegs
-            }
-        }
-        try Task.checkCancellation()
-
-        if reportUI {
-            self.stage = .translating
-            self.statusDetail = "✨ AI đang dịch tự nhiên \(rawSegments.count) câu (ngữ cảnh trượt 4 câu)..."
-        }
-        var translated = try await Self.translateSegmentsTurbo(
-            rawSegments,
-            sourceLang: sourceLang,
-            geminiAPIKey: geminiKey,
-            aiStyle: aiStyle,
-            aiPronouns: aiPronouns,
-            tightDuration: aiTightDuration,
-            antiRepeat: aiAntiRepeat
-        ) { frac in
-            guard reportUI else { return }
-            Task { @MainActor in
-                self.progress = max(self.progress, baseP * 0.94 + wP * (0.28 + frac * 0.14))
-            }
-        }
-        translated = Self.deduplicateTranslatedSegments(translated)
-        translated = Self.splitLongTranslatedSegments(translated)
-        try Task.checkCancellation()
 
         if reportUI {
             self.stage = .dubbing
@@ -3551,6 +3610,84 @@ final class VideoProcessingEngine: ObservableObject {
         } onCancel: {
             cancelFlag.cancel()
         }
+    }
+
+    /// Đọc file phụ đề .srt (UTF-8 / BOM / UTF-16) và tự nhận diện Tiếng Trung hay Tiếng Việt
+    nonisolated static func parseSRTFile(url: URL) -> (segments: [SubtitleSegment], isVietnamese: Bool) {
+        guard let data = try? Data(contentsOf: url) else { return ([], false) }
+        var content = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .utf16)
+            ?? String(data: data, encoding: .unicode)
+            ?? String(decoding: data, as: UTF8.self)
+
+        // Gỡ UTF-8 BOM nếu có & chuẩn hóa xuống dòng
+        if content.hasPrefix("\u{FEFF}") { content.removeFirst() }
+        content = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+
+        func parseTimecode(_ raw: String) -> Double? {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: ",", with: ".")
+            let parts = clean.split(separator: ":")
+            guard parts.count == 3,
+                  let h = Double(parts[0]),
+                  let m = Double(parts[1]),
+                  let s = Double(parts[2]) else { return nil }
+            return h * 3600.0 + m * 60.0 + s
+        }
+
+        let blocks = content.components(separatedBy: "\n\n")
+        var rawItems: [(start: Double, end: Double, text: String)] = []
+        rawItems.reserveCapacity(blocks.count)
+
+        var cjkLines = 0
+        var totalLines = 0
+
+        for block in blocks {
+            let lines = block
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !lines.isEmpty else { continue }
+
+            guard let arrowIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let timeParts = lines[arrowIdx].components(separatedBy: "-->")
+            guard timeParts.count >= 2,
+                  let st = parseTimecode(timeParts[0]),
+                  let en = parseTimecode(timeParts[1].components(separatedBy: " ").first ?? timeParts[1]) else { continue }
+
+            let textLines = lines[(arrowIdx + 1)...].joined(separator: " ")
+            // Gỡ thẻ HTML cơ bản như <i>, <b>, <font ...>
+            let cleaned = textLines
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+
+            totalLines += 1
+            let hasCJK = cleaned.unicodeScalars.contains { scalar in
+                let v = scalar.value
+                return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+            }
+            if hasCJK { cjkLines += 1 }
+            rawItems.append((start: st, end: max(st + 0.18, en), text: cleaned))
+        }
+
+        guard !rawItems.isEmpty else { return ([], false) }
+        rawItems.sort { $0.start < $1.start }
+
+        // Nếu > 15% dòng chứa chữ Hán (CJK) -> SRT Tiếng Trung (tự động dịch); ngược lại -> SRT Tiếng Việt (chỉ lồng tiếng)
+        let isChinese = Double(cjkLines) / Double(max(1, totalLines)) > 0.15
+        let isVietnamese = !isChinese
+
+        let segments = rawItems.map { item in
+            SubtitleSegment(
+                start: item.start,
+                end: item.end,
+                sourceText: item.text,
+                vietnameseText: isVietnamese ? item.text : "",
+                audioFileName: nil
+            )
+        }
+        return (segments, isVietnamese)
     }
 
     /// Mixes up to hundreds of TTS clips in parallel (8 workers) into ONE clean 24kHz Mono 16-bit PCM WAV.

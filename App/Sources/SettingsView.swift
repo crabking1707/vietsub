@@ -225,7 +225,16 @@ struct SettingsView: View {
                     header: Text("Đồng bộ Giọng nói & Video"),
                     footer: Text("Mặc định TẮT: Giữ nguyên 100% tốc độ & thời lượng video gốc, tự tăng tốc nhẹ giọng đọc ở các câu dài để khớp thoại mượt mà.")
                 ) {
-                    Toggle("Tự làm chậm video (0.6x–0.8x) cho giọng tự nhiên", isOn: $settings.slowDownVideoToMatchVoice)
+                    Toggle("Giảm tốc độ video mặc định (mặc định 0.6x)", isOn: $settings.slowDownVideoToMatchVoice)
+                    if settings.slowDownVideoToMatchVoice {
+                        Picker("Tốc độ video", selection: $settings.defaultVideoSpeed) {
+                            Text("0.6× (Mặc định)").tag(0.6)
+                            Text("0.75×").tag(0.75)
+                            Text("0.85×").tag(0.85)
+                            Text("1.0× (Gốc)").tag(1.0)
+                        }
+                        .pickerStyle(.segmented)
+                    }
                         .tint(.cyan)
                 }
 

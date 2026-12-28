@@ -259,3 +259,57 @@ struct AudioDocumentPicker: UIViewControllerRepresentable {
         }
     }
 }
+
+
+struct SRTDocumentPicker: UIViewControllerRepresentable {
+    var onPick: (URL, String) -> Void
+    var onError: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = [.plainText, .utf8PlainText, .text, .data, .item]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL, String) -> Void
+        let onError: (String) -> Void
+
+        init(onPick: @escaping (URL, String) -> Void, onError: @escaping (String) -> Void) {
+            self.onPick = onPick
+            self.onError = onError
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let picked = urls.first else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let accessed = picked.startAccessingSecurityScopedResource()
+                defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+
+                let fm = FileManager.default
+                let tempDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    .appendingPathComponent("Tạm", isDirectory: true)
+                try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+                let origName = picked.lastPathComponent
+                let dest = tempDir.appendingPathComponent("srt_\(UUID().uuidString.prefix(6))_\(origName)")
+                do {
+                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                    try fm.copyItem(at: picked, to: dest)
+                    DispatchQueue.main.async { self.onPick(dest, origName) }
+                } catch {
+                    DispatchQueue.main.async { self.onError("Không thể đọc file SRT: \(error.localizedDescription)") }
+                }
+            }
+        }
+    }
+}

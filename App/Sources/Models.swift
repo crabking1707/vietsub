@@ -264,6 +264,7 @@ final class AppSettings: ObservableObject {
 
     // Automatically slow down video (0.6x-0.8x) when needed so Vietnamese voiceover stays natural & never rushed!
     @AppStorage("slowDownVideoToMatchVoice_v3") var slowDownVideoToMatchVoice: Bool = true
+    @AppStorage("defaultVideoSpeed_v1") var defaultVideoSpeed: Double = 0.6
 
     // YouTube Auto-Publish (Official Google OAuth 2.0 — never stores passwords!)
     @AppStorage("autoUploadYouTube") var autoUploadYouTube: Bool = true
