@@ -1,0 +1,23 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build CuaVietsub IPA (Free Mac M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: 16.4
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen generate
+      - name: Build unsigned IPA
+        script: |
+          xcodebuild             -project CuaVietsub.xcodeproj             -scheme CuaVietsub             -configuration Release             -sdk iphoneos             -derivedDataPath build             COMPILER_INDEX_STORE_ENABLE=NO             DEBUG_INFORMATION_FORMAT=dwarf             CODE_SIGN_IDENTITY=""             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             build
+          mkdir -p Payload
+          cp -r "build/Build/Products/Release-iphoneos/CuaVietsub.app" Payload/
+          zip -qr CuaVietsub.ipa Payload
+          ls -lh CuaVietsub.ipa
+    artifacts:
+      - CuaVietsub.ipa
