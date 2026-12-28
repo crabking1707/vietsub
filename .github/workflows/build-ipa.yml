@@ -5,32 +5,32 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+concurrency:
+  group: build-cuavietsub-ipa
+  cancel-in-progress: true
+
 jobs:
   build-ipa:
     runs-on: macos-15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (Fast 2s Binary)
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip               && unzip -qo /tmp/xcodegen.zip -d /tmp/xg               && sudo cp /tmp/xg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen               && sudo cp -r /tmp/xg/xcodegen/share/xcodegen /usr/local/share/xcodegen               && chmod +x /usr/local/bin/xcodegen               || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Build unsigned iOS app (iOS 15.0+)
+      - name: Build unsigned iOS app (Fast Release, iOS 15.0+)
         run: |
-          xcodebuild \
-            -project CuaVietsub.xcodeproj \
-            -scheme CuaVietsub \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          xcodebuild             -project CuaVietsub.xcodeproj             -scheme CuaVietsub             -configuration Release             -sdk iphoneos             -derivedDataPath build             -jobs $(sysctl -n hw.ncpu)             COMPILER_INDEX_STORE_ENABLE=NO             DEBUG_INFORMATION_FORMAT=dwarf             CODE_SIGN_IDENTITY=""             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             build
 
       - name: Verify Info.plist Privacy Keys & Package IPA
         run: |
@@ -39,7 +39,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :UIFileSharingEnabled" "$APP_PATH/Info.plist"
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
-          zip -r CuaVietsub.ipa Payload
+          zip -qr CuaVietsub.ipa Payload
           ls -lh CuaVietsub.ipa
 
       - name: Upload CuaVietsub.ipa Artifact
