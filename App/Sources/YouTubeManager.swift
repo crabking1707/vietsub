@@ -528,7 +528,11 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             for f in panelFracs {
                 let frac = min(0.94, max(0.05, f + shift))
                 if let pcg = try? gen.copyCGImage(at: CMTime(seconds: dur * frac, preferredTimescale: 600), actualTime: nil) {
-                    extraPanelCGs.append(Self.enhanceFrameAISharp(pcg) ?? pcg)
+                    let cleanedPanel = isNeonAnime3D ? Self.cropBottomSubtitles(pcg, cropBottomFraction: 0.16) : pcg
+                    let enhancedPanel = isNeonAnime3D
+                        ? (Self.enhanceFrameNeonAnime4K(cleanedPanel) ?? cleanedPanel)
+                        : (Self.enhanceFrameAISharp(cleanedPanel) ?? cleanedPanel)
+                    extraPanelCGs.append(enhancedPanel)
                 }
             }
         }
@@ -544,8 +548,15 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
 
         let shouldRunAI = isAIRedraw || forceAIEnhance
 
-        // On-Device AI-Sharp Enhancement (Unsharp Mask + Vibrance + Shadow Lift + Subtle Anime Bloom)
-        let enhancedCG = Self.enhanceFrameAISharp(rawCG) ?? rawCG
+        // On-Device AI-Sharp Enhancement:
+        // Với Neon Anime 3D: cắt sạch dải phụ đề Trung Quốc đáy ảnh (~17%) + tăng nét/tương phản/bão hòa chuẩn 4K anime
+        let preparedMainCG = isNeonAnime3D ? Self.cropBottomSubtitles(rawCG, cropBottomFraction: 0.17) : rawCG
+        let enhancedCG = isNeonAnime3D
+            ? (Self.enhanceFrameNeonAnime4K(preparedMainCG) ?? preparedMainCG)
+            : (Self.enhanceFrameAISharp(preparedMainCG) ?? preparedMainCG)
+        let adaptiveNeonMood: NeonAnimeMood = isNeonAnime3D
+            ? Self.detectNeonAnimeMood(for: enhancedCG, seed: frameOffsetSeed)
+            : .sakuraRomantic
 
         let size = CGSize(width: 1280, height: 720)
         let format = UIGraphicsImageRendererFormat()
@@ -558,8 +569,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             let cg = ctx.cgContext
             let srcW = CGFloat(enhancedCG.width)
             let srcH = CGFloat(enhancedCG.height)
-            let zoomMul: CGFloat = isNeonAnime3D ? 1.16 : 1.08
-            let yOffset: CGFloat = isNeonAnime3D ? -22 : 16
+            let zoomMul: CGFloat = isNeonAnime3D ? 1.08 : 1.08
+            let yOffset: CGFloat = isNeonAnime3D ? 0 : 16
             let scale = max(size.width / max(1, srcW), size.height / max(1, srcH)) * zoomMul
             let drawW = srcW * scale
             let drawH = srcH * scale
@@ -611,17 +622,19 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
 
             if (isMangaMulti || isNeonAnime3D) && !extraPanelCGs.isEmpty {
-                let cyanGlow: UIColor? = isNeonAnime3D ? UIColor(red: 0.0, green: 0.80, blue: 1.0, alpha: 1.0) : nil
-                let purpleGlow: UIColor? = isNeonAnime3D ? UIColor(red: 0.72, green: 0.20, blue: 1.0, alpha: 1.0) : nil
+                // Viền glow khung truyện tự biến hóa theo tone màu của chính ảnh nền
+                let leftGlow: UIColor? = isNeonAnime3D ? adaptiveNeonMood.panelLeftGlow : nil
+                let rightGlow: UIColor? = isNeonAnime3D ? adaptiveNeonMood.panelRightGlow : nil
+                let angleBoost: CGFloat = (isNeonAnime3D && adaptiveNeonMood == .infernoAction) ? 1.8 : 0.0
                 let p0 = extraPanelCGs[0]
-                drawComicPanel(p0, in: CGRect(x: -8, y: 14, width: 312, height: 258), angleDeg: -3.5, neonGlow: cyanGlow)
+                drawComicPanel(p0, in: CGRect(x: -8, y: 18, width: 292, height: 238), angleDeg: -3.2 - angleBoost, neonGlow: leftGlow)
                 if extraPanelCGs.count > 1 {
-                    drawComicPanel(extraPanelCGs[1], in: CGRect(x: -8, y: 306, width: 296, height: 248), angleDeg: 3.5, neonGlow: cyanGlow)
+                    drawComicPanel(extraPanelCGs[1], in: CGRect(x: -8, y: 292, width: 282, height: 234), angleDeg: 3.0 + angleBoost, neonGlow: leftGlow)
                 }
                 if extraPanelCGs.count > 2 {
-                    let rightY: CGFloat = isNeonAnime3D ? 128 : 14
-                    let rightH: CGFloat = isNeonAnime3D ? 278 : 350
-                    drawComicPanel(extraPanelCGs[2], in: CGRect(x: 966, y: rightY, width: 318, height: rightH), angleDeg: 4.0, neonGlow: purpleGlow)
+                    let rightY: CGFloat = isNeonAnime3D ? 132 : 14
+                    let rightH: CGFloat = isNeonAnime3D ? 262 : 350
+                    drawComicPanel(extraPanelCGs[2], in: CGRect(x: 982, y: rightY, width: 302, height: rightH), angleDeg: 3.5 + angleBoost, neonGlow: rightGlow)
                 }
             }
         }
@@ -639,6 +652,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             let (cfImg, usedModel, cfErr) = await Self.enhanceArtworkWithCloudflareImg2Img(
                 inputArtwork: baseArtworkImg,
                 userPrompt: effectivePrompt,
+                moodDirective: isNeonAnime3D ? adaptiveNeonMood.aiStyleDirective : nil,
                 token: cleanCFToken,
                 accountID: cleanCFAccountID
             )
@@ -796,14 +810,61 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     extraSlant: true
                 )
             } else if isNeonAnime3D {
-                // STYLE: Neon Anime 3D (Khung Glow Xanh-Tím + Sticker Anime + Badge Đỏ Cọ Vẽ + Chữ 3 Màu Trắng-Vàng-Hồng 3D)
+                // STYLE: Neon Anime 3D Adaptive (Tự động phân tích màu & độ sáng ảnh để chọn 1 trong 5 phong cách Neon 3D!)
+                let mood = adaptiveNeonMood
+                let cPrimary = mood.primaryEdge
+                let cSecondary = mood.secondaryEdge
+                let cAccent = mood.accentColor
+                let cGold = UIColor(red: 1.0, green: 0.824, blue: 0.102, alpha: 1.0)
+
                 let fullHeadline = (split.top + " " + split.bottom)
                     .replacingOccurrences(of: brand.uppercased(), with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let words = fullHeadline.split(separator: " ").map(String.init)
                 let displayHeadline = fullHeadline.isEmpty ? split.top : fullHeadline
 
-                // 1. Anime Comic Stickers (Hearts, Exclamation !!, Anger Mark)
+                // 1. Viền sáng Neon quanh khung ảnh tự phối theo mood ảnh
+                cg.saveGState()
+                let leftEdgeGrad = [cPrimary.withAlphaComponent(0.32).cgColor, UIColor.clear.cgColor] as CFArray
+                if let gL = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: leftEdgeGrad, locations: [0.0, 1.0]) {
+                    cg.drawLinearGradient(gL, start: CGPoint(x: 0, y: size.height / 2), end: CGPoint(x: 115, y: size.height / 2), options: [])
+                }
+                let rightEdgeGrad = [cSecondary.withAlphaComponent(0.32).cgColor, UIColor.clear.cgColor] as CFArray
+                if let gR = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: rightEdgeGrad, locations: [0.0, 1.0]) {
+                    cg.drawLinearGradient(gR, start: CGPoint(x: size.width, y: size.height / 2), end: CGPoint(x: size.width - 115, y: size.height / 2), options: [])
+                }
+                let outerFrame = UIBezierPath(roundedRect: CGRect(x: 5, y: 5, width: size.width - 10, height: size.height - 10), cornerRadius: mood == .cyberMidnight ? 4 : 10)
+                cg.setShadow(offset: .zero, blur: 18, color: cPrimary.withAlphaComponent(0.9).cgColor)
+                cPrimary.withAlphaComponent(0.78).setStroke()
+                outerFrame.lineWidth = mood == .cyberMidnight ? 3.5 : 4.0
+                outerFrame.stroke()
+                cg.restoreGState()
+
+                // 2. Các hàm vẽ hiệu ứng hậu cảnh/viền riêng cho từng phong cách (tuyệt đối không che khuôn mặt trung tâm)
+                func drawBokehOrb(center: CGPoint, radius: CGFloat, color: UIColor, alpha: CGFloat) {
+                    cg.saveGState()
+                    let colors = [color.withAlphaComponent(alpha).cgColor, color.withAlphaComponent(0.0).cgColor] as CFArray
+                    if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
+                        cg.drawRadialGradient(g, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
+                    }
+                    cg.restoreGState()
+                }
+                func drawSakuraPetal(center: CGPoint, scale s: CGFloat, angleDeg: CGFloat, alpha: CGFloat) {
+                    cg.saveGState()
+                    cg.translateBy(x: center.x, y: center.y)
+                    cg.rotate(by: angleDeg * .pi / 180.0)
+                    let p = UIBezierPath()
+                    p.move(to: CGPoint(x: 0, y: -14 * s))
+                    p.addCurve(to: CGPoint(x: 11 * s, y: 0), controlPoint1: CGPoint(x: 10 * s, y: -12 * s), controlPoint2: CGPoint(x: 13 * s, y: -4 * s))
+                    p.addCurve(to: CGPoint(x: 0, y: 14 * s), controlPoint1: CGPoint(x: 9 * s, y: 8 * s), controlPoint2: CGPoint(x: 4 * s, y: 12 * s))
+                    p.addCurve(to: CGPoint(x: -11 * s, y: 0), controlPoint1: CGPoint(x: -4 * s, y: 12 * s), controlPoint2: CGPoint(x: -9 * s, y: 8 * s))
+                    p.addCurve(to: CGPoint(x: 0, y: -14 * s), controlPoint1: CGPoint(x: -13 * s, y: -4 * s), controlPoint2: CGPoint(x: -10 * s, y: -12 * s))
+                    p.close()
+                    cg.setShadow(offset: .zero, blur: 8, color: cAccent.withAlphaComponent(alpha * 0.85).cgColor)
+                    UIColor(red: 1.0, green: 0.72, blue: 0.88, alpha: alpha).setFill()
+                    p.fill()
+                    cg.restoreGState()
+                }
                 func drawNeonHeart(center: CGPoint, size hs: CGFloat, angleDeg: CGFloat) {
                     cg.saveGState()
                     cg.translateBy(x: center.x, y: center.y)
@@ -823,140 +884,306 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                                controlPoint1: CGPoint(x: hs * 0.55, y: -hs * 0.05),
                                controlPoint2: CGPoint(x: hs * 0.55, y: hs * 0.18))
                     p.close()
-                    cg.setShadow(offset: .zero, blur: 14, color: UIColor(red: 1.0, green: 0.12, blue: 0.72, alpha: 0.95).cgColor)
+                    cg.setShadow(offset: .zero, blur: 16, color: cAccent.withAlphaComponent(0.95).cgColor)
                     UIColor.white.setStroke()
-                    p.lineWidth = max(4.0, hs * 0.13)
+                    p.lineWidth = max(3.5, hs * 0.12)
                     p.lineJoinStyle = .round
                     p.stroke()
                     cg.setShadow(offset: .zero, blur: 0, color: nil)
-                    UIColor(red: 1.0, green: 0.16, blue: 0.68, alpha: 1.0).setFill()
+                    cAccent.setFill()
                     p.fill()
                     cg.restoreGState()
                 }
-
-                func drawAngerVein(center: CGPoint, radius r: CGFloat) {
+                func drawSparkleStar(center: CGPoint, radius r: CGFloat, color: UIColor) {
                     cg.saveGState()
                     cg.translateBy(x: center.x, y: center.y)
-                    let arcs: [(CGPoint, CGPoint, CGPoint)] = [
-                        (CGPoint(x: -r * 0.85, y: -r * 0.25), CGPoint(x: -r * 0.25, y: -r * 0.85), CGPoint(x: -r * 0.18, y: -r * 0.18)),
-                        (CGPoint(x: r * 0.25, y: -r * 0.85), CGPoint(x: r * 0.85, y: -r * 0.25), CGPoint(x: r * 0.18, y: -r * 0.18)),
-                        (CGPoint(x: -r * 0.85, y: r * 0.25), CGPoint(x: -r * 0.25, y: r * 0.85), CGPoint(x: -r * 0.18, y: r * 0.18)),
-                        (CGPoint(x: r * 0.25, y: r * 0.85), CGPoint(x: r * 0.85, y: r * 0.25), CGPoint(x: r * 0.18, y: r * 0.18))
-                    ]
-                    for (p1, p2, ctrl) in arcs {
-                        let ap = UIBezierPath()
-                        ap.move(to: p1)
-                        ap.addQuadCurve(to: p2, controlPoint: ctrl)
-                        ap.lineCapStyle = .round
-                        UIColor.white.setStroke()
-                        ap.lineWidth = 10.5
-                        ap.stroke()
-                        UIColor(red: 0.95, green: 0.08, blue: 0.12, alpha: 1.0).setStroke()
-                        ap.lineWidth = 5.5
-                        ap.stroke()
-                    }
+                    let p = UIBezierPath()
+                    let inner = r * 0.22
+                    p.move(to: CGPoint(x: 0, y: -r))
+                    p.addQuadCurve(to: CGPoint(x: r, y: 0), controlPoint: CGPoint(x: inner, y: -inner))
+                    p.addQuadCurve(to: CGPoint(x: 0, y: r), controlPoint: CGPoint(x: inner, y: inner))
+                    p.addQuadCurve(to: CGPoint(x: -r, y: 0), controlPoint: CGPoint(x: -inner, y: inner))
+                    p.addQuadCurve(to: CGPoint(x: 0, y: -r), controlPoint: CGPoint(x: -inner, y: -inner))
+                    p.close()
+                    cg.setShadow(offset: .zero, blur: 12, color: color.cgColor)
+                    UIColor.white.withAlphaComponent(0.95).setFill()
+                    p.fill()
+                    cg.restoreGState()
+                }
+                func drawEnergyStreak(from p1: CGPoint, to p2: CGPoint, width: CGFloat, color: UIColor) {
+                    cg.saveGState()
+                    let p = UIBezierPath()
+                    p.move(to: p1)
+                    p.addLine(to: p2)
+                    p.lineCapStyle = .round
+                    cg.setShadow(offset: .zero, blur: 12, color: color.cgColor)
+                    color.withAlphaComponent(0.72).setStroke()
+                    p.lineWidth = width
+                    p.stroke()
+                    cg.restoreGState()
+                }
+                func drawMagicArc(center: CGPoint, radius r: CGFloat, color: UIColor) {
+                    cg.saveGState()
+                    cg.setShadow(offset: .zero, blur: 14, color: color.cgColor)
+                    color.withAlphaComponent(0.45).setStroke()
+                    let outer = UIBezierPath(arcCenter: center, radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+                    outer.lineWidth = 2.5
+                    outer.stroke()
+                    let inner = UIBezierPath(arcCenter: center, radius: r * 0.80, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+                    inner.lineWidth = 1.5
+                    let dash: [CGFloat] = [8, 6]
+                    inner.setLineDash(dash, count: 2, phase: 0)
+                    inner.stroke()
                     cg.restoreGState()
                 }
 
-                // Place stickers around panels & characters like viral anime thumbnails
-                drawNeonHeart(center: CGPoint(x: 865, y: 66), size: 54, angleDeg: -10)
-                drawNeonHeart(center: CGPoint(x: 1228, y: 125), size: 46, angleDeg: 14)
-                drawNeonHeart(center: CGPoint(x: 560, y: 360), size: 42, angleDeg: -16)
-                drawNeonHeart(center: CGPoint(x: 595, y: 405), size: 28, angleDeg: 12)
-                drawNeonHeart(center: CGPoint(x: 1148, y: 492), size: 46, angleDeg: -8)
-                drawAngerVein(center: CGPoint(x: 342, y: 205), radius: 26)
+                // Vẽ họa tiết đặc trưng riêng theo từng phong cách ảnh
+                switch mood {
+                case .sakuraRomantic:
+                    drawBokehOrb(center: CGPoint(x: 340, y: 74), radius: 52, color: cPrimary, alpha: 0.28)
+                    drawBokehOrb(center: CGPoint(x: 840, y: 68), radius: 58, color: cSecondary, alpha: 0.26)
+                    drawBokehOrb(center: CGPoint(x: 1180, y: 470), radius: 54, color: cAccent, alpha: 0.26)
+                    drawSakuraPetal(center: CGPoint(x: 325, y: 42), scale: 1.0, angleDeg: -28, alpha: 0.88)
+                    drawSakuraPetal(center: CGPoint(x: 378, y: 88), scale: 0.72, angleDeg: 22, alpha: 0.78)
+                    drawSakuraPetal(center: CGPoint(x: 855, y: 46), scale: 0.95, angleDeg: 35, alpha: 0.85)
+                    drawSakuraPetal(center: CGPoint(x: 912, y: 98), scale: 0.68, angleDeg: -40, alpha: 0.76)
+                    drawSakuraPetal(center: CGPoint(x: 1236, y: 445), scale: 1.05, angleDeg: 18, alpha: 0.86)
+                    drawSakuraPetal(center: CGPoint(x: 1152, y: 515), scale: 0.78, angleDeg: -25, alpha: 0.76)
+                    drawNeonHeart(center: CGPoint(x: 1232, y: 152), size: 38, angleDeg: 14)
+                    drawNeonHeart(center: CGPoint(x: 1196, y: 472), size: 34, angleDeg: -12)
 
-                // Bold yellow "!!" comic exclamation near top-left panel
-                drawViralText(
-                    "!!",
-                    in: CGRect(x: 285, y: 12, width: 110, height: 95),
-                    font: heavyItalicFont(66),
-                    fillColor: UIColor(red: 1.0, green: 0.88, blue: 0.05, alpha: 1.0),
-                    strokeColor: .black,
-                    strokeWidth: 13.0,
-                    glowColor: UIColor(red: 1.0, green: 0.72, blue: 0.0, alpha: 0.85),
-                    glowBlur: 14,
-                    alignment: .center,
-                    extraSlant: true
-                )
+                case .infernoAction:
+                    drawEnergyStreak(from: CGPoint(x: 295, y: 20), to: CGPoint(x: 385, y: 90), width: 3.5, color: cGold)
+                    drawEnergyStreak(from: CGPoint(x: 890, y: 25), to: CGPoint(x: 825, y: 95), width: 3.5, color: cPrimary)
+                    drawEnergyStreak(from: CGPoint(x: 1255, y: 420), to: CGPoint(x: 1145, y: 525), width: 4.0, color: cSecondary)
+                    drawBokehOrb(center: CGPoint(x: 330, y: 505), radius: 44, color: cSecondary, alpha: 0.34)
+                    drawBokehOrb(center: CGPoint(x: 1205, y: 485), radius: 52, color: cPrimary, alpha: 0.36)
+                    let embers: [(CGPoint, CGFloat)] = [
+                        (CGPoint(x: 318, y: 66), 6), (CGPoint(x: 360, y: 112), 4),
+                        (CGPoint(x: 860, y: 54), 5), (CGPoint(x: 915, y: 108), 4),
+                        (CGPoint(x: 1228, y: 438), 6), (CGPoint(x: 1170, y: 502), 5),
+                        (CGPoint(x: 312, y: 535), 5)
+                    ]
+                    for (pt, rad) in embers {
+                        drawBokehOrb(center: pt, radius: rad * 3.2, color: cGold, alpha: 0.85)
+                    }
 
-                // 2. Top-Right Red Jagged Brush Ribbon + Bright Yellow "TẬP ..."
+                case .cyberMidnight:
+                    cg.saveGState()
+                    cg.setShadow(offset: .zero, blur: 14, color: cPrimary.cgColor)
+                    cPrimary.withAlphaComponent(0.92).setStroke()
+                    let hud = UIBezierPath()
+                    hud.lineWidth = 4.0
+                    hud.move(to: CGPoint(x: 292, y: 18)); hud.addLine(to: CGPoint(x: 358, y: 18))
+                    hud.move(to: CGPoint(x: 1258, y: 418)); hud.addLine(to: CGPoint(x: 1258, y: 528)); hud.addLine(to: CGPoint(x: 1182, y: 528))
+                    hud.stroke()
+                    cg.restoreGState()
+                    drawBokehOrb(center: CGPoint(x: 335, y: 78), radius: 56, color: cPrimary, alpha: 0.30)
+                    drawBokehOrb(center: CGPoint(x: 860, y: 70), radius: 60, color: cSecondary, alpha: 0.30)
+                    drawSparkleStar(center: CGPoint(x: 356, y: 58), radius: 16, color: cPrimary)
+                    drawSparkleStar(center: CGPoint(x: 882, y: 66), radius: 18, color: cSecondary)
+                    drawSparkleStar(center: CGPoint(x: 1218, y: 468), radius: 20, color: cPrimary)
+
+                case .emeraldFantasy:
+                    drawMagicArc(center: CGPoint(x: 895, y: 78), radius: 64, color: cPrimary)
+                    drawMagicArc(center: CGPoint(x: 1215, y: 485), radius: 74, color: cSecondary)
+                    drawBokehOrb(center: CGPoint(x: 335, y: 70), radius: 50, color: cPrimary, alpha: 0.28)
+                    drawBokehOrb(center: CGPoint(x: 1195, y: 475), radius: 56, color: cSecondary, alpha: 0.28)
+                    drawSparkleStar(center: CGPoint(x: 342, y: 48), radius: 15, color: cGold)
+                    drawSparkleStar(center: CGPoint(x: 865, y: 42), radius: 17, color: cPrimary)
+                    drawSparkleStar(center: CGPoint(x: 1228, y: 446), radius: 19, color: cGold)
+                    drawSparkleStar(center: CGPoint(x: 1165, y: 512), radius: 13, color: cPrimary)
+
+                case .goldenDrama:
+                    drawBokehOrb(center: CGPoint(x: 340, y: 68), radius: 66, color: cPrimary, alpha: 0.34)
+                    drawBokehOrb(center: CGPoint(x: 855, y: 64), radius: 70, color: cAccent, alpha: 0.30)
+                    drawBokehOrb(center: CGPoint(x: 1200, y: 470), radius: 62, color: cPrimary, alpha: 0.32)
+                    drawSparkleStar(center: CGPoint(x: 332, y: 52), radius: 20, color: cGold)
+                    drawSparkleStar(center: CGPoint(x: 382, y: 98), radius: 12, color: cAccent)
+                    drawSparkleStar(center: CGPoint(x: 878, y: 56), radius: 22, color: cGold)
+                    drawSparkleStar(center: CGPoint(x: 1225, y: 452), radius: 20, color: cAccent)
+                    drawSparkleStar(center: CGPoint(x: 1162, y: 505), radius: 14, color: cGold)
+                }
+
+                // Dấu "!!" nổi bật ở khe trống góc trên-trái (chỉ hiện cho phong cách Action / Sakura / Drama)
+                if mood == .sakuraRomantic || mood == .infernoAction || mood == .goldenDrama {
+                    drawViralText(
+                        "!!",
+                        in: CGRect(x: 282, y: 10, width: 96, height: 84),
+                        font: heavyItalicFont(58),
+                        fillColor: cGold,
+                        strokeColor: .black,
+                        strokeWidth: 12.0,
+                        glowColor: cPrimary.withAlphaComponent(0.9),
+                        glowBlur: 14,
+                        alignment: .center,
+                        extraSlant: true
+                    )
+                }
+
+                // 3. Nhãn "TẬP ..." góc trên-phải (biến hóa màu & dáng cọ vẽ theo từng mood)
                 let epTitle = "TẬP \(epSpaced)"
-                let epFont = heavyItalicFont(62)
+                let epFont = heavyItalicFont(60)
                 let epTextW = NSString(string: epTitle).size(withAttributes: [.font: epFont]).width
-                let badgeW = min(430, max(270, epTextW + 76))
-                let badgeRect = CGRect(x: size.width - badgeW - 18, y: 18, width: badgeW, height: 86)
+                let badgeW = min(430, max(265, epTextW + 74))
+                let badgeRect = CGRect(x: size.width - badgeW - 18, y: 18, width: badgeW, height: 84)
                 cg.saveGState()
                 cg.translateBy(x: badgeRect.midX, y: badgeRect.midY)
-                cg.rotate(by: -2.2 * .pi / 180.0)
+                cg.rotate(by: (mood == .cyberMidnight ? 0.0 : -2.0) * .pi / 180.0)
                 let br = CGRect(x: -badgeRect.width / 2, y: -badgeRect.height / 2, width: badgeRect.width, height: badgeRect.height)
-                let brushPath = UIBezierPath()
-                brushPath.move(to: CGPoint(x: br.minX + 12, y: br.minY + 6))
-                brushPath.addLine(to: CGPoint(x: br.maxX - 4, y: br.minY))
-                brushPath.addLine(to: CGPoint(x: br.maxX - 14, y: br.midY - 6))
-                brushPath.addLine(to: CGPoint(x: br.maxX + 4, y: br.midY + 8))
-                brushPath.addLine(to: CGPoint(x: br.maxX - 10, y: br.maxY - 2))
-                brushPath.addLine(to: CGPoint(x: br.minX, y: br.maxY + 4))
-                brushPath.addLine(to: CGPoint(x: br.minX + 16, y: br.midY + 6))
-                brushPath.addLine(to: CGPoint(x: br.minX - 6, y: br.midY - 10))
-                brushPath.close()
-                cg.setShadow(offset: CGSize(width: 0, height: 4), blur: 18, color: UIColor(red: 1.0, green: 0.05, blue: 0.12, alpha: 0.95).cgColor)
-                UIColor(red: 0.92, green: 0.04, blue: 0.10, alpha: 0.96).setFill()
-                brushPath.fill()
+                if mood == .cyberMidnight {
+                    let slantPath = UIBezierPath()
+                    slantPath.move(to: CGPoint(x: br.minX + 18, y: br.minY))
+                    slantPath.addLine(to: CGPoint(x: br.maxX, y: br.minY))
+                    slantPath.addLine(to: CGPoint(x: br.maxX - 18, y: br.maxY))
+                    slantPath.addLine(to: CGPoint(x: br.minX, y: br.maxY))
+                    slantPath.close()
+                    cg.setShadow(offset: .zero, blur: 18, color: cPrimary.cgColor)
+                    mood.badgeFill.setFill()
+                    slantPath.fill()
+                    cPrimary.setStroke()
+                    slantPath.lineWidth = 3.5
+                    slantPath.stroke()
+                } else {
+                    let brushPath = UIBezierPath()
+                    brushPath.move(to: CGPoint(x: br.minX + 12, y: br.minY + 6))
+                    brushPath.addLine(to: CGPoint(x: br.maxX - 4, y: br.minY))
+                    brushPath.addLine(to: CGPoint(x: br.maxX - 14, y: br.midY - 6))
+                    brushPath.addLine(to: CGPoint(x: br.maxX + 4, y: br.midY + 8))
+                    brushPath.addLine(to: CGPoint(x: br.maxX - 10, y: br.maxY - 2))
+                    brushPath.addLine(to: CGPoint(x: br.minX, y: br.maxY + 4))
+                    brushPath.addLine(to: CGPoint(x: br.minX + 16, y: br.midY + 6))
+                    brushPath.addLine(to: CGPoint(x: br.minX - 6, y: br.midY - 10))
+                    brushPath.close()
+                    cg.setShadow(offset: CGSize(width: 0, height: 4), blur: 18, color: mood.badgeFill.withAlphaComponent(0.95).cgColor)
+                    mood.badgeFill.setFill()
+                    brushPath.fill()
+                }
                 cg.restoreGState()
 
                 drawViralText(
                     epTitle,
                     in: CGRect(x: badgeRect.minX + 6, y: badgeRect.minY + 4, width: badgeRect.width - 12, height: badgeRect.height),
                     font: epFont,
-                    fillColor: UIColor(red: 1.0, green: 0.90, blue: 0.08, alpha: 1.0),
+                    fillColor: mood == .cyberMidnight ? .white : cGold,
                     strokeColor: .black,
                     strokeWidth: 14.0,
-                    glowColor: UIColor(red: 1.0, green: 0.25, blue: 0.0, alpha: 0.75),
+                    glowColor: cPrimary.withAlphaComponent(0.8),
                     glowBlur: 12,
                     alignment: .center,
                     extraSlant: true
                 )
 
-                // 3. Bottom Electric Cyan-Blue -> Neon Magenta Energy Splash behind Title
+                // 4. Hào quang Neon Mềm phía sau chữ đáy ảnh (tự phối 3 màu theo mood, KHÔNG hộp chữ nhật cứng!)
                 cg.saveGState()
-                let splashRect = CGRect(x: 10, y: 562, width: size.width - 20, height: 138)
-                let splashPath = UIBezierPath(roundedRect: splashRect, cornerRadius: 42)
-                cg.setShadow(offset: .zero, blur: 32, color: UIColor(red: 0.0, green: 0.78, blue: 1.0, alpha: 0.85).cgColor)
-                splashPath.addClip()
-                let splashColors = [
-                    UIColor(red: 0.0, green: 0.76, blue: 1.0, alpha: 0.78).cgColor,
-                    UIColor(red: 0.38, green: 0.32, blue: 1.0, alpha: 0.72).cgColor,
-                    UIColor(red: 1.0, green: 0.10, blue: 0.78, alpha: 0.82).cgColor
-                ] as CFArray
-                if let sg = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: splashColors, locations: [0.0, 0.48, 1.0]) {
-                    cg.drawLinearGradient(
-                        sg,
-                        start: CGPoint(x: splashRect.minX, y: splashRect.midY),
-                        end: CGPoint(x: splashRect.maxX, y: splashRect.midY),
-                        options: []
-                    )
+                let glowCenters: [(CGPoint, UIColor, CGFloat)] = [
+                    (CGPoint(x: size.width * 0.22, y: 645), cPrimary, 260),
+                    (CGPoint(x: size.width * 0.52, y: 645), cSecondary, 280),
+                    (CGPoint(x: size.width * 0.80, y: 645), cAccent, 260)
+                ]
+                for (pt, col, rad) in glowCenters {
+                    let gColors = [col.withAlphaComponent(0.42).cgColor, col.withAlphaComponent(0.0).cgColor] as CFArray
+                    if let rg = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gColors, locations: [0.0, 1.0]) {
+                        cg.drawRadialGradient(rg, startCenter: pt, startRadius: 10, endCenter: pt, endRadius: rad, options: [])
+                    }
                 }
                 cg.restoreGState()
 
-                // 4. Bottom 3-Color Bold Italic 3D Headline (Trắng Glow Xanh -> Vàng Gold -> Hồng Neon)
+                // Helper: Chữ 3D Nổi Khối Thật (Drop Shadow -> 4 lớp Extrude 3D -> Outer Neon Rim -> Viền đen dày -> Mặt chữ rực rỡ)
+                func draw3DNeonText(
+                    _ text: String,
+                    in rect: CGRect,
+                    font: UIFont,
+                    fillColor: UIColor,
+                    neonRimColor: UIColor,
+                    alignment: NSTextAlignment
+                ) {
+                    cg.saveGState()
+                    let cx = rect.midX
+                    let cy = rect.midY
+                    cg.translateBy(x: cx, y: cy)
+                    cg.concatenate(CGAffineTransform(a: 1, b: 0, c: -0.11, d: 1, tx: 0, ty: 0))
+                    cg.translateBy(x: -cx, y: -cy)
+
+                    let para = NSMutableParagraphStyle()
+                    para.alignment = alignment
+                    para.lineBreakMode = .byTruncatingTail
+
+                    let dropShadow = NSShadow()
+                    dropShadow.shadowColor = UIColor.black.withAlphaComponent(0.92)
+                    dropShadow.shadowOffset = CGSize(width: 5, height: 11)
+                    dropShadow.shadowBlurRadius = 14
+                    NSString(string: text).draw(in: rect, withAttributes: [
+                        .font: font,
+                        .strokeColor: UIColor.black,
+                        .strokeWidth: 18.0,
+                        .paragraphStyle: para,
+                        .shadow: dropShadow
+                    ])
+
+                    let extrudeColor = UIColor(red: 0.05, green: 0.02, blue: 0.12, alpha: 1.0)
+                    for step in stride(from: 9.0, through: 2.0, by: -2.2) {
+                        let exRect = rect.offsetBy(dx: step * 0.65, dy: step)
+                        NSString(string: text).draw(in: exRect, withAttributes: [
+                            .font: font,
+                            .strokeColor: extrudeColor,
+                            .strokeWidth: 16.0,
+                            .foregroundColor: extrudeColor,
+                            .paragraphStyle: para
+                        ])
+                    }
+
+                    let neonAura = NSShadow()
+                    neonAura.shadowColor = neonRimColor
+                    neonAura.shadowOffset = .zero
+                    neonAura.shadowBlurRadius = 22
+                    NSString(string: text).draw(in: rect, withAttributes: [
+                        .font: font,
+                        .strokeColor: neonRimColor,
+                        .strokeWidth: 20.0,
+                        .paragraphStyle: para,
+                        .shadow: neonAura
+                    ])
+
+                    NSString(string: text).draw(in: rect, withAttributes: [
+                        .font: font,
+                        .strokeColor: UIColor.white.withAlphaComponent(0.95),
+                        .strokeWidth: 17.5,
+                        .paragraphStyle: para
+                    ])
+                    NSString(string: text).draw(in: rect, withAttributes: [
+                        .font: font,
+                        .strokeColor: UIColor.black,
+                        .strokeWidth: 13.5,
+                        .paragraphStyle: para
+                    ])
+
+                    NSString(string: text).draw(in: rect, withAttributes: [
+                        .font: font,
+                        .foregroundColor: fillColor,
+                        .paragraphStyle: para
+                    ])
+                    cg.restoreGState()
+                }
+
+                // 5. Tiêu đề 3D 3 Màu tự động phối chuẩn theo phong cách của ảnh
                 var botSize: CGFloat = 94
                 if displayHeadline.count > 18 { botSize = 78 }
                 if displayHeadline.count > 28 { botSize = 62 }
                 if displayHeadline.count > 38 { botSize = 52 }
-                let botRect = CGRect(x: 24, y: 568, width: size.width - 48, height: 136)
+                let botRect = CGRect(x: 24, y: 566, width: size.width - 48, height: 136)
 
                 if words.count >= 3 {
-                    let c1 = max(1, Int((Double(words.count) * 0.40).rounded()))
-                    let c2 = max(c1 + 1, min(words.count - 1, Int((Double(words.count) * 0.80).rounded())))
+                    let c1 = max(1, Int((Double(words.count) * 0.38).rounded()))
+                    let c2 = max(c1 + 1, min(words.count - 1, Int((Double(words.count) * 0.76).rounded())))
                     let seg1 = words[0..<c1].joined(separator: " ")
                     let seg2 = words[c1..<c2].joined(separator: " ")
                     let seg3 = words[c2...].joined(separator: " ")
 
-                    let parts: [(text: String, fill: UIColor, glow: UIColor)] = [
-                        (seg1 + " ", .white, UIColor(red: 0.0, green: 0.82, blue: 1.0, alpha: 1.0)),
-                        (seg2 + " ", UIColor(red: 1.0, green: 0.88, blue: 0.08, alpha: 1.0), UIColor(red: 1.0, green: 0.56, blue: 0.0, alpha: 1.0)),
-                        (seg3, UIColor(red: 1.0, green: 0.30, blue: 0.90, alpha: 1.0), UIColor(red: 1.0, green: 0.05, blue: 0.68, alpha: 1.0))
+                    let parts: [(text: String, fill: UIColor, rim: UIColor)] = [
+                        (seg1 + " ", mood.textFill1, mood.textRim1),
+                        (seg2 + " ", mood.textFill2, mood.textRim2),
+                        (seg3, mood.textFill3, mood.textRim3)
                     ]
 
                     var fittedFontSize = botSize
@@ -964,7 +1191,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     var totalW = parts.reduce(CGFloat(0)) { acc, p in
                         acc + NSString(string: p.text).size(withAttributes: [.font: fittedFont]).width
                     }
-                    let maxAllowedW = size.width - 56.0
+                    let maxAllowedW = size.width - 64.0
                     if totalW > maxAllowedW && totalW > 1 {
                         fittedFontSize = max(34.0, (botSize * (maxAllowedW / totalW)).rounded(.down))
                         fittedFont = heavyItalicFont(fittedFontSize)
@@ -975,33 +1202,25 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
 
                     var cursorX = max(24.0, (size.width - totalW) / 2.0)
                     for part in parts {
-                        let w = NSString(string: part.text).size(withAttributes: [.font: fittedFont]).width + 18
-                        drawViralText(
+                        let w = NSString(string: part.text).size(withAttributes: [.font: fittedFont]).width + 20
+                        draw3DNeonText(
                             part.text,
                             in: CGRect(x: cursorX, y: botRect.minY, width: w, height: botRect.height),
                             font: fittedFont,
                             fillColor: part.fill,
-                            strokeColor: .black,
-                            strokeWidth: 17.0,
-                            glowColor: part.glow,
-                            glowBlur: 28,
-                            alignment: .left,
-                            extraSlant: true
+                            neonRimColor: part.rim,
+                            alignment: .left
                         )
-                        cursorX += w - 18
+                        cursorX += w - 20
                     }
                 } else {
-                    drawViralText(
+                    draw3DNeonText(
                         displayHeadline,
                         in: botRect,
                         font: heavyItalicFont(botSize),
-                        fillColor: .white,
-                        strokeColor: .black,
-                        strokeWidth: 17.0,
-                        glowColor: UIColor(red: 0.0, green: 0.82, blue: 1.0, alpha: 1.0),
-                        glowBlur: 28,
-                        alignment: .center,
-                        extraSlant: true
+                        fillColor: mood.textFill2,
+                        neonRimColor: mood.textRim1,
+                        alignment: .center
                     )
                 }
             } else if isMangaMulti {
@@ -1289,7 +1508,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         }
         do {
             try jpegData.write(to: outputURL, options: .atomic)
-            return ThumbnailGenerationResult(url: outputURL, usedAI: usedAI, statusMessage: aiStatusMsg)
+            let finalStatus = aiStatusMsg ?? (isNeonAnime3D ? "✨ Tự phối Neon 3D theo ảnh: \(adaptiveNeonMood.displayName)" : nil)
+            return ThumbnailGenerationResult(url: outputURL, usedAI: usedAI, statusMessage: finalStatus)
         } catch {
             return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: error.localizedDescription)
         }
@@ -1367,6 +1587,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     nonisolated private static func enhanceArtworkWithCloudflareImg2Img(
         inputArtwork: UIImage,
         userPrompt: String,
+        moodDirective: String? = nil,
         token: String,
         accountID: String
     ) async -> (image: UIImage?, modelName: String, error: String?) {
@@ -1394,8 +1615,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             return (nil, "", "Không nén được ảnh gốc đầu vào")
         }
 
+        let paletteClause = moodDirective ?? "vibrant neon blue (#087BFF), neon purple (#842BFF), neon pink (#FF35BC), and bright gold (#FFD21A) lighting palette with subtle anime rim lighting, drifting sakura petals, and light bokeh particles"
         let editPrompt = """
-        Strictly preserve the exact layout, composition, comic panel borders, character faces, hairstyles, outfits, poses, and background positions from image 0 without changing or replacing any subject or structure. Upgrade image 0 to ultra-sharp 4K anime illustration quality: crisp clean lineart, vibrant saturated colors, luminous cinematic rim lighting, subtle glowing atmosphere, smooth anti-aliased shading, remove blurry compression artifacts and remove any Chinese subtitle text at the bottom edge. Output 16:9 widescreen, no new text or watermarks. Additional user preference: \(userPrompt)
+        Edit image 0 into a professional 16:9 4K UHD anime YouTube thumbnail while strictly preserving the exact main characters, faces, expressions, hairstyles, outfits, poses, comic panel layout, and anime art style from image 0. Completely remove all Chinese characters, subtitles, and speech-bubble text and naturally inpaint the background behind them. Enhance sharpness, clarity, contrast, brightness, and color saturation to crisp 4K anime illustration quality. Apply \(paletteClause) layered cleanly behind characters without ever obstructing faces. Output 16:9 widescreen, no invented text, no Chinese text, and no watermarks. User preference: \(userPrompt)
         """
 
         // FLUX.2 family natively supports multipart/form-data image editing (`input_image_0`) on Cloudflare Workers AI!
@@ -1648,6 +1870,246 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             bloom.setValue(img, forKey: kCIInputImageKey)
             bloom.setValue(6.0, forKey: kCIInputRadiusKey)
             bloom.setValue(0.16, forKey: kCIInputIntensityKey)
+            if let o = bloom.outputImage { img = o.cropped(to: extent) }
+        }
+        return sharedThumbCIContext.createCGImage(img, from: extent)
+    }
+
+    /// 5 phong cách Neon Anime 3D tự động chọn theo màu sắc & độ sáng của từng khung hình ảnh
+    private enum NeonAnimeMood: CaseIterable {
+        case sakuraRomantic   // Tông sáng/hồng/pastel: Xanh #087BFF + Tím #842BFF + Hồng #FF35BC + Hoa anh đào & Tim
+        case infernoAction    // Tông đỏ/cam/chiến đấu: Đỏ rực #FF2A3C + Cam lửa #FF7A00 + Vàng #FFD21A + Tàn lửa & Tia tốc độ
+        case cyberMidnight    // Tông tối/đêm/xanh lạnh: Cyan điện #00E5FF + Xanh #087BFF + Tím #A020F0 + Khung HUD Cyberpunk
+        case emeraldFantasy   // Tông xanh lá/thiên nhiên/phép thuật: Ngọc lục bảo #00E676 + Aqua #00C8FF + Vòng ma thuật
+        case goldenDrama      // Tông vàng rực/nắng ấm/kịch tính: Vàng kim #FFD21A + Hồng san hô #FF4081 + Tím hoàng gia #7C4DFF
+
+        var displayName: String {
+            switch self {
+            case .sakuraRomantic: return "Sakura Neon Hồng–Xanh"
+            case .infernoAction:  return "Chiến Đấu Lửa Đỏ–Vàng"
+            case .cyberMidnight:  return "Cyberpunk Đêm Xanh–Tím"
+            case .emeraldFantasy: return "Phép Thuật Ngọc Lục Bảo"
+            case .goldenDrama:    return "Hoàng Hôn Vàng–Hồng"
+            }
+        }
+
+        var primaryEdge: UIColor {
+            switch self {
+            case .sakuraRomantic: return UIColor(red: 0.031, green: 0.482, blue: 1.0, alpha: 1.0)
+            case .infernoAction:  return UIColor(red: 1.0, green: 0.165, blue: 0.235, alpha: 1.0)
+            case .cyberMidnight:  return UIColor(red: 0.0, green: 0.898, blue: 1.0, alpha: 1.0)
+            case .emeraldFantasy: return UIColor(red: 0.0, green: 0.902, blue: 0.463, alpha: 1.0)
+            case .goldenDrama:    return UIColor(red: 1.0, green: 0.824, blue: 0.102, alpha: 1.0)
+            }
+        }
+
+        var secondaryEdge: UIColor {
+            switch self {
+            case .sakuraRomantic: return UIColor(red: 0.518, green: 0.169, blue: 1.0, alpha: 1.0)
+            case .infernoAction:  return UIColor(red: 1.0, green: 0.478, blue: 0.0, alpha: 1.0)
+            case .cyberMidnight:  return UIColor(red: 0.627, green: 0.125, blue: 0.941, alpha: 1.0)
+            case .emeraldFantasy: return UIColor(red: 0.0, green: 0.784, blue: 1.0, alpha: 1.0)
+            case .goldenDrama:    return UIColor(red: 0.486, green: 0.302, blue: 1.0, alpha: 1.0)
+            }
+        }
+
+        var accentColor: UIColor {
+            switch self {
+            case .sakuraRomantic: return UIColor(red: 1.0, green: 0.208, blue: 0.737, alpha: 1.0)
+            case .infernoAction:  return UIColor(red: 1.0, green: 0.824, blue: 0.102, alpha: 1.0)
+            case .cyberMidnight:  return UIColor(red: 0.031, green: 0.482, blue: 1.0, alpha: 1.0)
+            case .emeraldFantasy: return UIColor(red: 1.0, green: 0.824, blue: 0.102, alpha: 1.0)
+            case .goldenDrama:    return UIColor(red: 1.0, green: 0.251, blue: 0.506, alpha: 1.0)
+            }
+        }
+
+        var panelLeftGlow: UIColor { primaryEdge }
+        var panelRightGlow: UIColor { secondaryEdge }
+
+        var badgeFill: UIColor {
+            switch self {
+            case .sakuraRomantic: return UIColor(red: 0.92, green: 0.04, blue: 0.10, alpha: 0.96)
+            case .infernoAction:  return UIColor(red: 0.80, green: 0.02, blue: 0.06, alpha: 0.97)
+            case .cyberMidnight:  return UIColor(red: 0.07, green: 0.10, blue: 0.26, alpha: 0.94)
+            case .emeraldFantasy: return UIColor(red: 0.04, green: 0.46, blue: 0.24, alpha: 0.96)
+            case .goldenDrama:    return UIColor(red: 0.86, green: 0.10, blue: 0.34, alpha: 0.96)
+            }
+        }
+
+        var textFill1: UIColor {
+            switch self {
+            case .sakuraRomantic: return .white
+            case .infernoAction:  return UIColor(red: 1.0, green: 0.88, blue: 0.12, alpha: 1.0)
+            case .cyberMidnight:  return UIColor(red: 0.35, green: 0.96, blue: 1.0, alpha: 1.0)
+            case .emeraldFantasy: return .white
+            case .goldenDrama:    return UIColor(red: 1.0, green: 0.88, blue: 0.14, alpha: 1.0)
+            }
+        }
+        var textRim1: UIColor { primaryEdge }
+
+        var textFill2: UIColor {
+            switch self {
+            case .sakuraRomantic: return UIColor(red: 1.0, green: 0.824, blue: 0.102, alpha: 1.0)
+            case .infernoAction:  return .white
+            case .cyberMidnight:  return .white
+            case .emeraldFantasy: return UIColor(red: 1.0, green: 0.86, blue: 0.14, alpha: 1.0)
+            case .goldenDrama:    return .white
+            }
+        }
+        var textRim2: UIColor { secondaryEdge }
+
+        var textFill3: UIColor {
+            switch self {
+            case .sakuraRomantic: return UIColor(red: 1.0, green: 0.208, blue: 0.737, alpha: 1.0)
+            case .infernoAction:  return UIColor(red: 1.0, green: 0.30, blue: 0.22, alpha: 1.0)
+            case .cyberMidnight:  return UIColor(red: 0.82, green: 0.45, blue: 1.0, alpha: 1.0)
+            case .emeraldFantasy: return UIColor(red: 0.25, green: 1.0, blue: 0.62, alpha: 1.0)
+            case .goldenDrama:    return UIColor(red: 1.0, green: 0.32, blue: 0.60, alpha: 1.0)
+            }
+        }
+        var textRim3: UIColor { accentColor }
+
+        var aiStyleDirective: String {
+            switch self {
+            case .sakuraRomantic:
+                return "a vibrant neon blue (#087BFF), neon purple (#842BFF), neon pink (#FF35BC), and bright gold (#FFD21A) lighting palette with subtle anime rim lighting, drifting sakura petals, glowing pink accents, and soft light bokeh"
+            case .infernoAction:
+                return "an intense fiery anime action palette of crimson red (#FF2A3C), flame orange (#FF7A00), and bright gold (#FFD21A) with dramatic rim lighting, floating fire embers, and subtle dynamic energy aura"
+            case .cyberMidnight:
+                return "a sleek cyberpunk midnight palette of electric cyan (#00E5FF), deep neon blue (#087BFF), and violet (#A020F0) with crisp futuristic rim lighting, soft neon reflections, and glowing bokeh particles"
+            case .emeraldFantasy:
+                return "a luminous fantasy palette of emerald neon (#00E676), aqua cyan (#00C8FF), and warm gold (#FFD21A) with magical rim lighting, floating glowing mana fireflies, and subtle arcane light aura"
+            case .goldenDrama:
+                return "a dramatic golden sunset anime palette of solar gold (#FFD21A), coral pink (#FF4081), and royal purple (#7C4DFF) with warm sunbeam rim lighting, glowing lens-flare bokeh, and crisp sparkles"
+            }
+        }
+    }
+
+    /// Phân tích nhanh bảng màu & độ sáng thực tế của ảnh (32x18) để tự chọn phong cách Neon 3D hợp nhất
+    nonisolated private static func detectNeonAnimeMood(for cgImage: CGImage, seed: Int) -> NeonAnimeMood {
+        let w = 32
+        let h = 18
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return .sakuraRomantic
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let count = Double(w * h)
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        var darkCount = 0.0, greenCount = 0.0, fieryCount = 0.0, pinkCount = 0.0, goldCount = 0.0
+
+        for idx in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Double(pixels[idx]) / 255.0
+            let g = Double(pixels[idx + 1]) / 255.0
+            let b = Double(pixels[idx + 2]) / 255.0
+            sumR += r; sumG += g; sumB += b
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b
+            if luma < 0.28 { darkCount += 1 }
+            if g > r + 0.08 && g > b + 0.06 { greenCount += 1 }
+            if r > 0.55 && r > g + 0.14 && r > b + 0.18 { fieryCount += 1 }
+            if r > 0.55 && b > 0.45 && (r + b) * 0.5 > g + 0.10 { pinkCount += 1 }
+            if r > 0.65 && g > 0.52 && b < 0.42 { goldCount += 1 }
+        }
+
+        let avgR = sumR / count
+        let avgG = sumG / count
+        let avgB = sumB / count
+        let avgLuma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB
+        let darkRatio = darkCount / count
+        let greenRatio = greenCount / count
+        let fieryRatio = fieryCount / count
+        let pinkRatio = pinkCount / count
+        let goldRatio = goldCount / count
+
+        if greenRatio > 0.18 {
+            return .emeraldFantasy
+        }
+        if darkRatio > 0.42 || (avgLuma < 0.36 && avgB >= avgR - 0.03) {
+            return .cyberMidnight
+        }
+        if fieryRatio > 0.16 && pinkRatio < 0.14 {
+            return .infernoAction
+        }
+        if goldRatio > 0.18 && avgLuma > 0.48 {
+            return .goldenDrama
+        }
+        if pinkRatio > 0.12 {
+            return .sakuraRomantic
+        }
+
+        let warmBias = (avgR - avgB)
+        if warmBias > 0.08 {
+            return (seed % 2 == 0) ? .goldenDrama : .infernoAction
+        } else if warmBias < -0.05 {
+            return (seed % 2 == 0) ? .cyberMidnight : .sakuraRomantic
+        }
+        let neutralPool: [NeonAnimeMood] = [.sakuraRomantic, .goldenDrama, .cyberMidnight, .emeraldFantasy, .infernoAction]
+        return neutralPool[abs(seed) % neutralPool.count]
+    }
+
+    /// Cắt sạch dải phụ đề tiếng Trung ở mép dưới khung hình (Bước 2 quy trình thumbnail anime)
+    nonisolated private static func cropBottomSubtitles(_ cgImage: CGImage, cropBottomFraction: CGFloat) -> CGImage {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 32, h > 32, cropBottomFraction > 0, cropBottomFraction < 0.35 else { return cgImage }
+        let keepH = max(32, Int(CGFloat(h) * (1.0 - cropBottomFraction)))
+        let cropRect = CGRect(x: 0, y: 0, width: w, height: keepH)
+        return cgImage.cropping(to: cropRect) ?? cgImage
+    }
+
+    /// Tăng nét, độ sáng, tương phản, bão hòa & clarity chuẩn Bước 5 quy trình thumbnail anime 4K
+    nonisolated private static func enhanceFrameNeonAnime4K(_ cgImage: CGImage) -> CGImage? {
+        var img = CIImage(cgImage: cgImage)
+        let extent = img.extent
+
+        // Highlight -10, Shadow +12
+        if let hs = CIFilter(name: "CIHighlightShadowAdjust") {
+            hs.setValue(img, forKey: kCIInputImageKey)
+            hs.setValue(0.90, forKey: "inputHighlightAmount")
+            hs.setValue(0.14, forKey: "inputShadowAmount")
+            if let o = hs.outputImage { img = o }
+        }
+        // Độ sáng +10, Tương phản +24, Bão hòa +22
+        if let color = CIFilter(name: "CIColorControls") {
+            color.setValue(img, forKey: kCIInputImageKey)
+            color.setValue(0.05, forKey: kCIInputBrightnessKey)
+            color.setValue(1.24, forKey: kCIInputContrastKey)
+            color.setValue(1.22, forKey: kCIInputSaturationKey)
+            if let o = color.outputImage { img = o }
+        }
+        // Vibrance mượt để màu da không cháy mà màu neon bật mạnh
+        if let vib = CIFilter(name: "CIVibrance") {
+            vib.setValue(img, forKey: kCIInputImageKey)
+            vib.setValue(0.32, forKey: "inputAmount")
+            if let o = vib.outputImage { img = o }
+        }
+        // Độ nét +35..+45 (Luminance Sharpen + Unsharp Mask Clarity)
+        if let sharpLum = CIFilter(name: "CISharpenLuminance") {
+            sharpLum.setValue(img, forKey: kCIInputImageKey)
+            sharpLum.setValue(0.65, forKey: kCIInputSharpnessKey)
+            if let o = sharpLum.outputImage { img = o }
+        }
+        if let unsharp = CIFilter(name: "CIUnsharpMask") {
+            unsharp.setValue(img, forKey: kCIInputImageKey)
+            unsharp.setValue(1.8, forKey: kCIInputRadiusKey)
+            unsharp.setValue(0.75, forKey: kCIInputIntensityKey)
+            if let o = unsharp.outputImage { img = o }
+        }
+        // Bloom anime nhẹ
+        if let bloom = CIFilter(name: "CIBloom") {
+            bloom.setValue(img, forKey: kCIInputImageKey)
+            bloom.setValue(5.0, forKey: kCIInputRadiusKey)
+            bloom.setValue(0.14, forKey: kCIInputIntensityKey)
             if let o = bloom.outputImage { img = o.cropped(to: extent) }
         }
         return sharedThumbCIContext.createCGImage(img, from: extent)

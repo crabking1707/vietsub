@@ -2,7 +2,7 @@ import os, uuid, re, base64, shutil, asyncio, subprocess
 from pathlib import Path
 import httpx
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
-from fastapi.responses import Response, FileResponse
+from fastapi.responses import Response, FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 # ZeroGPU helper (safe on both ZeroGPU and regular CPU/GPU servers)
@@ -52,7 +52,13 @@ def get_whisper():
         )
     return _whisper_model
 
-api_app = FastAPI(title="CuaVietsub Turbo 24/7 API")
+try:
+    from gradio import Server as GradioServer
+    api_app = GradioServer()
+    USING_GRADIO_SERVER = True
+except Exception:
+    api_app = FastAPI(title="CuaVietsub Turbo 24/7 API")
+    USING_GRADIO_SERVER = False
 WORK_ROOT = Path("/tmp/cuavietsub_hf")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 JOBS = {}
@@ -62,6 +68,17 @@ class TTSRequest(BaseModel):
     voice: str = "vi-VN-HoaiMyNeural"
     rate: str = "+6%"
     pitch: str = "+0Hz"
+
+@api_app.get("/", response_class=HTMLResponse)
+async def homepage():
+    return f"""
+    <html><body style="font-family:system-ui,sans-serif;background:#0d0f17;color:#fff;padding:32px;max-width:680px;margin:auto">
+    <h2>⚡ CuaVietsub Turbo 24/7 Server đang chạy!</h2>
+    <p><b>Phần cứng:</b> {GPU_NAME} | <b>Whisper:</b> {WHISPER_MODEL_NAME}</p>
+    <p><b>Chế độ:</b> Gradio Server Mode (FastAPI gốc — 4 luồng × 12 MB • TTS 48 luồng • Dịch 12 luồng)</p>
+    <p>Dán link Space này vào <b>CuaVietsub → Cài Đặt → Tăng Tốc Siêu Tốc</b>.</p>
+    </body></html>
+    """
 
 @api_app.get("/health")
 async def health():
@@ -534,52 +551,18 @@ async def turbo_download(job_id: str):
     return FileResponse(JOBS[job_id]["output"], media_type="video/mp4", filename=f"cuavietsub_{job_id}.mp4")
 
 @GPU_DECORATOR
-def check_status():
-    return f"✅ Đang chạy ổn định • Phần cứng: {GPU_NAME} • Whisper: {WHISPER_MODEL_NAME}"
+def _zerogpu_ping():
+    return "ok"
 
-import gradio as gr
+if USING_GRADIO_SERVER:
+    @api_app.api(name="ping")
+    def ping() -> str:
+        return f"ok:{GPU_NAME}"
 
-with gr.Blocks(title="CuaVietsub Turbo 24/7") as demo:
-    gr.Markdown(
-        f"""
-        ## ⚡ CuaVietsub Turbo 24/7 Server đang hoạt động!
-        - **Phần cứng:** {GPU_NAME}
-        - **Whisper:** {WHISPER_MODEL_NAME}
-        - **Tốc độ:** Tải song song 4 luồng × 12 MB • TTS 48 luồng • Dịch 12 luồng
-        - Dán link Space này vào **CuaVietsub → Cài Đặt → Tăng Tốc Siêu Tốc**.
-        """
-    )
-    btn = gr.Button("Kiểm tra trạng thái Server")
-    out = gr.Textbox(label="Trạng thái")
-    btn.click(fn=check_status, outputs=out)
-
-# Khởi chạy trực tiếp qua Gradio (tránh Errno 98) và định tuyến thẳng các API
-# (/health, /tts, /hybrid/*, /turbo/*) sang api_app ở tầng ASGI để bỏ qua bộ lọc CSRF 403 của Gradio 6!
 if __name__ == "__main__":
-    demo.queue()
-    try:
-        g_app, _, _ = demo.launch(server_name="0.0.0.0", prevent_thread_lock=True)
-    except TypeError:
-        g_app, _, _ = demo.launch(prevent_thread_lock=True)
-    try:
-        if g_app.middleware_stack is None:
-            g_app.middleware_stack = g_app.build_middleware_stack()
-        _orig_stack = g_app.middleware_stack
-
-        async def _cua_asgi_router(scope, receive, send):
-            if scope.get("type") == "http":
-                p = scope.get("path", "")
-                if p == "/health" or p == "/tts" or p.startswith("/turbo/") or p.startswith("/hybrid/"):
-                    return await api_app(scope, receive, send)
-            return await _orig_stack(scope, receive, send)
-
-        g_app.middleware_stack = _cua_asgi_router
-        print("[BOOT] Bypassed Gradio 6 CSRF for /health, /tts, /hybrid/*, /turbo/*!", flush=True)
-    except Exception as _re:
-        print(f"[BOOT] Warning wrapping ASGI stack: {_re}", flush=True)
-    if hasattr(demo, "block_thread"):
-        demo.block_thread()
+    if USING_GRADIO_SERVER:
+        print("[BOOT] Launching CuaVietsub via Gradio 6 native Server Mode (zero SvelteKit 403/405)!", flush=True)
+        api_app.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", "7860")))
     else:
-        import time
-        while True:
-            time.sleep(3600)
+        import uvicorn
+        uvicorn.run(api_app, host="0.0.0.0", port=int(os.environ.get("PORT", "7860")))
