@@ -12,12 +12,17 @@ workflows:
             HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           fi
           xcodegen generate
-      - name: Build unsigned IPA
+      - name: Build & Package ESign-Ready IPA
         script: |
-          xcodebuild             -project CuaVietsub.xcodeproj             -scheme CuaVietsub             -configuration Release             -sdk iphoneos             -derivedDataPath build             COMPILER_INDEX_STORE_ENABLE=NO             DEBUG_INFORMATION_FORMAT=dwarf             CODE_SIGN_IDENTITY=""             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             build
+          rm -rf build Payload CuaVietsub.ipa CuaVietsub_IPA.zip
+          xcodebuild             -project CuaVietsub.xcodeproj             -scheme CuaVietsub             -configuration Release             -sdk iphoneos             -derivedDataPath build             ARCHS=arm64             ONLY_ACTIVE_ARCH=NO             CODE_SIGN_IDENTITY=""             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             build
           mkdir -p Payload
-          cp -r "build/Build/Products/Release-iphoneos/CuaVietsub.app" Payload/
-          zip -qr CuaVietsub.ipa Payload
-          ls -lh CuaVietsub.ipa
+          ditto "build/Build/Products/Release-iphoneos/CuaVietsub.app" "Payload/CuaVietsub.app"
+          chmod +x "Payload/CuaVietsub.app/CuaVietsub"
+          codesign --force --deep --sign - "Payload/CuaVietsub.app" || true
+          zip -ry CuaVietsub.ipa Payload
+          zip -q CuaVietsub_IPA.zip CuaVietsub.ipa
+          ls -lh CuaVietsub.ipa CuaVietsub_IPA.zip
     artifacts:
+      - CuaVietsub_IPA.zip
       - CuaVietsub.ipa
