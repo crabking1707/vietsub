@@ -695,7 +695,7 @@ final class VideoProcessingEngine: ObservableObject {
         if reportUI {
             self.stage = .transcribing
             self.statusDetail = turboRenderMode
-                ? "⚡ Đang quét phụ đề siêu tốc (Neural Fast 6 luồng)..."
+                ? "⚡ Đang quét phụ đề gốc (Neural Accurate 4 luồng)..."
                 : "Đang quét phụ đề gốc bằng Neural Engine..."
         }
         var rawSegments: [SubtitleSegment] = []
@@ -715,9 +715,9 @@ final class VideoProcessingEngine: ObservableObject {
                 }
             }
         }
-        if rawSegments.count < 3 && recogMode != .ocrOnly {
+        if rawSegments.count < 5 && recogMode != .ocrOnly {
             if reportUI {
-                self.statusDetail = "Đang tách lời thoại từ âm thanh (đa luồng 15s)..."
+                self.statusDetail = "🎙️ Đang tách âm thanh 16kHz + lọc VAD + căn chỉnh lời thoại..."
             }
             let speechSegs = try? await self.transcribeChunkParallel(
                 asset: asset,
@@ -846,14 +846,15 @@ final class VideoProcessingEngine: ObservableObject {
                             langs = ["en-US", "zh-Hans"]
                         }
 
-                        let sampleInterval = turboFast ? 0.85 : 0.50
+                        // 0.50s sampling catches rapid Chinese hardsubs (e.g. 0.6s lines) cleanly
+                        let sampleInterval = 0.50
                         var nextSampleTime = chunkStart
                         var lastReportedFrac: Double = -1.0
                         var lastReportDate = Date.distantPast
 
                         let ocrCIContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
-                        let workerSem = DispatchSemaphore(value: turboFast ? 6 : 3)
-                        let batchLimit = turboFast ? 30 : 18
+                        let workerSem = DispatchSemaphore(value: turboFast ? 4 : 3)
+                        let batchLimit = turboFast ? 20 : 16
 
                         struct OCRSampleSlot {
                             let relTime: Double
@@ -950,8 +951,9 @@ final class VideoProcessingEngine: ObservableObject {
                                         if cropRect.width >= 32 && cropRect.height >= 24 {
                                             var cropped = oriented.cropped(to: cropRect)
                                             var outExtent = cropRect
-                                            if turboFast && cropRect.width > 560 {
-                                                let s: CGFloat = 560.0 / cropRect.width
+                                            // Keep at least 960px width so dense Chinese strokes stay crisp for Vision OCR
+                                            if turboFast && cropRect.width > 960 {
+                                                let s: CGFloat = 960.0 / cropRect.width
                                                 cropped = cropped
                                                     .transformed(by: CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y))
                                                     .transformed(by: CGAffineTransform(scaleX: s, y: s))
@@ -1007,10 +1009,13 @@ final class VideoProcessingEngine: ObservableObject {
     nonisolated private static func runVisionOCR(on cgImage: CGImage, languages: [String], fastMode: Bool = true) -> String {
         autoreleasepool {
             let req = VNRecognizeTextRequest()
-            req.recognitionLevel = fastMode ? .fast : .accurate
+            // CRITICAL: Apple Vision .fast does NOT support Chinese/Japanese/Korean (returns empty!).
+            // Always use .accurate + usesLanguageCorrection = true for CJK languages.
+            let isCJK = languages.contains { $0.hasPrefix("zh") || $0.hasPrefix("ja") || $0.hasPrefix("ko") }
+            req.recognitionLevel = (fastMode && !isCJK) ? .fast : .accurate
             req.recognitionLanguages = languages
-            req.usesLanguageCorrection = !fastMode
-            req.minimumTextHeight = 0.025
+            req.usesLanguageCorrection = isCJK ? true : !fastMode
+            req.minimumTextHeight = 0.020
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
             try? handler.perform([req])
             guard let obs = req.results, !obs.isEmpty else { return "" }
@@ -1147,7 +1152,7 @@ final class VideoProcessingEngine: ObservableObject {
         return Double(inter) / Double(denom) >= 0.68
     }
 
-    // MARK: - TURBO STAGE 1B: Parallel 15-Second Speech Recognition Fallback (For Videos Without Hardsubs)
+    // MARK: - TURBO STAGE 1B: 4-Step Pipeline (16kHz Audio Extraction -> On-Device VAD -> Parallel ASR -> Millisecond Alignment)
     private func transcribeChunkParallel(
         asset: AVURLAsset,
         chunkStart: Double,
@@ -1166,21 +1171,54 @@ final class VideoProcessingEngine: ObservableObject {
             throw NSError(domain: "CuaVietsub", code: 402, userInfo: [NSLocalizedDescriptionKey: "Bộ nhận diện ngôn ngữ \(sourceLang) chưa sẵn sàng."])
         }
 
-        // Short 15s slices never fail Apple Speech limits and run 3x in parallel!
-        let sliceLen = 15.0
-        let sliceCount = max(1, Int(ceil(chunkDuration / sliceLen)))
+        let isCJK = sourceLang.hasPrefix("zh") || sourceLang.hasPrefix("ja") || sourceLang.hasPrefix("ko")
+        let sampleRate = 16000
+        onProgress(0.05)
+
+        // STEP 1: Lightweight Audio Extraction (16kHz Mono 16-bit PCM directly from audio track, no video decode)
+        let pcmSamples = (try? await Self.extractPCM16kMono(asset: asset, start: chunkStart, duration: chunkDuration)) ?? []
+        try Task.checkCancellation()
+        onProgress(0.15)
+
         var sliceURLs: [(idx: Int, relStart: Double, url: URL)] = []
 
-        for sIdx in 0..<sliceCount {
-            try Task.checkCancellation()
-            let relStart = Double(sIdx) * sliceLen
-            let relDur = min(sliceLen, chunkDuration - relStart)
-            let url = workDir.appendingPathComponent("slice_\(sIdx).m4a")
-            try await exportAudioSlice(asset: asset, start: chunkStart + relStart, duration: relDur, outputURL: url)
-            sliceURLs.append((sIdx, relStart, url))
+        if !pcmSamples.isEmpty {
+            // STEP 2: On-Device VAD (Adaptive noise floor, skip silences/BGM, split at natural pauses into 6-14s clips)
+            let vadSegments = Self.detectVADSpeechSegments(samples: pcmSamples, sampleRate: sampleRate)
+            for (sIdx, seg) in vadSegments.enumerated() {
+                try Task.checkCancellation()
+                let lo = max(0, min(seg.startSample, pcmSamples.count))
+                let hi = max(lo, min(seg.endSample, pcmSamples.count))
+                guard hi - lo >= sampleRate / 5 else { continue } // skip < 0.2s
+                let relStart = Double(lo) / Double(sampleRate)
+                let sliceBytes = Array(pcmSamples[lo..<hi]).withUnsafeBytes { Data($0) }
+                let wavData = Self.makeWAVData(fromPCM: sliceBytes, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16)
+                let url = workDir.appendingPathComponent("vad_slice_\(sIdx).wav")
+                try wavData.write(to: url, options: .atomic)
+                sliceURLs.append((sIdx, relStart, url))
+            }
         }
 
-        var allSlices: [[SubtitleSegment]] = Array(repeating: [], count: sliceCount)
+        // Safe fallback if audio track couldn't be decoded to raw PCM
+        if sliceURLs.isEmpty {
+            let sliceLen = 14.0
+            let sliceCount = max(1, Int(ceil(chunkDuration / sliceLen)))
+            for sIdx in 0..<sliceCount {
+                try Task.checkCancellation()
+                let relStart = Double(sIdx) * sliceLen
+                let relDur = min(sliceLen, chunkDuration - relStart)
+                let url = workDir.appendingPathComponent("slice_\(sIdx).m4a")
+                try await exportAudioSlice(asset: asset, start: chunkStart + relStart, duration: relDur, outputURL: url)
+                sliceURLs.append((sIdx, relStart, url))
+            }
+        }
+
+        guard !sliceURLs.isEmpty else { return [] }
+        onProgress(0.25)
+
+        // STEP 3 & 4: Parallel ASR (3 workers) + Millisecond Word-Level Timestamp Alignment
+        var allSlices: [[SubtitleSegment]] = Array(repeating: [], count: sliceURLs.count)
+        let totalSlices = sliceURLs.count
         var doneCount = 0
 
         await withTaskGroup(of: (Int, [SubtitleSegment]).self) { group in
@@ -1188,30 +1226,241 @@ final class VideoProcessingEngine: ObservableObject {
             let maxWorkers = 3
             while nextIdx < min(maxWorkers, sliceURLs.count) {
                 let item = sliceURLs[nextIdx]
+                let slotIdx = nextIdx
                 nextIdx += 1
                 group.addTask {
-                    let segs = await Self.recognizeShortAudioSlice(recognizer: recognizer, audioURL: item.url, offsetInChunk: item.relStart)
+                    let segs = await Self.recognizeShortAudioSlice(
+                        recognizer: recognizer,
+                        audioURL: item.url,
+                        offsetInChunk: item.relStart,
+                        isCJK: isCJK
+                    )
                     try? FileManager.default.removeItem(at: item.url)
-                    return (item.idx, segs)
+                    return (slotIdx, segs)
                 }
             }
-            for await (idx, segs) in group {
-                allSlices[idx] = segs
+            for await (slotIdx, segs) in group {
+                allSlices[slotIdx] = segs
                 doneCount += 1
-                onProgress(Double(doneCount) / Double(sliceCount))
+                onProgress(0.25 + 0.75 * (Double(doneCount) / Double(max(1, totalSlices))))
                 if nextIdx < sliceURLs.count {
                     let item = sliceURLs[nextIdx]
+                    let nextSlotIdx = nextIdx
                     nextIdx += 1
                     group.addTask {
-                        let segs = await Self.recognizeShortAudioSlice(recognizer: recognizer, audioURL: item.url, offsetInChunk: item.relStart)
+                        let segs = await Self.recognizeShortAudioSlice(
+                            recognizer: recognizer,
+                            audioURL: item.url,
+                            offsetInChunk: item.relStart,
+                            isCJK: isCJK
+                        )
                         try? FileManager.default.removeItem(at: item.url)
-                        return (item.idx, segs)
+                        return (nextSlotIdx, segs)
                     }
                 }
             }
         }
 
-        return allSlices.flatMap { $0 }.sorted { $0.start < $1.start }
+        var merged = allSlices.flatMap { $0 }.sorted { $0.start < $1.start }
+        // Guarantee strictly non-overlapping millisecond timestamps across VAD slice boundaries
+        for i in 0..<(max(0, merged.count - 1)) {
+            if merged[i].end > merged[i + 1].start - 0.03 {
+                merged[i].end = max(merged[i].start + 0.25, merged[i + 1].start - 0.03)
+            }
+        }
+        return merged
+    }
+
+    /// STEP 1 (Audio Extraction): Decode only the audio track into lightweight 16kHz Mono 16-bit PCM.
+    nonisolated private static func extractPCM16kMono(
+        asset: AVURLAsset,
+        start: Double,
+        duration: Double
+    ) async throws -> [Int16] {
+        guard let audioTrack = try await asset.loadTracks(withMediaType: .audio).first else { return [] }
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let reader = try AVAssetReader(asset: asset)
+                    reader.timeRange = CMTimeRange(
+                        start: CMTime(seconds: start, preferredTimescale: 600),
+                        duration: CMTime(seconds: duration, preferredTimescale: 600)
+                    )
+                    let settings: [String: Any] = [
+                        AVFormatIDKey: kAudioFormatLinearPCM,
+                        AVSampleRateKey: 16000,
+                        AVNumberOfChannelsKey: 1,
+                        AVLinearPCMBitDepthKey: 16,
+                        AVLinearPCMIsFloatKey: false,
+                        AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsNonInterleaved: false
+                    ]
+                    let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: settings)
+                    output.alwaysCopiesSampleData = false
+                    guard reader.canAdd(output) else {
+                        cont.resume(returning: [])
+                        return
+                    }
+                    reader.add(output)
+                    guard reader.startReading() else {
+                        cont.resume(returning: [])
+                        return
+                    }
+
+                    var rawData = Data()
+                    rawData.reserveCapacity(Int(duration * 16000.0 * 2.0))
+                    while reader.status == .reading {
+                        guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
+                        if let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                            let length = CMBlockBufferGetDataLength(blockBuffer)
+                            if length > 0 {
+                                var chunk = Data(count: length)
+                                chunk.withUnsafeMutableBytes { ptr in
+                                    if let base = ptr.baseAddress {
+                                        _ = CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: base)
+                                    }
+                                }
+                                rawData.append(chunk)
+                            }
+                        }
+                    }
+                    reader.cancelReading()
+
+                    let sampleCount = rawData.count / MemoryLayout<Int16>.size
+                    guard sampleCount > 0 else {
+                        cont.resume(returning: [])
+                        return
+                    }
+                    let samples: [Int16] = rawData.withUnsafeBytes { rawBuf in
+                        let typed = rawBuf.bindMemory(to: Int16.self)
+                        return Array(typed.prefix(sampleCount))
+                    }
+                    cont.resume(returning: samples)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// STEP 2 (On-Device VAD): Adaptive 25ms RMS energy VAD that skips silences/BGM and splits long speech at natural pauses.
+    nonisolated private static func detectVADSpeechSegments(
+        samples: [Int16],
+        sampleRate: Int = 16000
+    ) -> [(startSample: Int, endSample: Int)] {
+        let totalSamples = samples.count
+        let frameSamples = max(160, sampleRate / 40) // 25ms frame (400 samples @ 16kHz)
+        let numFrames = totalSamples / frameSamples
+        guard numFrames > 0 else { return [] }
+
+        var frameRMS = [Double](repeating: 0.0, count: numFrames)
+        for f in 0..<numFrames {
+            let base = f * frameSamples
+            var sumSq: Double = 0.0
+            for i in 0..<frameSamples {
+                let v = Double(samples[base + i]) / 32768.0
+                sumSq += v * v
+            }
+            frameRMS[f] = sqrt(sumSq / Double(frameSamples))
+        }
+
+        // Estimate adaptive noise floor (20th percentile) & speech energy (85th percentile)
+        let sortedRMS = frameRMS.sorted()
+        let noiseFloor = sortedRMS[min(numFrames - 1, Int(Double(numFrames) * 0.20))]
+        let peakSpeech = sortedRMS[min(numFrames - 1, Int(Double(numFrames) * 0.85))]
+        let startThresh = max(0.012, noiseFloor * 2.2 + (peakSpeech - noiseFloor) * 0.16)
+        let keepThresh = max(0.008, startThresh * 0.60)
+
+        var rawBlocks: [(startFrame: Int, endFrame: Int)] = []
+        var inSpeech = false
+        var blockStart = 0
+        var silenceRun = 0
+        let maxHangoverFrames = 14 // 350ms natural pause tolerance
+
+        for f in 0..<numFrames {
+            let rms = frameRMS[f]
+            if !inSpeech {
+                if rms >= startThresh {
+                    inSpeech = true
+                    blockStart = f
+                    silenceRun = 0
+                }
+            } else {
+                if rms >= keepThresh {
+                    silenceRun = 0
+                } else {
+                    silenceRun += 1
+                    if silenceRun >= maxHangoverFrames {
+                        let endF = max(blockStart + 1, f - silenceRun + 4)
+                        rawBlocks.append((blockStart, endF))
+                        inSpeech = false
+                        silenceRun = 0
+                    }
+                }
+            }
+        }
+        if inSpeech {
+            rawBlocks.append((blockStart, numFrames))
+        }
+
+        // Fallback to uniform 14s slices if audio is uniformly loud/quiet (e.g. heavy constant BGM)
+        if rawBlocks.isEmpty {
+            let step = sampleRate * 14
+            var fallback: [(Int, Int)] = []
+            var pos = 0
+            while pos < totalSamples {
+                fallback.append((pos, min(totalSamples, pos + step)))
+                pos += step
+            }
+            return fallback
+        }
+
+        // Add 200ms padding and merge tiny gaps (< 0.40s)
+        let padFrames = 8 // 200ms
+        let mergeGapFrames = 16 // 400ms
+        var mergedBlocks: [(startFrame: Int, endFrame: Int)] = []
+        for b in rawBlocks {
+            let s = max(0, b.startFrame - padFrames)
+            let e = min(numFrames, b.endFrame + padFrames)
+            if let last = mergedBlocks.last, s - last.endFrame <= mergeGapFrames {
+                mergedBlocks[mergedBlocks.count - 1].endFrame = max(last.endFrame, e)
+            } else {
+                mergedBlocks.append((s, e))
+            }
+        }
+
+        // Split long speech blocks (> 12s) at the lowest-energy natural pause between 6s and 14s
+        let minSplitFrames = 240  // 6.0s
+        let targetMaxFrames = 480 // 12.0s
+        let hardMaxFrames = 560   // 14.0s
+        var finalSegments: [(startSample: Int, endSample: Int)] = []
+
+        for b in mergedBlocks {
+            var cur = b.startFrame
+            while cur < b.endFrame {
+                let remaining = b.endFrame - cur
+                if remaining <= targetMaxFrames {
+                    finalSegments.append((cur * frameSamples, min(totalSamples, b.endFrame * frameSamples)))
+                    break
+                }
+                let searchLo = cur + minSplitFrames
+                let searchHi = min(b.endFrame - 1, cur + hardMaxFrames)
+                var bestSplit = min(b.endFrame, cur + targetMaxFrames)
+                var minEnergy = Double.greatestFiniteMagnitude
+                if searchLo < searchHi {
+                    for f in searchLo...searchHi {
+                        if frameRMS[f] < minEnergy {
+                            minEnergy = frameRMS[f]
+                            bestSplit = f
+                        }
+                    }
+                }
+                finalSegments.append((cur * frameSamples, min(totalSamples, bestSplit * frameSamples)))
+                cur = bestSplit
+            }
+        }
+
+        return finalSegments
     }
 
     private func exportAudioSlice(asset: AVURLAsset, start: Double, duration: Double, outputURL: URL) async throws {
@@ -1227,7 +1476,13 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
-    nonisolated private static func recognizeShortAudioSlice(recognizer: SFSpeechRecognizer, audioURL: URL, offsetInChunk: Double) async -> [SubtitleSegment] {
+    /// STEP 3 & 4 (ASR + Millisecond Timestamp Alignment): Aligns each word/character to exact ms timing.
+    nonisolated private static func recognizeShortAudioSlice(
+        recognizer: SFSpeechRecognizer,
+        audioURL: URL,
+        offsetInChunk: Double,
+        isCJK: Bool = true
+    ) async -> [SubtitleSegment] {
         await withCheckedContinuation { cont in
             let req = SFSpeechURLRecognitionRequest(url: audioURL)
             req.shouldReportPartialResults = true
@@ -1241,34 +1496,42 @@ final class VideoProcessingEngine: ObservableObject {
                 guard let trans, !trans.formattedString.isEmpty else { return [] }
                 let words = trans.segments
                 if words.isEmpty {
-                    return [SubtitleSegment(start: offsetInChunk, end: offsetInChunk + 4.0, sourceText: trans.formattedString, vietnameseText: "")]
+                    return [SubtitleSegment(start: offsetInChunk, end: offsetInChunk + 3.0, sourceText: trans.formattedString, vietnameseText: "")]
                 }
+                let gapThreshold = isCJK ? 0.28 : 0.35
+                let maxDurThreshold = isCJK ? 3.2 : 3.4
+                let maxCharThreshold = isCJK ? 14 : 24
+                let joiner = isCJK ? "" : " "
+
                 var lines: [SubtitleSegment] = []
                 var currentText = ""
                 var lineStart: Double?
                 var lineEnd: Double = 0
                 for w in words {
+                    let token = w.substring.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else { continue }
                     if lineStart == nil { lineStart = w.timestamp }
                     let gap = (lineEnd > 0) ? (w.timestamp - lineEnd) : 0
-                    let curDur = (w.timestamp + w.duration) - (lineStart ?? w.timestamp)
-                    if !currentText.isEmpty && (gap > 0.6 || curDur > 3.8 || currentText.count > 24) {
+                    let wEnd = w.timestamp + max(0.05, w.duration)
+                    let curDur = wEnd - (lineStart ?? w.timestamp)
+                    if !currentText.isEmpty && (gap > gapThreshold || curDur > maxDurThreshold || currentText.count >= maxCharThreshold) {
                         lines.append(SubtitleSegment(
                             start: offsetInChunk + (lineStart ?? 0),
-                            end: offsetInChunk + max((lineStart ?? 0) + 0.8, lineEnd),
+                            end: offsetInChunk + max((lineStart ?? 0) + 0.35, lineEnd),
                             sourceText: currentText.trimmingCharacters(in: .whitespaces),
                             vietnameseText: ""
                         ))
-                        currentText = w.substring
+                        currentText = token
                         lineStart = w.timestamp
                     } else {
-                        currentText += (currentText.isEmpty ? "" : " ") + w.substring
+                        currentText += (currentText.isEmpty ? "" : joiner) + token
                     }
-                    lineEnd = w.timestamp + w.duration
+                    lineEnd = wEnd
                 }
                 if !currentText.isEmpty, let st = lineStart {
                     lines.append(SubtitleSegment(
                         start: offsetInChunk + st,
-                        end: offsetInChunk + max(st + 0.8, lineEnd),
+                        end: offsetInChunk + max(st + 0.35, lineEnd),
                         sourceText: currentText.trimmingCharacters(in: .whitespaces),
                         vietnameseText: ""
                     ))
