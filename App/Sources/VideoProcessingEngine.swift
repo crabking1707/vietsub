@@ -315,7 +315,7 @@ final class VideoProcessingEngine: ObservableObject {
                     // FAST PATH C: ON-DEVICE ULTRA-TURBO (Single Dedicated HW H.264 720p 30fps
                     //              + Separate-Asset Background Prefetch -> Zero VideoToolbox Stall!)
                     // =========================================================================
-                    let effectiveChunkMins = turboRenderMode ? 5 : chunkMinutes
+                    let effectiveChunkMins = chunkMinutes
                     let chunkLen = Double(effectiveChunkMins * 60)
                     let totalChunks = max(1, Int(ceil(totalDuration / chunkLen)))
                     var exportedChunkURLs: [URL] = []
@@ -444,26 +444,61 @@ final class VideoProcessingEngine: ObservableObject {
                             : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
                         let chunkOutURL = jobTempDir.appendingPathComponent("rendered_\(chunkIdx).mp4")
                         let renderAsset = AVURLAsset(url: videoURL)
-                        let renderResult = try await renderChunkTurbo(
-                            sourceAsset: renderAsset,
-                            chunkStart: chunkStart,
-                            chunkDuration: chunkDur,
-                            segments: translated,
-                            chunkDir: chunkDir,
-                            outputURL: chunkOutURL,
-                            watermarkText: showWatermark ? watermarkText : "",
-                            bgmVolume: bgmVolume,
-                            blurTopRatio: blurTopRatio,
-                            blurHeightRatio: blurHeightRatio,
-                            useFullHD: useFullHD,
-                            slowDownVideoToMatchVoice: slowDownVideo,
-                            customMusicURLs: customMusicURLs,
-                            customMusicVolume: customMusicVolume,
-                            musicGlobalOffset: globalOutputCursor,
-                            turboFastRender: turboRenderMode
-                        ) { frac in
-                            Task { @MainActor in
-                                self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                        let renderResult: (mappedSegments: [SubtitleSegment], outputDuration: Double)
+                        do {
+                            renderResult = try await renderChunkTurbo(
+                                sourceAsset: renderAsset,
+                                chunkStart: chunkStart,
+                                chunkDuration: chunkDur,
+                                segments: translated,
+                                chunkDir: chunkDir,
+                                outputURL: chunkOutURL,
+                                watermarkText: showWatermark ? watermarkText : "",
+                                bgmVolume: bgmVolume,
+                                blurTopRatio: blurTopRatio,
+                                blurHeightRatio: blurHeightRatio,
+                                useFullHD: useFullHD,
+                                slowDownVideoToMatchVoice: slowDownVideo,
+                                uniformSlowSpeed: nil,
+                                customMusicURLs: customMusicURLs,
+                                customMusicVolume: customMusicVolume,
+                                musicGlobalOffset: globalOutputCursor,
+                                turboFastRender: turboRenderMode
+                            ) { frac in
+                                Task { @MainActor in
+                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                }
+                            }
+                        } catch {
+                            let nsErr = error as NSError
+                            // Automatic safe retry if a VFR MP4 triggers AVErrorInvalidVideoComposition (-11841)
+                            if slowDownVideo && (nsErr.code == -11841 || nsErr.domain == AVFoundationErrorDomain) {
+                                let fallbackAsset = AVURLAsset(url: videoURL)
+                                renderResult = try await renderChunkTurbo(
+                                    sourceAsset: fallbackAsset,
+                                    chunkStart: chunkStart,
+                                    chunkDuration: chunkDur,
+                                    segments: translated,
+                                    chunkDir: chunkDir,
+                                    outputURL: chunkOutURL,
+                                    watermarkText: showWatermark ? watermarkText : "",
+                                    bgmVolume: bgmVolume,
+                                    blurTopRatio: blurTopRatio,
+                                    blurHeightRatio: blurHeightRatio,
+                                    useFullHD: useFullHD,
+                                    slowDownVideoToMatchVoice: false,
+                                    uniformSlowSpeed: 0.78,
+                                    customMusicURLs: customMusicURLs,
+                                    customMusicVolume: customMusicVolume,
+                                    musicGlobalOffset: globalOutputCursor,
+                                    turboFastRender: turboRenderMode
+                                ) { frac in
+                                    Task { @MainActor in
+                                        self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                    }
+                                }
+                            } else {
+                                throw error
                             }
                         }
 
@@ -2707,6 +2742,7 @@ final class VideoProcessingEngine: ObservableObject {
         blurHeightRatio: Double,
         useFullHD: Bool,
         slowDownVideoToMatchVoice: Bool,
+        uniformSlowSpeed: Double? = nil,
         customMusicURLs: [URL] = [],
         customMusicVolume: Float = 0.0,
         musicGlobalOffset: Double = 0.0,
@@ -2739,17 +2775,17 @@ final class VideoProcessingEngine: ObservableObject {
 
             func appendUnscaledSlice(from s0: Double, to s1: Double) {
                 let dur = s1 - s0
-                guard dur > 0.02 else { return }
+                guard dur > 0.04 else { return }
                 let srcRange = CMTimeRange(
                     start: CMTime(seconds: chunkStart + s0, preferredTimescale: 600),
                     duration: CMTime(seconds: dur, preferredTimescale: 600)
                 )
-                let at = CMTime(seconds: outCursor, preferredTimescale: 600)
-                try? compVideoTrack.insertTimeRange(srcRange, of: srcVideoTrack, at: at)
+                let atV = compVideoTrack.timeRange.end
+                try? compVideoTrack.insertTimeRange(srcRange, of: srcVideoTrack, at: atV)
                 if let sa = srcAudioTrack, let bgm = compBGMTrack {
-                    try? bgm.insertTimeRange(srcRange, of: sa, at: at)
+                    try? bgm.insertTimeRange(srcRange, of: sa, at: atV)
                 }
-                outCursor += dur
+                outCursor = compVideoTrack.timeRange.end.seconds
             }
 
             for (idx, seg) in segments.enumerated() {
@@ -2796,22 +2832,30 @@ final class VideoProcessingEngine: ObservableObject {
                     targetDur = origDur
                 }
 
-                let atOut = CMTime(seconds: outCursor, preferredTimescale: 600)
+                let insertPos = compVideoTrack.timeRange.end
                 let srcRange = CMTimeRange(
                     start: CMTime(seconds: chunkStart + segStart, preferredTimescale: 600),
                     duration: CMTime(seconds: origDur, preferredTimescale: 600)
                 )
                 let targetCM = CMTime(seconds: targetDur, preferredTimescale: 600)
 
-                try? compVideoTrack.insertTimeRange(srcRange, of: srcVideoTrack, at: atOut)
-                if targetDur > origDur + 0.02 {
-                    compVideoTrack.scaleTimeRange(CMTimeRange(start: atOut, duration: srcRange.duration), toDuration: targetCM)
+                try? compVideoTrack.insertTimeRange(srcRange, of: srcVideoTrack, at: insertPos)
+                let insertedVideoDur = CMTimeSubtract(compVideoTrack.timeRange.end, insertPos)
+                if insertedVideoDur.seconds > 0.05 && targetDur > insertedVideoDur.seconds + 0.03 {
+                    compVideoTrack.scaleTimeRange(CMTimeRange(start: insertPos, duration: insertedVideoDur), toDuration: targetCM)
                 }
+                let actualOutDur = max(0.05, CMTimeSubtract(compVideoTrack.timeRange.end, insertPos).seconds)
+                let atOut = insertPos
 
                 if let sa = srcAudioTrack, let bgm = compBGMTrack {
-                    try? bgm.insertTimeRange(srcRange, of: sa, at: atOut)
-                    if targetDur > origDur + 0.02 {
-                        bgm.scaleTimeRange(CMTimeRange(start: atOut, duration: srcRange.duration), toDuration: targetCM)
+                    let bgmPos = bgm.timeRange.end
+                    try? bgm.insertTimeRange(srcRange, of: sa, at: bgmPos)
+                    let insertedBGMDur = CMTimeSubtract(bgm.timeRange.end, bgmPos)
+                    if insertedBGMDur.seconds > 0.05 && actualOutDur > insertedBGMDur.seconds + 0.03 {
+                        bgm.scaleTimeRange(
+                            CMTimeRange(start: bgmPos, duration: insertedBGMDur),
+                            toDuration: CMTime(seconds: actualOutDur, preferredTimescale: 600)
+                        )
                     }
                 }
 
@@ -2857,16 +2901,18 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
 
+                let segOutStart = insertPos.seconds
+                let segOutEnd = compVideoTrack.timeRange.end.seconds
                 mappedSegments.append(SubtitleSegment(
-                    start: outCursor,
-                    end: outCursor + targetDur - 0.03,
+                    start: segOutStart,
+                    end: max(segOutStart + 0.20, segOutEnd - 0.03),
                     sourceText: seg.sourceText,
                     vietnameseText: seg.vietnameseText,
                     audioFileName: seg.audioFileName
                 ))
 
                 srcCursor = segEnd
-                outCursor += targetDur
+                outCursor = segOutEnd
             }
 
             // Append remaining tail of chunk at 1.0x speed
@@ -2875,27 +2921,61 @@ final class VideoProcessingEngine: ObservableObject {
             }
             finalChunkDuration = max(0.5, outCursor)
         } else {
-            // Standard 1.0x video speed mode
+            // Standard 1.0x OR clean single-segment uniformSlowSpeed (e.g. 0.78x fallback — zero -11841!)
+            let speedFactor = (uniformSlowSpeed != nil && (uniformSlowSpeed ?? 1.0) > 0.4 && (uniformSlowSpeed ?? 1.0) < 0.99)
+                ? (uniformSlowSpeed ?? 1.0)
+                : 1.0
+            let stretchMult = 1.0 / speedFactor
             let timeRange = CMTimeRange(
                 start: CMTime(seconds: chunkStart, preferredTimescale: 600),
                 duration: CMTime(seconds: chunkDuration, preferredTimescale: 600)
             )
             try compVideoTrack.insertTimeRange(timeRange, of: srcVideoTrack, at: .zero)
+            let scaledChunkDur = chunkDuration * stretchMult
+            if stretchMult > 1.01 {
+                let insertedV = compVideoTrack.timeRange.duration
+                if insertedV.seconds > 0.1 {
+                    compVideoTrack.scaleTimeRange(
+                        CMTimeRange(start: .zero, duration: insertedV),
+                        toDuration: CMTime(seconds: scaledChunkDur, preferredTimescale: 600)
+                    )
+                }
+            }
             if let sa = srcAudioTrack, let bgm = compBGMTrack {
                 try? bgm.insertTimeRange(timeRange, of: sa, at: .zero)
+                if stretchMult > 1.01 {
+                    let insertedA = bgm.timeRange.duration
+                    if insertedA.seconds > 0.1 {
+                        bgm.scaleTimeRange(
+                            CMTimeRange(start: .zero, duration: insertedA),
+                            toDuration: CMTime(seconds: scaledChunkDur, preferredTimescale: 600)
+                        )
+                    }
+                }
             }
+            let effectiveSegments: [SubtitleSegment] = stretchMult > 1.01
+                ? segments.map {
+                    SubtitleSegment(
+                        start: $0.start * stretchMult,
+                        end: $0.end * stretchMult,
+                        sourceText: $0.sourceText,
+                        vietnameseText: $0.vietnameseText,
+                        audioFileName: $0.audioFileName
+                    )
+                }
+                : segments
             if let dt = dubTrack {
                 // TRUE OFFLINE TIME-PITCH SYNC (Zero Drift + Zero AVAssetReaderAudioMixOutput MP3 Bug!):
                 // Physically time-stretches any clip longer than its subtitle window via AVAudioEngine + AVAudioUnitTimePitch
                 // into a pitch-preserved PCM WAV whose exact physical duration fits [seg.start, nextStart - 0.02]!
-                for (idx, seg) in segments.enumerated() {
+                for (idx, seg) in effectiveSegments.enumerated() {
                     guard let fname = seg.audioFileName else { continue }
                     let clipURL = chunkDir.appendingPathComponent(fname)
                     guard FileManager.default.fileExists(atPath: clipURL.path) else { continue }
 
-                    let slotStart = max(0.0, min(chunkDuration - 0.15, seg.start))
-                    let nextStart = (idx + 1 < segments.count) ? min(chunkDuration, segments[idx + 1].start) : chunkDuration
-                    let slotEnd = min(chunkDuration, nextStart - 0.02)
+                    let slotStart = max(0.0, min(scaledChunkDur - 0.15, seg.start))
+                    let nextStart = (idx + 1 < effectiveSegments.count) ? min(scaledChunkDur, effectiveSegments[idx + 1].start) : scaledChunkDur
+                    let slotEnd = min(scaledChunkDur, nextStart - 0.02)
                     let maxAllowedDur = slotEnd - slotStart
                     if maxAllowedDur < 0.16 { continue }
 
@@ -2953,8 +3033,8 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
             }
-            mappedSegments = segments
-            finalChunkDuration = chunkDuration
+            mappedSegments = effectiveSegments
+            finalChunkDuration = scaledChunkDur
         }
 
         if let bgm = compBGMTrack {
@@ -3096,10 +3176,8 @@ final class VideoProcessingEngine: ObservableObject {
                 }
             }
             videoComp.renderSize = renderSize
-            if turboFastRender {
-                // 30fps cap for 2D donghua: smooth 30fps playback & fast hardware VideoToolbox encode
-                videoComp.frameDuration = CMTime(value: 1, timescale: 30)
-            }
+            // Always lock explicit 30fps frameDuration (prevents AVErrorInvalidVideoComposition -11841 on VFR tracks)
+            videoComp.frameDuration = CMTime(value: 1, timescale: 30)
 
             do {
                 try await Self.exportWithHardwareHEVC(
