@@ -225,7 +225,7 @@ struct SettingsView: View {
                     header: Text("Đồng bộ Giọng nói & Video"),
                     footer: Text("Mặc định TẮT: Giữ nguyên 100% tốc độ & thời lượng video gốc, tự tăng tốc nhẹ giọng đọc ở các câu dài để khớp thoại mượt mà.")
                 ) {
-                    Toggle("Giảm tốc độ video thay vì tăng tốc giọng", isOn: $settings.slowDownVideoToMatchVoice)
+                    Toggle("Tự làm chậm video (0.6x–0.8x) cho giọng tự nhiên", isOn: $settings.slowDownVideoToMatchVoice)
                         .tint(.cyan)
                 }
 

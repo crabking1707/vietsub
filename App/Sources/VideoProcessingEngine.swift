@@ -760,6 +760,7 @@ final class VideoProcessingEngine: ObservableObject {
                 self.progress = max(self.progress, baseP * 0.94 + wP * (0.28 + frac * 0.14))
             }
         }
+        translated = Self.deduplicateTranslatedSegments(translated)
         translated = Self.splitLongTranslatedSegments(translated)
         try Task.checkCancellation()
 
@@ -1097,10 +1098,10 @@ final class VideoProcessingEngine: ObservableObject {
         for i in 1..<hits.count {
             let h = hits[i]
             let gap = h.time - curEnd
-            if gap <= 0.75 && Self.isSimilarText(curText, h.text) {
+            if gap <= 1.15 && Self.isSimilarText(curText, h.text) {
                 curEnd = h.time + sampleInterval
-                // Keep the slightly longer/cleaner recognition
-                if h.text.count > curText.count && h.text.count <= curText.count + 4 {
+                // Always keep the fuller, more complete subtitle string (prevents fade-in partial splits!)
+                if h.text.count > curText.count {
                     curText = h.text
                 }
             } else {
@@ -1148,12 +1149,71 @@ final class VideoProcessingEngine: ObservableObject {
 
     nonisolated private static func isSimilarText(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
-        let setA = Set(a.filter { !$0.isWhitespace && !$0.isPunctuation })
-        let setB = Set(b.filter { !$0.isWhitespace && !$0.isPunctuation })
-        guard !setA.isEmpty && !setB.isEmpty else { return false }
+        let cleanA = String(a.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
+        let cleanB = String(b.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
+        guard !cleanA.isEmpty && !cleanB.isEmpty else { return false }
+        if cleanA == cleanB { return true }
+        // Catch animated/fade-in partial OCR hits (e.g. "我弟被几个" vs "我弟被几个女生围着")
+        let shorterLen = min(cleanA.count, cleanB.count)
+        if shorterLen >= 2 && (cleanA.contains(cleanB) || cleanB.contains(cleanA)) {
+            return true
+        }
+        let setA = Set(cleanA)
+        let setB = Set(cleanB)
         let inter = setA.intersection(setB).count
-        let denom = max(setA.count, setB.count)
-        return Double(inter) / Double(denom) >= 0.68
+        let minDenom = min(setA.count, setB.count)
+        let maxDenom = max(setA.count, setB.count)
+        if minDenom >= 2 && Double(inter) / Double(minDenom) >= 0.78 { return true }
+        return Double(inter) / Double(maxDenom) >= 0.58
+    }
+
+    /// Post-translation deduplication: removes consecutive duplicate or near-duplicate lines
+    /// so a single on-screen subtitle is NEVER translated twice or dubbed twice!
+    nonisolated private static func deduplicateTranslatedSegments(_ segments: [SubtitleSegment]) -> [SubtitleSegment] {
+        guard segments.count > 1 else { return segments }
+        var out: [SubtitleSegment] = []
+        out.reserveCapacity(segments.count)
+
+        func isDuplicateVN(_ a: String, _ b: String) -> Bool {
+            let normA = a.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+            let normB = b.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+            guard !normA.isEmpty && !normB.isEmpty else { return false }
+            let joinedA = normA.joined(separator: " ")
+            let joinedB = normB.joined(separator: " ")
+            if joinedA == joinedB { return true }
+            if min(joinedA.count, joinedB.count) >= 6 && (joinedA.contains(joinedB) || joinedB.contains(joinedA)) {
+                return true
+            }
+            let setA = Set(normA)
+            let setB = Set(normB)
+            let inter = setA.intersection(setB).count
+            let minCount = min(setA.count, setB.count)
+            if minCount >= 2 && Double(inter) / Double(minCount) >= 0.75 { return true }
+            return false
+        }
+
+        for seg in segments {
+            let viClean = seg.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !viClean.isEmpty else { continue }
+            if let last = out.last {
+                let gap = seg.start - last.end
+                let dupSource = !seg.sourceText.isEmpty && !last.sourceText.isEmpty && Self.isSimilarText(last.sourceText, seg.sourceText)
+                let dupVN = isDuplicateVN(last.vietnameseText, viClean)
+                if gap <= 1.60 && (dupSource || dupVN) {
+                    // Merge into one single segment keeping the fuller Vietnamese sentence!
+                    out[out.count - 1].end = max(last.end, seg.end)
+                    if viClean.count > last.vietnameseText.count {
+                        out[out.count - 1].vietnameseText = viClean
+                    }
+                    if seg.sourceText.count > last.sourceText.count {
+                        out[out.count - 1].sourceText = seg.sourceText
+                    }
+                    continue
+                }
+            }
+            out.append(seg)
+        }
+        return out
     }
 
     // MARK: - TURBO STAGE 1B: 4-Step Pipeline (16kHz Audio Extraction -> On-Device VAD -> Parallel ASR -> Millisecond Alignment)
@@ -2668,10 +2728,12 @@ final class VideoProcessingEngine: ObservableObject {
         var audioMixParams: [AVMutableAudioMixInputParameters] = []
         var mappedSegments: [SubtitleSegment] = []
         var finalChunkDuration = chunkDuration
+        var retainedAssets: [AVURLAsset] = []
 
         if slowDownVideoToMatchVoice && !segments.isEmpty {
-            // NATURAL VOICE + SMOOTH VIDEO SLOW-DOWN SYNC:
-            // Keeps voice at 1.0x natural speed and slows down each video slice to match dub duration!
+            // NATURAL VOICE + SMOOTH 0.6x-0.8x VIDEO SLOW-DOWN SYNC:
+            // Automatically slows video smoothly down to 0.8x-0.6x speed whenever voiceover is longer than
+            // the original subtitle slot so voice stays crisp, relaxed, and never sounds rushed!
             var srcCursor: Double = 0.0
             var outCursor: Double = 0.0
 
@@ -2703,23 +2765,37 @@ final class VideoProcessingEngine: ObservableObject {
 
                 let origDur = max(0.25, segEnd - segStart)
 
-                // 2. Load dub audio clip at 1.0x natural speed
-                var clipTrack: AVAssetTrack?
-                var clipDur: Double = 0.0
+                // 2. Load & trim silence from dub audio clip at 1.0x natural speed
+                var clipURLUsed: URL? = nil
+                var clipTrack: AVAssetTrack? = nil
+                var activeStart: Double = 0.0
+                var activeDur: Double = 0.0
                 if let fname = seg.audioFileName {
                     let clipURL = chunkDir.appendingPathComponent(fname)
                     if FileManager.default.fileExists(atPath: clipURL.path) {
                         let clipAsset = AVURLAsset(url: clipURL)
                         if let tr = try? await clipAsset.loadTracks(withMediaType: .audio).first,
                            let d = try? await clipAsset.load(.duration).seconds, d > 0.05 {
+                            retainedAssets.append(clipAsset)
+                            let trimmed = Self.detectActiveAudioRange(url: clipURL, fallbackDuration: d)
+                            clipURLUsed = clipURL
                             clipTrack = tr
-                            clipDur = d
+                            activeStart = trimmed.start
+                            activeDur = trimmed.duration
                         }
                     }
                 }
 
-                // Target slice duration slows down video (up to ~2.4x longer / ~0.42x speed) so voice plays naturally!
-                let targetDur = clipDur > origDur ? min(clipDur + 0.06, origDur * 2.4) : origDur
+                // 3. Smoothly slow video down to 0.8x..0.6x speed (1.25x..1.67x duration) when voice needs more room!
+                let targetDur: Double
+                if activeDur > origDur * 1.02 {
+                    let desiredSpeed = origDur / (activeDur + 0.05)
+                    let clampedSpeed = min(0.80, max(0.60, desiredSpeed)) // Smooth 0.6x - 0.8x range!
+                    targetDur = origDur / clampedSpeed
+                } else {
+                    targetDur = origDur
+                }
+
                 let atOut = CMTime(seconds: outCursor, preferredTimescale: 600)
                 let srcRange = CMTimeRange(
                     start: CMTime(seconds: chunkStart + segStart, preferredTimescale: 600),
@@ -2739,10 +2815,46 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
 
-                if let dt = dubTrack, let ct = clipTrack, clipDur > 0.05 {
-                    let playDur = min(clipDur, targetDur)
-                    let dubRange = CMTimeRange(start: .zero, duration: CMTime(seconds: playDur, preferredTimescale: 600))
-                    try? dt.insertTimeRange(dubRange, of: ct, at: atOut)
+                // 4. Insert dub audio: 1.0x natural if it fits the 0.6x-0.8x slot, or gentle <=1.35x pitch-preserved fit
+                if let dt = dubTrack, let ct = clipTrack, activeDur > 0.05 {
+                    let maxVoiceDur = max(0.20, targetDur - 0.03)
+                    if activeDur <= maxVoiceDur * 1.03 {
+                        let playDur = min(activeDur, maxVoiceDur)
+                        let dubRange = CMTimeRange(
+                            start: CMTime(seconds: activeStart, preferredTimescale: 600),
+                            duration: CMTime(seconds: playDur, preferredTimescale: 600)
+                        )
+                        try? dt.insertTimeRange(dubRange, of: ct, at: atOut)
+                    } else if let cURL = clipURLUsed {
+                        let gentleRate = Float(min(1.40, max(1.04, (activeDur / maxVoiceDur) * 1.03)))
+                        let stretchedURL = chunkDir.appendingPathComponent("tts_slowsync_\(idx).wav")
+                        if Self.renderTimeStretchedWAV(
+                            inputURL: cURL,
+                            trimStart: activeStart,
+                            trimDuration: activeDur,
+                            rate: gentleRate,
+                            outputURL: stretchedURL
+                        ) {
+                            let stAsset = AVURLAsset(url: stretchedURL)
+                            if let stTrack = try? await stAsset.loadTracks(withMediaType: .audio).first,
+                               let stDur = try? await stAsset.load(.duration).seconds, stDur > 0.04 {
+                                retainedAssets.append(stAsset)
+                                let stTrim = Self.detectActiveAudioRange(url: stretchedURL, fallbackDuration: stDur)
+                                let playDur = min(stTrim.duration, maxVoiceDur)
+                                let dubRange = CMTimeRange(
+                                    start: CMTime(seconds: stTrim.start, preferredTimescale: 600),
+                                    duration: CMTime(seconds: playDur, preferredTimescale: 600)
+                                )
+                                try? dt.insertTimeRange(dubRange, of: stTrack, at: atOut)
+                            }
+                        } else {
+                            let dubRange = CMTimeRange(
+                                start: CMTime(seconds: activeStart, preferredTimescale: 600),
+                                duration: CMTime(seconds: min(activeDur, maxVoiceDur), preferredTimescale: 600)
+                            )
+                            try? dt.insertTimeRange(dubRange, of: ct, at: atOut)
+                        }
+                    }
                 }
 
                 mappedSegments.append(SubtitleSegment(
@@ -2857,63 +2969,29 @@ final class VideoProcessingEngine: ObservableObject {
             audioMixParams.append(dubParam)
         }
 
-        // Custom Background Music Playlist: plays tracks in selected order and loops seamlessly across the full video
+        // Custom Background Music Playlist: pre-decode looping playlist slice to clean 44.1kHz Stereo PCM WAV
+        // so AVAssetReaderAudioMixOutput ALWAYS mixes it audibly with zero M4A/AAC silent-track bugs!
         if !customMusicURLs.isEmpty && customMusicVolume > 0.005 && finalChunkDuration > 0.1 {
-            var loadedTracks: [(track: AVAssetTrack, duration: Double)] = []
-            for mURL in customMusicURLs {
-                let mAsset = AVURLAsset(url: mURL)
-                if let mTrack = try? await mAsset.loadTracks(withMediaType: .audio).first,
-                   let mDurCM = try? await mAsset.load(.duration) {
-                    let mDur = CMTimeGetSeconds(mDurCM)
-                    if mDur.isFinite && mDur > 0.25 {
-                        loadedTracks.append((mTrack, mDur))
-                    }
+            let musicWavURL = chunkDir.appendingPathComponent("custom_bgm_mix.wav")
+            let decodedOK = await Self.renderLoopingMusicWAV(
+                urls: customMusicURLs,
+                globalOffset: musicGlobalOffset,
+                targetDuration: finalChunkDuration,
+                outputURL: musicWavURL
+            )
+            if decodedOK {
+                let wavAsset = AVURLAsset(url: musicWavURL)
+                if let wavTrack = try? await wavAsset.loadTracks(withMediaType: .audio).first,
+                   let wavDur = try? await wavAsset.load(.duration).seconds, wavDur > 0.1,
+                   let customMusicTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                    retainedAssets.append(wavAsset)
+                    let useDur = min(finalChunkDuration, wavDur)
+                    let srcRange = CMTimeRange(start: .zero, duration: CMTime(seconds: useDur, preferredTimescale: 600))
+                    try? customMusicTrack.insertTimeRange(srcRange, of: wavTrack, at: .zero)
+                    let musicParam = AVMutableAudioMixInputParameters(track: customMusicTrack)
+                    musicParam.setVolume(min(1.0, max(0.05, customMusicVolume)), at: .zero)
+                    audioMixParams.append(musicParam)
                 }
-            }
-            let totalPlaylistDur = loadedTracks.reduce(0.0) { $0 + $1.duration }
-            if !loadedTracks.isEmpty && totalPlaylistDur > 0.25,
-               let customMusicTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                var posInPlaylist = musicGlobalOffset.truncatingRemainder(dividingBy: totalPlaylistDur)
-                if posInPlaylist < 0 { posInPlaylist += totalPlaylistDur }
-                var insertCursor = 0.0
-                var remaining = finalChunkDuration
-                var safetyGuard = 0
-
-                while remaining > 0.03 && safetyGuard < 2000 {
-                    safetyGuard += 1
-                    var acc = 0.0
-                    var pickedIdx = 0
-                    var trackOffset = 0.0
-                    for (idx, item) in loadedTracks.enumerated() {
-                        if posInPlaylist < acc + item.duration - 0.01 {
-                            pickedIdx = idx
-                            trackOffset = max(0.0, posInPlaylist - acc)
-                            break
-                        }
-                        acc += item.duration
-                    }
-                    let chosen = loadedTracks[pickedIdx]
-                    let avail = max(0.0, chosen.duration - trackOffset)
-                    if avail <= 0.02 {
-                        posInPlaylist = (acc + chosen.duration).truncatingRemainder(dividingBy: totalPlaylistDur)
-                        continue
-                    }
-                    let take = min(remaining, avail)
-                    let srcRange = CMTimeRange(
-                        start: CMTime(seconds: trackOffset, preferredTimescale: 600),
-                        duration: CMTime(seconds: take, preferredTimescale: 600)
-                    )
-                    let atTime = CMTime(seconds: insertCursor, preferredTimescale: 600)
-                    try? customMusicTrack.insertTimeRange(srcRange, of: chosen.track, at: atTime)
-
-                    insertCursor += take
-                    remaining -= take
-                    posInPlaylist = (posInPlaylist + take).truncatingRemainder(dividingBy: totalPlaylistDur)
-                }
-
-                let musicParam = AVMutableAudioMixInputParameters(track: customMusicTrack)
-                musicParam.setVolume(min(1.0, max(0.0, customMusicVolume)), at: .zero)
-                audioMixParams.append(musicParam)
             }
         }
 
@@ -3049,7 +3127,123 @@ final class VideoProcessingEngine: ObservableObject {
         if let err = lastExportError {
             throw err
         }
+        _ = retainedAssets.count
         return (mappedSegments, finalChunkDuration)
+    }
+
+    /// Pre-decodes the ordered custom background music playlist (looping seamlessly across chunks)
+    /// into a clean 44.1kHz Stereo 16-bit PCM WAV so AVAssetReaderAudioMixOutput ALWAYS renders audible music!
+    nonisolated private static func renderLoopingMusicWAV(
+        urls: [URL],
+        globalOffset: Double,
+        targetDuration: Double,
+        outputURL: URL
+    ) async -> Bool {
+        var loaded: [(asset: AVURLAsset, track: AVAssetTrack, duration: Double)] = []
+        for u in urls {
+            let a = AVURLAsset(url: u)
+            if let tr = try? await a.loadTracks(withMediaType: .audio).first,
+               let dCM = try? await a.load(.duration) {
+                let d = CMTimeGetSeconds(dCM)
+                if d.isFinite && d > 0.25 {
+                    loaded.append((a, tr, d))
+                }
+            }
+        }
+        let totalPlaylistDur = loaded.reduce(0.0) { $0 + $1.duration }
+        guard !loaded.isEmpty && totalPlaylistDur > 0.25 else { return false }
+
+        let sampleRate: UInt32 = 44100
+        let channels: UInt16 = 2
+        let bitsPerSample: UInt16 = 16
+        let bytesPerSecond = Int(sampleRate) * Int(channels) * Int(bitsPerSample / 8)
+        let targetBytes = Int(targetDuration * Double(bytesPerSecond))
+        guard targetBytes > 0 else { return false }
+
+        let pcmData: Data = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var outPCM = Data()
+                outPCM.reserveCapacity(min(targetBytes, 64 * 1024 * 1024))
+
+                var posInPlaylist = globalOffset.truncatingRemainder(dividingBy: totalPlaylistDur)
+                if posInPlaylist < 0 { posInPlaylist += totalPlaylistDur }
+                var remaining = targetDuration
+                var guardCount = 0
+
+                let readerSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 44100,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false
+                ]
+
+                while remaining > 0.03 && guardCount < 500 {
+                    guardCount += 1
+                    var acc = 0.0
+                    var pickedIdx = 0
+                    var trackOffset = 0.0
+                    for (idx, item) in loaded.enumerated() {
+                        if posInPlaylist < acc + item.duration - 0.01 {
+                            pickedIdx = idx
+                            trackOffset = max(0.0, posInPlaylist - acc)
+                            break
+                        }
+                        acc += item.duration
+                    }
+                    let chosen = loaded[pickedIdx]
+                    let avail = max(0.0, chosen.duration - trackOffset)
+                    if avail <= 0.02 {
+                        posInPlaylist = (acc + chosen.duration).truncatingRemainder(dividingBy: totalPlaylistDur)
+                        continue
+                    }
+                    let take = min(remaining, avail)
+                    if let reader = try? AVAssetReader(asset: chosen.asset) {
+                        reader.timeRange = CMTimeRange(
+                            start: CMTime(seconds: trackOffset, preferredTimescale: 600),
+                            duration: CMTime(seconds: take, preferredTimescale: 600)
+                        )
+                        let out = AVAssetReaderTrackOutput(track: chosen.track, outputSettings: readerSettings)
+                        out.alwaysCopiesSampleData = false
+                        if reader.canAdd(out) {
+                            reader.add(out)
+                            if reader.startReading() {
+                                while reader.status == .reading {
+                                    guard let sb = out.copyNextSampleBuffer() else { break }
+                                    if let bb = CMSampleBufferGetDataBuffer(sb) {
+                                        let len = CMBlockBufferGetDataLength(bb)
+                                        if len > 0 {
+                                            var buf = Data(count: len)
+                                            buf.withUnsafeMutableBytes { ptr in
+                                                if let base = ptr.baseAddress {
+                                                    _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: base)
+                                                }
+                                            }
+                                            outPCM.append(buf)
+                                        }
+                                    }
+                                }
+                                reader.cancelReading()
+                            }
+                        }
+                    }
+                    remaining -= take
+                    posInPlaylist = (posInPlaylist + take).truncatingRemainder(dividingBy: totalPlaylistDur)
+                }
+                cont.resume(returning: outPCM)
+            }
+        }
+
+        guard pcmData.count > 1024 else { return false }
+        let wavData = Self.makeWAVData(fromPCM: pcmData, sampleRate: sampleRate, channels: channels, bitsPerSample: bitsPerSample)
+        do {
+            try wavData.write(to: outputURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Ultra-Compact Hardware HEVC (H.265) Dual-Queue Exporter:

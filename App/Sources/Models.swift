@@ -139,7 +139,14 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
         if isBundled {
             let base = (fileName as NSString).deletingPathExtension
             let ext = (fileName as NSString).pathExtension
-            return Bundle.main.url(forResource: base, withExtension: ext.isEmpty ? "m4a" : ext)
+            let finalExt = ext.isEmpty ? "m4a" : ext
+            if let u = Bundle.main.url(forResource: base, withExtension: finalExt) { return u }
+            if let u = Bundle.main.url(forResource: base, withExtension: finalExt, subdirectory: "Resources") { return u }
+            if let resDir = Bundle.main.resourceURL {
+                let candidate = resDir.appendingPathComponent(fileName)
+                if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            }
+            return nil
         }
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             .appendingPathComponent("NhacNen", isDirectory: true)
@@ -253,8 +260,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("tiktokTTSSessionID") var tiktokTTSSessionID: String = ""
     @AppStorage("geminiTTSVoice") var geminiTTSVoice: String = "Charon"
 
-    // Speed up voice to fit original video duration (default FALSE = never stretch video!)
-    @AppStorage("slowDownVideoToMatchVoice_v2") var slowDownVideoToMatchVoice: Bool = false
+    // Automatically slow down video (0.6x-0.8x) when needed so Vietnamese voiceover stays natural & never rushed!
+    @AppStorage("slowDownVideoToMatchVoice_v3") var slowDownVideoToMatchVoice: Bool = true
 
     // YouTube Auto-Publish (Official Google OAuth 2.0 — never stores passwords!)
     @AppStorage("autoUploadYouTube") var autoUploadYouTube: Bool = true
@@ -297,6 +304,7 @@ final class AppSettings: ObservableObject {
 
     func resolvedCustomMusicURLs() -> [URL] {
         guard enableCustomMusic else { return [] }
-        return selectedMusicTracks.compactMap { $0.resolvedURL }
+        let tracks = selectedMusicTracks.isEmpty ? BackgroundMusicTrack.bundledPresets : selectedMusicTracks
+        return tracks.compactMap { $0.resolvedURL }
     }
 }
