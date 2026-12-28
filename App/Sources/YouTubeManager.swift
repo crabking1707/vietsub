@@ -277,24 +277,18 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             descSummary = segments.prefix(6).map(\.vietnameseText).joined(separator: " ")
         }
 
-        // Exact requested YouTube format: Tập <Số tập> | <Tên Truyện> | Cua vietsub
+        // Exact requested YouTube format: Tập <Số tập> | <Tên Truyện> | Crabking vietsub
         let finalTitle = String("Tập \(epClean) | \(coreTitle) | \(brand)".prefix(98))
         let desc = """
-        Mình là Cua đây,chúc mọi người xem vui vẻ
+        Mình là crabking đây,chúc mọi người xem vui vẻ
 
-        \(finalTitle)
+        Tập \(epClean) l \(coreTitle) | Crabking vietsub
 
-        #phimhoathinh #hoathinh3d #hoathinhtrungquoc #subphimdouyin #xuhuong2026 #thinhhanh #reviewphimtrungquoc  #reviewphim
-        #thiêntuyếtvietsub #fullcókết e #hoathinhtrungquoc #fyp #phimhay #xhtiktok #trending #laligachampion #phimhaymoingay #trendingvideo #vairal #viral_video #hoathinh3dtrungquoc #xuhuong #hoathinhtrungquoc #cuavietsub
-        💖 Cảm ơn mọi người đã dành thời gian xem video của Cua!
-        Sự ủng hộ của mọi người là động lực lớn nhất để Cua tiếp tục làm ra những nội dung hay hơn. Hãy like, share và đừng quên subscribe để không bỏ lỡ video mới nhé! 🎬✨
-        #độiđặtnhiệmlangnha #phóbảnquỷdị #reviewphimtrungquoc  
-        🎥 Cảm ơn bạn đã ghé thăm kênh của Cua!
-        Nếu thích video này, hãy để lại một like, một bình luận để mình có động lực làm thêm nhiều nội dung hay hơn nhé!
+        #phimhoathinh #hoathinh3d #hoathinhtrungquoc #subphimdouyin #xuhuong2024 #thinhhanh #abcxyz #xyzbca #anime #hoathinhtrungquoc #fyp #phimhay #xhtiktok #trending #laligachampion #phimhaymoingay #trendingvideo #vairal #viral_video #hoathinh3dtrungquoc #xuhuong #hoathinhtrungquoc #hieusenpai
 
-        © Copyright by Cua Vietsub - Do not reup !
+        © Copyright by crabking Vietsub - Do not reup !
         © All Music , Pictures, Videos and Sounds That Appear In This Video Are Owned By Their Respective Owners
-        © Copyright Disclaimer, Under Section 107 of the Copyright Act 1976, allowance is made for 'fair use' for purposes such as criticism, comment, news reporting, teaching, scholarship, and research. Fair use is a use permitted by copyright statute that might otherwise be infringing. Non-profit, educational or personal use tips the balance in favor of fair user
+        © Copyright Disclaimer, Under Section 107 of the Copyright Act 1976, allowance is made for 'fair use' for purposes such as criticism, comment, news reporting, teaching, scholarship, and research. Fair use is a use permitted by copyright statute that might otherwise be infringing. Non-profit, educational or personal use tips the balance in favor of fair use
         """
         return YouTubeMetadata(title: finalTitle, description: desc, tags: tags)
     }

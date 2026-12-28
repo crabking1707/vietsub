@@ -29,6 +29,7 @@ struct StudioView: View {
     @State private var copiedTikTokCaption: Bool = false
     @State private var showMusicSheet = false
     @State private var showAudioImporter = false
+    @State private var showSubtitlePositionEditor = false
 
     var body: some View {
         NavigationView {
@@ -88,6 +89,12 @@ struct StudioView: View {
                         }
                     }
                     .frame(height: 196)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if selectedVideoURL != nil && !engine.isProcessing {
+                            showSubtitlePositionEditor = true
+                        }
+                    }
                     .onDrop(of: [UTType.movie, UTType.video, UTType.mpeg4Movie, UTType.quickTimeMovie, UTType.fileURL, UTType.item], isTargeted: $isDropTargeted) { providers in
                         handleDroppedProviders(providers)
                     }
@@ -552,6 +559,11 @@ struct StudioView: View {
             .sheet(isPresented: $showMusicSheet) {
                 musicPlaylistSheet
             }
+            .sheet(isPresented: $showSubtitlePositionEditor) {
+                if let url = selectedVideoURL {
+                    SubtitlePositionEditorSheet(videoURL: url, settings: settings)
+                }
+            }
             .sheet(isPresented: $showThumbPreview) {
                 NavigationView {
                     VStack(spacing: 14) {
@@ -778,37 +790,58 @@ struct StudioView: View {
     }
 
     private var liveStyleOverlay: some View {
-        VStack {
-            HStack {
-                if settings.showWatermark && !settings.watermarkText.isEmpty {
-                    Text(settings.watermarkText)
-                        .font(.system(size: 13, weight: .bold))
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let barH = max(22.0, min(h * 0.40, h * CGFloat(settings.blurHeightRatio)))
+            let barTop = max(0.0, min(h - barH, h * CGFloat(settings.blurTopRatio)))
+
+            ZStack(alignment: .topLeading) {
+                HStack {
+                    if settings.showWatermark && !settings.watermarkText.isEmpty {
+                        Text(settings.watermarkText)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .shadow(color: .black, radius: 2, x: 1, y: 1)
+                            .padding(.leading, 12)
+                            .padding(.top, 10)
+                    }
+                    Spacer()
+                    if !engine.isProcessing {
+                        HStack(spacing: 4) {
+                            Image(systemName: "hand.draw.fill")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Chạm chỉnh sub")
+                                .font(.system(size: 10, weight: .bold))
+                        }
                         .foregroundColor(.white)
-                        .shadow(color: .black, radius: 2, x: 1, y: 1)
-                        .padding(.leading, 12)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.58))
+                        .clipShape(Capsule())
+                        .padding(.trailing, 10)
                         .padding(.top, 10)
+                    }
                 }
-                Spacer()
+
+                ZStack {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .overlay(Capsule().fill(Color.black.opacity(0.32)))
+                        .frame(width: max(40, w - 36), height: barH)
+                    Text("Phụ đề tiếng Việt sẽ hiện ở đây")
+                        .font(.system(size: 10.5, weight: .black, design: .rounded))
+                        .foregroundColor(.black)
+                        .shadow(color: .white, radius: 0.7, x: 0.9, y: 0)
+                        .shadow(color: .white, radius: 0.7, x: -0.9, y: 0)
+                        .shadow(color: .white, radius: 0.7, x: 0, y: 0.9)
+                        .shadow(color: .white, radius: 0.7, x: 0, y: -0.9)
+                        .shadow(color: Color.white.opacity(0.85), radius: 3.5, x: 0, y: 0)
+                        .lineLimit(1)
+                        .padding(.horizontal, 24)
+                }
+                .position(x: w / 2.0, y: barTop + barH / 2.0)
             }
-            Spacer()
-            ZStack {
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().fill(Color.black.opacity(0.32)))
-                    .frame(height: 28)
-                    .padding(.horizontal, 18)
-                Text("Phụ đề tiếng Việt sẽ hiện ở đây")
-                    .font(.system(size: 10.5, weight: .black, design: .rounded))
-                    .foregroundColor(.black)
-                    .shadow(color: .white, radius: 0.7, x: 0.9, y: 0)
-                    .shadow(color: .white, radius: 0.7, x: -0.9, y: 0)
-                    .shadow(color: .white, radius: 0.7, x: 0, y: 0.9)
-                    .shadow(color: .white, radius: 0.7, x: 0, y: -0.9)
-                    .shadow(color: Color.white.opacity(0.85), radius: 3.5, x: 0, y: 0)
-                    .lineLimit(1)
-                    .padding(.horizontal, 24)
-            }
-            .padding(.bottom, 10)
         }
     }
 
@@ -1162,5 +1195,329 @@ struct StudioView: View {
                 )
             }
         }
+    }
+}
+
+
+// MARK: - Interactive Video Subtitle Blur Position & Size Editor
+private struct InlineVideoLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    final class PlayerContainerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let v = PlayerContainerView()
+        v.backgroundColor = .black
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = .resizeAspect
+        return v
+    }
+
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+}
+
+private struct SubtitlePositionEditorSheet: View {
+    let videoURL: URL
+    @ObservedObject var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var player: AVPlayer = AVPlayer()
+    @State private var isPlaying: Bool = false
+    @State private var currentTime: Double = 0
+    @State private var totalDuration: Double = 1
+    @State private var videoAspect: CGFloat = 16.0 / 9.0
+    @State private var timeObserver: Any? = nil
+    @State private var dragStartTopRatio: Double? = nil
+    @State private var isDraggingBar: Bool = false
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 14) {
+                Text("Kéo trực tiếp thanh phụ đề lên/xuống trên video để che kín sub gốc")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+
+                // Exact-Aspect Video Canvas + Draggable Subtitle Blur Pill
+                GeometryReader { outerGeo in
+                    let maxW = outerGeo.size.width
+                    let maxH = outerGeo.size.height
+                    let fitW = min(maxW, maxH * videoAspect)
+                    let fitH = fitW / max(0.2, videoAspect)
+
+                    ZStack {
+                        InlineVideoLayerView(player: player)
+                            .frame(width: fitW, height: fitH)
+                            .clipped()
+
+                        // Watermark preview
+                        if settings.showWatermark && !settings.watermarkText.isEmpty {
+                            VStack {
+                                HStack {
+                                    Text(settings.watermarkText)
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .shadow(color: .black, radius: 2, x: 1, y: 1)
+                                        .padding(.leading, 12)
+                                        .padding(.top, 10)
+                                    Spacer()
+                                }
+                                Spacer()
+                            }
+                            .frame(width: fitW, height: fitH)
+                            .allowsHitTesting(false)
+                        }
+
+                        // Interactive Draggable & Resizable Subtitle Blur Bar
+                        let barH = max(24.0, fitH * CGFloat(settings.blurHeightRatio))
+                        let barTop = max(0.0, min(fitH - barH, fitH * CGFloat(settings.blurTopRatio)))
+
+                        ZStack {
+                            Capsule()
+                                .fill(.ultraThinMaterial)
+                                .overlay(Capsule().fill(Color.black.opacity(0.35)))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(isDraggingBar ? Color.yellow : Color.cyan, lineWidth: isDraggingBar ? 2.5 : 1.8)
+                                )
+                                .frame(width: max(60, fitW * 0.90), height: barH)
+
+                            Text("Phụ đề tiếng Việt sẽ hiện ở đây")
+                                .font(.system(size: max(10, min(15, barH * 0.40)), weight: .black, design: .rounded))
+                                .foregroundColor(.black)
+                                .shadow(color: .white, radius: 0.7, x: 0.9, y: 0)
+                                .shadow(color: .white, radius: 0.7, x: -0.9, y: 0)
+                                .shadow(color: .white, radius: 0.7, x: 0, y: 0.9)
+                                .shadow(color: .white, radius: 0.7, x: 0, y: -0.9)
+                                .shadow(color: Color.white.opacity(0.85), radius: 3.5, x: 0, y: 0)
+                                .lineLimit(1)
+                                .padding(.horizontal, 24)
+
+                            // Bottom resize grip pill
+                            VStack {
+                                Spacer()
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(Color.cyan)
+                                    .frame(width: 36, height: 4)
+                                    .padding(.bottom, 3)
+                            }
+                            .frame(height: barH)
+                        }
+                        .frame(width: max(60, fitW * 0.90), height: barH)
+                        .position(x: fitW / 2.0, y: barTop + barH / 2.0)
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    isDraggingBar = true
+                                    if dragStartTopRatio == nil {
+                                        dragStartTopRatio = settings.blurTopRatio
+                                    }
+                                    let base = dragStartTopRatio ?? settings.blurTopRatio
+                                    let deltaRatio = Double(val.translation.height / max(1, fitH))
+                                    let maxTop = max(0.05, 1.0 - settings.blurHeightRatio)
+                                    settings.blurTopRatio = min(maxTop, max(0.05, base + deltaRatio))
+                                }
+                                .onEnded { _ in
+                                    dragStartTopRatio = nil
+                                    isDraggingBar = false
+                                }
+                        )
+                    }
+                    .frame(width: fitW, height: fitH)
+                    .background(Color.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                    )
+                    .frame(width: maxW, height: maxH, alignment: .center)
+                }
+                .frame(minHeight: 220, maxHeight: 320)
+                .padding(.horizontal, 12)
+
+                // Playback & Timeline Scrubber (so user can seek to any Chinese subtitle frame)
+                VStack(spacing: 8) {
+                    HStack(spacing: 12) {
+                        Button {
+                            togglePlayPause()
+                        } label: {
+                            Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundColor(.cyan)
+                        }
+
+                        Slider(
+                            value: Binding(
+                                get: { currentTime },
+                                set: { newSec in
+                                    currentTime = newSec
+                                    let cm = CMTime(seconds: newSec, preferredTimescale: 600)
+                                    player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                                }
+                            ),
+                            in: 0...max(1.0, totalDuration)
+                        )
+                        .tint(.cyan)
+
+                        Text("\(formatClock(currentTime)) / \(formatClock(totalDuration))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(width: 84, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(UIColor.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 14)
+
+                // Fine-tune Position & Height Sliders
+                VStack(spacing: 10) {
+                    HStack {
+                        Text("Vị trí dọc")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 88, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { settings.blurTopRatio },
+                                set: { settings.blurTopRatio = min(1.0 - settings.blurHeightRatio, max(0.05, $0)) }
+                            ),
+                            in: 0.05...0.92
+                        )
+                        .tint(.cyan)
+                        Text("\(Int(settings.blurTopRatio * 100))%")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .frame(width: 40, alignment: .trailing)
+                    }
+
+                    HStack {
+                        Text("Độ cao khung")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 88, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { settings.blurHeightRatio },
+                                set: { newH in
+                                    settings.blurHeightRatio = newH
+                                    if settings.blurTopRatio + newH > 1.0 {
+                                        settings.blurTopRatio = max(0.05, 1.0 - newH)
+                                    }
+                                }
+                            ),
+                            in: 0.08...0.30
+                        )
+                        .tint(.pink)
+                        Text("\(Int(settings.blurHeightRatio * 100))%")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                }
+                .padding(14)
+                .background(Color(UIColor.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 14)
+
+                Spacer()
+            }
+            .padding(.top, 10)
+            .navigationTitle("Chỉnh vị trí phụ đề")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Mặc định") {
+                        settings.blurTopRatio = 0.79
+                        settings.blurHeightRatio = 0.145
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Xong") {
+                        dismiss()
+                    }
+                    .font(.headline)
+                }
+            }
+            .onAppear {
+                setupPlayer()
+            }
+            .onDisappear {
+                cleanupPlayer()
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func setupPlayer() {
+        let asset = AVURLAsset(url: videoURL)
+        let item = AVPlayerItem(asset: asset)
+        player.replaceCurrentItem(with: item)
+
+        Task {
+            let dur = (try? await asset.load(.duration).seconds) ?? 1.0
+            var aspect: CGFloat = 16.0 / 9.0
+            if let vTrack = try? await asset.loadTracks(withMediaType: .video).first {
+                let nat = (try? await vTrack.load(.naturalSize)) ?? CGSize(width: 1280, height: 720)
+                let t = (try? await vTrack.load(.preferredTransform)) ?? .identity
+                let sz = nat.applying(t)
+                let w = abs(sz.width)
+                let h = abs(sz.height)
+                if w > 1 && h > 1 {
+                    aspect = w / h
+                }
+            }
+            await MainActor.run {
+                self.totalDuration = max(1.0, dur)
+                self.videoAspect = aspect
+                // Seek to ~3s so subtitles are usually visible right away!
+                let initSec = min(3.0, max(0.0, dur * 0.1))
+                self.currentTime = initSec
+                self.player.seek(to: CMTime(seconds: initSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+        }
+
+        let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { cm in
+            let sec = cm.seconds
+            if sec.isFinite {
+                currentTime = sec
+            }
+        }
+    }
+
+    private func cleanupPlayer() {
+        player.pause()
+        isPlaying = false
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        player.replaceCurrentItem(with: nil)
+    }
+
+    private func togglePlayPause() {
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            if currentTime >= totalDuration - 0.3 {
+                player.seek(to: .zero)
+            }
+            player.play()
+            isPlaying = true
+        }
+    }
+
+    private func formatClock(_ sec: Double) -> String {
+        let total = max(0, Int(sec.rounded()))
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%02d:%02d", m, s)
     }
 }
