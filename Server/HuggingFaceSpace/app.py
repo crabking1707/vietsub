@@ -137,7 +137,7 @@ async def translate_batch_google(client: httpx.AsyncClient, lines):
 async def translate_all_parallel(segments, api_key: str):
     batch_size = 50 if api_key else 15
     batches = [segments[i:i+batch_size] for i in range(0, len(segments), batch_size)]
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(12)
     async with httpx.AsyncClient() as client:
         async def run_one(b):
             async with sem:
@@ -149,7 +149,7 @@ async def translate_all_parallel(segments, api_key: str):
     return segments
 
 async def synthesize_all_32x(segments, out_dir: Path, voice: str, rate: str, pitch: str):
-    sem = asyncio.Semaphore(32)
+    sem = asyncio.Semaphore(48)
     async def one(idx, seg):
         txt = seg["vi"].strip()
         if not txt:
@@ -197,7 +197,7 @@ def write_ass(segments, ass_path: Path, width: int, height: int, blur_top: float
 def transcribe_whisper(media_path: str, source_lang: str):
     lang = source_lang.split("-")[0] if source_lang else "zh"
     segs_gen, _ = get_whisper().transcribe(
-        media_path, language=lang, beam_size=1, vad_filter=True,
+        media_path, language=lang, beam_size=1, vad_filter=True, condition_on_previous_text=False,
         vad_parameters=dict(min_silence_duration_ms=350)
     )
     return [{"start": float(s.start), "end": float(s.end), "source": s.text.strip(), "vi": ""} for s in segs_gen if s.text.strip()]
@@ -307,7 +307,7 @@ async def run_full_turbo_job(job_id: str, params: dict):
 
         bgm_vol = max(0.0, min(1.0, params["bgm_volume"]))
         af = f"[0:a]volume={bgm_vol:.2f}[bgm];[1:a]volume=1.15[dub];[bgm][dub]amix=inputs=2:duration=first:normalize=0[aout]"
-        vcodec = ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24", "-b:v", "1500k", "-maxrate", "2200k"] if HAS_NVENC else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-threads", "0"]
+        vcodec = ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "25", "-b:v", "1500k", "-maxrate", "2200k"] if HAS_NVENC else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "0"]
         cmd = [
             "ffmpeg", "-y", "-i", str(in_mp4), "-i", str(dub_wav),
             "-filter_complex", af, "-vf", vf,
