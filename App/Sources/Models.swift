@@ -263,7 +263,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("youtubeEpisode") var youtubeEpisode: String = "1-21"
     @AppStorage("youtubeSeriesTitle") var youtubeSeriesTitle: String = ""
     @AppStorage("thumbnailStyle") var thumbnailStyle: String = ThumbnailStyle.tuTienRed.rawValue
-    @AppStorage("aiThumbnailPrompt") var aiThumbnailPrompt: String = "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
+    @AppStorage("aiThumbnailPrompt_v2") var aiThumbnailPrompt: String = "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật và thu hút người xem, tỷ lệ 16:9, mà không đổi cấu trúc ảnh"
 
     // TikTok Auto-Cut + Default Outro + Shared YouTube Title/Thumbnail + Public Auto-Publish
     @AppStorage("autoUploadTikTok") var autoUploadTikTok: Bool = true

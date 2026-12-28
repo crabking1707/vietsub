@@ -433,7 +433,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         geminiAPIKey: String = "",
         aiPrompt: String = "",
         cloudflareToken: String = "",
-        cloudflareAccountID: String = ""
+        cloudflareAccountID: String = "",
+        forceAIEnhance: Bool = false
     ) async -> URL? {
         let res = await generateThumbnailDetailed(
             videoURL: videoURL,
@@ -447,7 +448,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             geminiAPIKey: geminiAPIKey,
             aiPrompt: aiPrompt,
             cloudflareToken: cloudflareToken,
-            cloudflareAccountID: cloudflareAccountID
+            cloudflareAccountID: cloudflareAccountID,
+            forceAIEnhance: forceAIEnhance
         )
         return res.url
     }
@@ -464,7 +466,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         geminiAPIKey: String = "",
         aiPrompt: String = "",
         cloudflareToken: String = "",
-        cloudflareAccountID: String = ""
+        cloudflareAccountID: String = "",
+        forceAIEnhance: Bool = false
     ) async -> ThumbnailGenerationResult {
         let isTuTienRed = (styleRaw == ThumbnailStyle.tuTienRed.rawValue)
         let isMangaMulti = (styleRaw == ThumbnailStyle.mangaMultiGlow.rawValue)
@@ -544,46 +547,20 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         let cleanCFAccountID = cloudflareAccountID.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanGeminiKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var cfUsedAI = false
-        var cfStatusMsg: String? = nil
-        var activeRawCG = rawCG
-
-        // Priority 1 for AI 4K 16:9 mode: Cloudflare Workers AI (FLUX.1 Schnell / Lucid Origin / SDXL)
-        // Generates ultra-sharp 16:9 anime background, then crisp Vietnamese viral typography is composited cleanly on top!
-        if isAIRedraw && !cleanCFToken.isEmpty {
-            let effectivePrompt = aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
-                : aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            let (cfImg, usedModel, cfErr) = await Self.generateBackgroundWithCloudflareAI(
-                headline: headline,
-                topText: split.top,
-                bottomText: split.bottom,
-                userPrompt: effectivePrompt,
-                token: cleanCFToken,
-                accountID: cleanCFAccountID,
-                geminiAPIKey: cleanGeminiKey
-            )
-            if let cfImg, let cg = cfImg.cgImage {
-                activeRawCG = cg
-                cfUsedAI = true
-                cfStatusMsg = "✨ Đã tạo ảnh bìa AI 16:9 bằng Cloudflare (\(usedModel))!"
-            } else {
-                cfStatusMsg = "⚠️ Cloudflare AI chưa tạo được (\(cfErr ?? "lỗi kết nối")) — đang dùng ảnh thường."
-            }
-        }
+        let shouldRunAI = isAIRedraw || forceAIEnhance
 
         // On-Device AI-Sharp Enhancement (Unsharp Mask + Vibrance + Shadow Lift + Subtle Anime Bloom)
-        let enhancedCG = cfUsedAI ? activeRawCG : (Self.enhanceFrameAISharp(activeRawCG) ?? activeRawCG)
+        let enhancedCG = Self.enhanceFrameAISharp(rawCG) ?? rawCG
 
         let size = CGSize(width: 1280, height: 720)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
 
-        let thumbImg = renderer.image { ctx in
+        // Step A: Compose the EXACT base layout (including Manga 3 side panels if selected) BEFORE AI enhancement,
+        // so Cloudflare FLUX.2 Image-to-Image preserves 100% of characters, panels, and structure!
+        let baseArtworkImg = renderer.image { ctx in
             let cg = ctx.cgContext
-
-            // 1. Aspect-fill with slight 1.08x zoom shifted upward to crop out bottom Chinese hardsubs
             let srcW = CGFloat(enhancedCG.width)
             let srcH = CGFloat(enhancedCG.height)
             let scale = max(size.width / max(1, srcW), size.height / max(1, srcH)) * 1.08
@@ -596,7 +573,6 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 height: drawH
             ))
 
-            // Helper: Draw slanted manga comic panel with crisp white + black border
             func drawComicPanel(_ panelCG: CGImage, in rect: CGRect, angleDeg: CGFloat) {
                 cg.saveGState()
                 let center = CGPoint(x: rect.midX, y: rect.midY)
@@ -630,7 +606,6 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 cg.restoreGState()
             }
 
-            // Manga Split-Panel Collage overlay (exact inspiration from user's Manga sample!)
             if isMangaMulti && !extraPanelCGs.isEmpty {
                 let p0 = extraPanelCGs[0]
                 drawComicPanel(p0, in: CGRect(x: -14, y: 12, width: 320, height: 270), angleDeg: -4.5)
@@ -641,6 +616,48 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     drawComicPanel(extraPanelCGs[2], in: CGRect(x: 968, y: 14, width: 325, height: 350), angleDeg: 4.0)
                 }
             }
+        }
+
+        var cfUsedAI = false
+        var cfStatusMsg: String? = nil
+        var activeArtworkImg = baseArtworkImg
+
+        // Step B: Cloudflare Workers AI Image-to-Image (FLUX.2 Klein 9B / 4B / Dev)
+        // Sends the EXACT baseArtworkImg via multipart/form-data so structure, characters & comic panels stay 100% intact!
+        if shouldRunAI && !cleanCFToken.isEmpty {
+            let effectivePrompt = aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật và thu hút người xem, tỷ lệ 16:9, mà không đổi cấu trúc ảnh"
+                : aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (cfImg, usedModel, cfErr) = await Self.enhanceArtworkWithCloudflareImg2Img(
+                inputArtwork: baseArtworkImg,
+                userPrompt: effectivePrompt,
+                token: cleanCFToken,
+                accountID: cleanCFAccountID
+            )
+            if let cfImg {
+                activeArtworkImg = cfImg
+                cfUsedAI = true
+                cfStatusMsg = "✨ Đã nâng cấp ảnh 4K 16:9 giữ nguyên cấu trúc bằng Cloudflare (\(usedModel))!"
+            } else {
+                cfStatusMsg = "⚠️ Cloudflare AI chưa nâng cấp được (\(cfErr ?? "lỗi kết nối")) — đang giữ nguyên ảnh gốc."
+            }
+        }
+
+        let thumbImg = renderer.image { ctx in
+            let cg = ctx.cgContext
+
+            // Draw the exact (original or FLUX.2-enhanced) 1280x720 artwork
+            let aw = activeArtworkImg.size.width
+            let ah = activeArtworkImg.size.height
+            let sA = max(size.width / max(1, aw), size.height / max(1, ah))
+            let dw = aw * sA
+            let dh = ah * sA
+            activeArtworkImg.draw(in: CGRect(
+                x: (size.width - dw) / 2,
+                y: (size.height - dh) / 2,
+                width: dw,
+                height: dh
+            ))
 
             // 2. Subtle luminous top/bottom contrast vignette (keeps anime bright & vivid, never muddy!)
             let topAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti) ? 0.42 : 0.72
@@ -811,16 +828,26 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                         (seg2 + " ", UIColor(red: 0.72, green: 0.15, blue: 1.0, alpha: 1.0)),
                         (seg3, UIColor(red: 1.0, green: 0.08, blue: 0.12, alpha: 1.0))
                     ]
-                    let totalW = parts.reduce(CGFloat(0)) { acc, p in
-                        acc + NSString(string: p.0).size(withAttributes: [.font: mFont]).width
+                    var fittedFontSize = botSize
+                    var fittedFont = mFont
+                    var totalW = parts.reduce(CGFloat(0)) { acc, p in
+                        acc + NSString(string: p.0).size(withAttributes: [.font: fittedFont]).width
+                    }
+                    let maxAllowedW = size.width - 56.0
+                    if totalW > maxAllowedW && totalW > 1 {
+                        fittedFontSize = max(34.0, (botSize * (maxAllowedW / totalW)).rounded(.down))
+                        fittedFont = heavyItalicFont(fittedFontSize)
+                        totalW = parts.reduce(CGFloat(0)) { acc, p in
+                            acc + NSString(string: p.0).size(withAttributes: [.font: fittedFont]).width
+                        }
                     }
                     var cursorX = max(24.0, (size.width - totalW) / 2.0)
                     for (txt, gCol) in parts {
-                        let w = NSString(string: txt).size(withAttributes: [.font: mFont]).width + 18
+                        let w = NSString(string: txt).size(withAttributes: [.font: fittedFont]).width + 18
                         drawViralText(
                             txt,
                             in: CGRect(x: cursorX, y: botRect.minY, width: w, height: botRect.height),
-                            font: mFont,
+                            font: fittedFont,
                             fillColor: .white,
                             strokeColor: .black,
                             strokeWidth: 16.0,
@@ -1005,7 +1032,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         var usedAI = cfUsedAI
         var aiStatusMsg: String? = cfStatusMsg
 
-        if isAIRedraw && !cfUsedAI && cleanCFToken.isEmpty {
+        if shouldRunAI && !cfUsedAI && cleanCFToken.isEmpty {
             let cleanKey = cleanGeminiKey
             if cleanKey.isEmpty {
                 aiStatusMsg = "⚠️ Chưa nhập Cloudflare API Token (hoặc Gemini Key) trong Cài Đặt — đang dùng ảnh thường."
@@ -1117,56 +1144,14 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         return (false, nil, "❌ Không xác thực được Token Cloudflare (\(err ?? "kiểm tra lại token")).")
     }
 
-    nonisolated private static func buildCloudflareScenePrompt(
-        headline: String,
-        topText: String,
-        bottomText: String,
-        userPrompt: String,
-        geminiAPIKey: String
-    ) async -> String {
-        let combinedTitle = "\(topText) \(bottomText)".trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackPrompt = "Ultra-detailed 4K 2D anime key visual illustration for YouTube thumbnail, vibrant cinematic lighting, dramatic glowing rim light, dynamic anime protagonist action pose, rich fantasy colors, sharp lineart, high contrast, 16:9 widescreen composition, NO text, NO letters, NO watermark. Theme: \(combinedTitle). Style direction: \(userPrompt)"
-
-        let cleanGemini = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanGemini.isEmpty else { return fallbackPrompt }
-
-        let promptReq = """
-        Convert this Vietnamese anime episode title and user art request into ONE concise English image-generation prompt (max 55 words) for a dramatic 4K 2D anime YouTube thumbnail background.
-        CRITICAL: Output ONLY the English visual scene description. Explicitly include "no text, no letters, no watermark, 16:9 cinematic anime key visual".
-        Episode title: \(combinedTitle)
-        User request: \(userPrompt)
-        """
-        for url in GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: cleanGemini) {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 12
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let body: [String: Any] = ["contents": [["parts": [["text": promptReq]]]]]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let cands = json["candidates"] as? [[String: Any]],
-               let content = cands.first?["content"] as? [String: Any],
-               let parts = content["parts"] as? [[String: Any]],
-               let txt = parts.first?["text"] as? String {
-                let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                if clean.count >= 15 {
-                    return clean
-                }
-            }
-        }
-        return fallbackPrompt
-    }
-
-    nonisolated private static func generateBackgroundWithCloudflareAI(
-        headline: String,
-        topText: String,
-        bottomText: String,
+    /// Cloudflare Workers AI Image-to-Image (FLUX.2 Klein 9B / 4B / Dev via multipart/form-data):
+    /// Sends the exact current thumbnail artwork as `input_image_0` so layout, characters, and comic panels
+    /// stay 100% preserved while upgrading to 4K crisp anime lighting, colors, and detail!
+    nonisolated private static func enhanceArtworkWithCloudflareImg2Img(
+        inputArtwork: UIImage,
         userPrompt: String,
         token: String,
-        accountID: String,
-        geminiAPIKey: String
+        accountID: String
     ) async -> (image: UIImage?, modelName: String, error: String?) {
         var resolvedAccountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedAccountID.isEmpty {
@@ -1182,41 +1167,56 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
         }
 
-        let scenePrompt = await buildCloudflareScenePrompt(
-            headline: headline,
-            topText: topText,
-            bottomText: bottomText,
-            userPrompt: userPrompt,
-            geminiAPIKey: geminiAPIKey
-        )
+        // Resize input cleanly to 1280x720 JPEG for FLUX.2 multipart upload
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        let resized = UIGraphicsImageRenderer(size: CGSize(width: 1280, height: 720), format: fmt).image { _ in
+            inputArtwork.draw(in: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        }
+        guard let imgJPEG = resized.jpegData(compressionQuality: 0.88) else {
+            return (nil, "", "Không nén được ảnh gốc đầu vào")
+        }
 
-        let candidates: [(model: String, shortName: String, payload: [String: Any])] = [
-            (
-                "@cf/black-forest-labs/flux-1-schnell",
-                "FLUX.1 Schnell",
-                ["prompt": scenePrompt, "steps": 6]
-            ),
-            (
-                "@cf/leonardo/lucid-origin",
-                "Lucid Origin",
-                ["prompt": scenePrompt, "width": 1280, "height": 720, "num_steps": 18]
-            ),
-            (
-                "@cf/stabilityai/stable-diffusion-xl-base-1.0",
-                "SDXL",
-                ["prompt": scenePrompt, "width": 1024, "height": 576]
-            )
+        let editPrompt = """
+        Strictly preserve the exact layout, composition, comic panel borders, character faces, hairstyles, outfits, poses, and background positions from image 0 without changing or replacing any subject or structure. Upgrade image 0 to ultra-sharp 4K anime illustration quality: crisp clean lineart, vibrant saturated colors, luminous cinematic rim lighting, subtle glowing atmosphere, smooth anti-aliased shading, remove blurry compression artifacts and remove any Chinese subtitle text at the bottom edge. Output 16:9 widescreen, no new text or watermarks. Additional user preference: \(userPrompt)
+        """
+
+        // FLUX.2 family natively supports multipart/form-data image editing (`input_image_0`) on Cloudflare Workers AI!
+        let models: [(id: String, shortName: String)] = [
+            ("@cf/black-forest-labs/flux-2-klein-9b", "FLUX.2 Klein 9B"),
+            ("@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 Klein 4B"),
+            ("@cf/black-forest-labs/flux-2-dev", "FLUX.2 Dev")
         ]
 
         var lastErr = "không nhận được ảnh từ Cloudflare"
-        for item in candidates {
-            guard let url = URL(string: "https://api.cloudflare.com/client/v4/accounts/\(resolvedAccountID)/ai/run/\(item.model)") else { continue }
+        for m in models {
+            guard let url = URL(string: "https://api.cloudflare.com/client/v4/accounts/\(resolvedAccountID)/ai/run/\(m.id)") else { continue }
+            let boundary = "Boundary-\(UUID().uuidString)"
+            var body = Data()
+
+            func appendField(_ name: String, _ value: String) {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+
+            appendField("prompt", editPrompt)
+            appendField("width", "1280")
+            appendField("height", "720")
+            appendField("guidance", "3.5")
+
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"input_image_0\"; filename=\"input.jpg\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+            body.append(imgJPEG)
+            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
-            req.timeoutInterval = 45
+            req.timeoutInterval = 55
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: item.payload)
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
 
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
@@ -1228,13 +1228,13 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                        let imgB64 = res["image"] as? String,
                        let imgData = Data(base64Encoded: imgB64, options: .ignoreUnknownCharacters),
                        let uiImg = UIImage(data: imgData) {
-                        return (uiImg, item.shortName, nil)
+                        return (uiImg, m.shortName, nil)
                     }
-                    // Case B: Direct binary PNG/JPEG response (e.g. SDXL)
+                    // Case B: Direct binary image response
                     if let uiImg = UIImage(data: data) {
-                        return (uiImg, item.shortName, nil)
+                        return (uiImg, m.shortName, nil)
                     }
-                    lastErr = "\(item.shortName) trả về dữ liệu không phải ảnh"
+                    lastErr = "\(m.shortName) trả về dữ liệu không phải ảnh"
                 } else {
                     if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let errs = j["errors"] as? [[String: Any]],

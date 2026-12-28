@@ -626,7 +626,7 @@ struct StudioView: View {
                                     .foregroundColor(.pink)
                                 Spacer()
                                 Button {
-                                    settings.aiThumbnailPrompt = "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
+                                    settings.aiThumbnailPrompt = "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật và thu hút người xem, tỷ lệ 16:9, mà không đổi cấu trúc ảnh"
                                 } label: {
                                     Text("Mặc định")
                                         .font(.caption2.weight(.semibold))
@@ -641,12 +641,12 @@ struct StudioView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                             Button {
-                                settings.thumbnailStyle = ThumbnailStyle.aiAnimePro.rawValue
-                                generateLiveThumbnailPreview(openSheet: false)
+                                // Keep the user's currently selected layout (e.g. Manga Da Sac / Tu Tien Do) intact and enhance it with AI!
+                                generateLiveThumbnailPreview(openSheet: false, forceAIEnhance: true)
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "wand.and.stars")
-                                    Text(isGeneratingPreviewThumb ? "Gemini AI đang tạo..." : "Tạo ảnh AI 4K 16:9 theo lệnh trên")
+                                    Text(isGeneratingPreviewThumb ? "AI 4K đang nâng cấp ảnh..." : "Tạo ảnh AI 4K 16:9 (giữ nguyên cấu trúc)")
                                         .font(.subheadline.weight(.bold))
                                 }
                                 .frame(maxWidth: .infinity)
@@ -963,7 +963,7 @@ struct StudioView: View {
         return false
     }
 
-    private func generateLiveThumbnailPreview(openSheet: Bool = true) {
+    private func generateLiveThumbnailPreview(openSheet: Bool = true, forceAIEnhance: Bool = false) {
         guard let url = selectedVideoURL else { return }
         isGeneratingPreviewThumb = true
         let ep = settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : settings.youtubeEpisode
@@ -990,7 +990,8 @@ struct StudioView: View {
                 geminiAPIKey: settings.geminiAPIKey,
                 aiPrompt: aiPrompt,
                 cloudflareToken: settings.cloudflareAPIToken,
-                cloudflareAccountID: settings.cloudflareAccountID
+                cloudflareAccountID: settings.cloudflareAccountID,
+                forceAIEnhance: forceAIEnhance
             )
             let img = res.url.flatMap { UIImage(contentsOfFile: $0.path) }
             try? FileManager.default.removeItem(at: outURL)
