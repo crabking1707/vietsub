@@ -621,7 +621,7 @@ struct StudioView: View {
                         // Gemini AI 4K 16:9 Prompt Editor & 1-Tap AI Generate
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Label("Lệnh tạo ảnh AI (Gemini 4K 16:9)", systemImage: "sparkles")
+                                Label("Lệnh tạo ảnh AI (Cloudflare / Gemini 16:9)", systemImage: "sparkles")
                                     .font(.caption.weight(.bold))
                                     .foregroundColor(.pink)
                                 Spacer()
@@ -988,7 +988,9 @@ struct StudioView: View {
                 frameOffsetSeed: seed,
                 customBackgroundImage: customBg,
                 geminiAPIKey: settings.geminiAPIKey,
-                aiPrompt: aiPrompt
+                aiPrompt: aiPrompt,
+                cloudflareToken: settings.cloudflareAPIToken,
+                cloudflareAccountID: settings.cloudflareAccountID
             )
             let img = res.url.flatMap { UIImage(contentsOfFile: $0.path) }
             try? FileManager.default.removeItem(at: outURL)

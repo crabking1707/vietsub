@@ -431,7 +431,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         frameOffsetSeed: Int = 0,
         customBackgroundImage: UIImage? = nil,
         geminiAPIKey: String = "",
-        aiPrompt: String = ""
+        aiPrompt: String = "",
+        cloudflareToken: String = "",
+        cloudflareAccountID: String = ""
     ) async -> URL? {
         let res = await generateThumbnailDetailed(
             videoURL: videoURL,
@@ -443,7 +445,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             frameOffsetSeed: frameOffsetSeed,
             customBackgroundImage: customBackgroundImage,
             geminiAPIKey: geminiAPIKey,
-            aiPrompt: aiPrompt
+            aiPrompt: aiPrompt,
+            cloudflareToken: cloudflareToken,
+            cloudflareAccountID: cloudflareAccountID
         )
         return res.url
     }
@@ -458,7 +462,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         frameOffsetSeed: Int = 0,
         customBackgroundImage: UIImage? = nil,
         geminiAPIKey: String = "",
-        aiPrompt: String = ""
+        aiPrompt: String = "",
+        cloudflareToken: String = "",
+        cloudflareAccountID: String = ""
     ) async -> ThumbnailGenerationResult {
         let isTuTienRed = (styleRaw == ThumbnailStyle.tuTienRed.rawValue)
         let isMangaMulti = (styleRaw == ThumbnailStyle.mangaMultiGlow.rawValue)
@@ -529,13 +535,45 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
         }
 
-        // On-Device AI-Sharp Enhancement (Unsharp Mask + Vibrance + Shadow Lift + Subtle Anime Bloom)
-        let enhancedCG = Self.enhanceFrameAISharp(rawCG) ?? rawCG
-
         let brand = badgeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cua vietsub" : badgeText.trimmingCharacters(in: .whitespacesAndNewlines)
         let epNum = Self.resolveEpisodeString(episodeInput: episodeText, fallbackName: headline)
         let epSpaced = epNum.replacingOccurrences(of: "-", with: " - ")
         let split = Self.splitHeadlineTwoParts(headline, brand: brand)
+
+        let cleanCFToken = cloudflareToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCFAccountID = cloudflareAccountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGeminiKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var cfUsedAI = false
+        var cfStatusMsg: String? = nil
+        var activeRawCG = rawCG
+
+        // Priority 1 for AI 4K 16:9 mode: Cloudflare Workers AI (FLUX.1 Schnell / Lucid Origin / SDXL)
+        // Generates ultra-sharp 16:9 anime background, then crisp Vietnamese viral typography is composited cleanly on top!
+        if isAIRedraw && !cleanCFToken.isEmpty {
+            let effectivePrompt = aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
+                : aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (cfImg, usedModel, cfErr) = await Self.generateBackgroundWithCloudflareAI(
+                headline: headline,
+                topText: split.top,
+                bottomText: split.bottom,
+                userPrompt: effectivePrompt,
+                token: cleanCFToken,
+                accountID: cleanCFAccountID,
+                geminiAPIKey: cleanGeminiKey
+            )
+            if let cfImg, let cg = cfImg.cgImage {
+                activeRawCG = cg
+                cfUsedAI = true
+                cfStatusMsg = "✨ Đã tạo ảnh bìa AI 16:9 bằng Cloudflare (\(usedModel))!"
+            } else {
+                cfStatusMsg = "⚠️ Cloudflare AI chưa tạo được (\(cfErr ?? "lỗi kết nối")) — đang dùng ảnh thường."
+            }
+        }
+
+        // On-Device AI-Sharp Enhancement (Unsharp Mask + Vibrance + Shadow Lift + Subtle Anime Bloom)
+        let enhancedCG = cfUsedAI ? activeRawCG : (Self.enhanceFrameAISharp(activeRawCG) ?? activeRawCG)
 
         let size = CGSize(width: 1280, height: 720)
         let format = UIGraphicsImageRendererFormat()
@@ -964,13 +1002,13 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         }
 
         var finalThumbImg = thumbImg
-        var usedAI = false
-        var aiStatusMsg: String? = nil
+        var usedAI = cfUsedAI
+        var aiStatusMsg: String? = cfStatusMsg
 
-        if isAIRedraw {
-            let cleanKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isAIRedraw && !cfUsedAI && cleanCFToken.isEmpty {
+            let cleanKey = cleanGeminiKey
             if cleanKey.isEmpty {
-                aiStatusMsg = "⚠️ Chưa nhập Gemini API Key trong Cài Đặt — đang dùng ảnh thường."
+                aiStatusMsg = "⚠️ Chưa nhập Cloudflare API Token (hoặc Gemini Key) trong Cài Đặt — đang dùng ảnh thường."
             } else {
                 let effectivePrompt = aiPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "chỉnh ảnh 4k, đổi phông chữ và màu để làm nổi bật, tỷ lệ 16:9"
@@ -1011,6 +1049,206 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         } catch {
             return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: error.localizedDescription)
         }
+    }
+
+    // MARK: - Cloudflare Workers AI Image Generator (10,000 Neurons/day Free)
+    nonisolated static func resolveCloudflareAccountID(token: String) async -> (accountID: String?, error: String?) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty, let url = URL(string: "https://api.cloudflare.com/client/v4/accounts?per_page=5") else {
+            return (nil, "Token trống")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = json["result"] as? [[String: Any]],
+               let firstID = list.first?["id"] as? String, !firstID.isEmpty {
+                UserDefaults.standard.set(firstID, forKey: "cf_cached_account_id_v1")
+                return (firstID, nil)
+            }
+            if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errs = j["errors"] as? [[String: Any]],
+               let msg = errs.first?["message"] as? String {
+                return (nil, "HTTP \(code): \(String(msg.prefix(80)))")
+            }
+            return (nil, "HTTP \(code)")
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    nonisolated static func verifyCloudflareToken(token: String, manualAccountID: String) async -> (ok: Bool, accountID: String?, message: String) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanManualID = manualAccountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else {
+            return (false, nil, "Vui lòng dán Cloudflare API Token (cfut_...) trước.")
+        }
+        var tokenVerified = false
+        if let verifyURL = URL(string: "https://api.cloudflare.com/client/v4/user/tokens/verify") {
+            var req = URLRequest(url: verifyURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 12
+            req.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = json["success"] as? Bool, ok {
+                tokenVerified = true
+            }
+        }
+        if !cleanManualID.isEmpty {
+            UserDefaults.standard.set(cleanManualID, forKey: "cf_cached_account_id_v1")
+            return (true, cleanManualID, tokenVerified
+                    ? "✅ Token Cloudflare hợp lệ! Sẵn sàng tạo ảnh bìa AI (FLUX.1 Schnell / Lucid Origin)."
+                    : "✅ Đã lưu Token & Account ID Cloudflare! Bấm tạo ảnh AI để dùng ngay.")
+        }
+        let (foundID, err) = await resolveCloudflareAccountID(token: cleanToken)
+        if let foundID, !foundID.isEmpty {
+            return (true, foundID, "✅ Đã kết nối Cloudflare! Tự nhận Account ID: \(foundID.prefix(8))•••")
+        }
+        if tokenVerified {
+            return (false, nil, "⚠️ Token hợp lệ nhưng thiếu quyền đọc Account ID — hãy dán thêm Cloudflare Account ID vào ô bên dưới.")
+        }
+        return (false, nil, "❌ Không xác thực được Token Cloudflare (\(err ?? "kiểm tra lại token")).")
+    }
+
+    nonisolated private static func buildCloudflareScenePrompt(
+        headline: String,
+        topText: String,
+        bottomText: String,
+        userPrompt: String,
+        geminiAPIKey: String
+    ) async -> String {
+        let combinedTitle = "\(topText) \(bottomText)".trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackPrompt = "Ultra-detailed 4K 2D anime key visual illustration for YouTube thumbnail, vibrant cinematic lighting, dramatic glowing rim light, dynamic anime protagonist action pose, rich fantasy colors, sharp lineart, high contrast, 16:9 widescreen composition, NO text, NO letters, NO watermark. Theme: \(combinedTitle). Style direction: \(userPrompt)"
+
+        let cleanGemini = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanGemini.isEmpty else { return fallbackPrompt }
+
+        let promptReq = """
+        Convert this Vietnamese anime episode title and user art request into ONE concise English image-generation prompt (max 55 words) for a dramatic 4K 2D anime YouTube thumbnail background.
+        CRITICAL: Output ONLY the English visual scene description. Explicitly include "no text, no letters, no watermark, 16:9 cinematic anime key visual".
+        Episode title: \(combinedTitle)
+        User request: \(userPrompt)
+        """
+        for url in GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: cleanGemini) {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 12
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = ["contents": [["parts": [["text": promptReq]]]]]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let cands = json["candidates"] as? [[String: Any]],
+               let content = cands.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]],
+               let txt = parts.first?["text"] as? String {
+                let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 15 {
+                    return clean
+                }
+            }
+        }
+        return fallbackPrompt
+    }
+
+    nonisolated private static func generateBackgroundWithCloudflareAI(
+        headline: String,
+        topText: String,
+        bottomText: String,
+        userPrompt: String,
+        token: String,
+        accountID: String,
+        geminiAPIKey: String
+    ) async -> (image: UIImage?, modelName: String, error: String?) {
+        var resolvedAccountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedAccountID.isEmpty {
+            if let cached = UserDefaults.standard.string(forKey: "cf_cached_account_id_v1"), !cached.isEmpty {
+                resolvedAccountID = cached
+            } else {
+                let (foundID, err) = await resolveCloudflareAccountID(token: token)
+                if let foundID, !foundID.isEmpty {
+                    resolvedAccountID = foundID
+                } else {
+                    return (nil, "", "Thiếu Cloudflare Account ID (\(err ?? "hãy dán Account ID vào Cài Đặt"))")
+                }
+            }
+        }
+
+        let scenePrompt = await buildCloudflareScenePrompt(
+            headline: headline,
+            topText: topText,
+            bottomText: bottomText,
+            userPrompt: userPrompt,
+            geminiAPIKey: geminiAPIKey
+        )
+
+        let candidates: [(model: String, shortName: String, payload: [String: Any])] = [
+            (
+                "@cf/black-forest-labs/flux-1-schnell",
+                "FLUX.1 Schnell",
+                ["prompt": scenePrompt, "steps": 6]
+            ),
+            (
+                "@cf/leonardo/lucid-origin",
+                "Lucid Origin",
+                ["prompt": scenePrompt, "width": 1280, "height": 720, "num_steps": 18]
+            ),
+            (
+                "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+                "SDXL",
+                ["prompt": scenePrompt, "width": 1024, "height": 576]
+            )
+        ]
+
+        var lastErr = "không nhận được ảnh từ Cloudflare"
+        for item in candidates {
+            guard let url = URL(string: "https://api.cloudflare.com/client/v4/accounts/\(resolvedAccountID)/ai/run/\(item.model)") else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 45
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: item.payload)
+
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200...299).contains(code) {
+                    // Case A: JSON response {"result": {"image": "<base64>"}}
+                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let res = json["result"] as? [String: Any],
+                       let imgB64 = res["image"] as? String,
+                       let imgData = Data(base64Encoded: imgB64, options: .ignoreUnknownCharacters),
+                       let uiImg = UIImage(data: imgData) {
+                        return (uiImg, item.shortName, nil)
+                    }
+                    // Case B: Direct binary PNG/JPEG response (e.g. SDXL)
+                    if let uiImg = UIImage(data: data) {
+                        return (uiImg, item.shortName, nil)
+                    }
+                    lastErr = "\(item.shortName) trả về dữ liệu không phải ảnh"
+                } else {
+                    if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let errs = j["errors"] as? [[String: Any]],
+                       let msg = errs.first?["message"] as? String {
+                        lastErr = "HTTP \(code): \(String(msg.prefix(90)))"
+                    } else {
+                        lastErr = "HTTP \(code)"
+                    }
+                }
+            } catch {
+                lastErr = error.localizedDescription
+            }
+        }
+        return (nil, "", lastErr)
     }
 
     /// Real Gemini AI 4K 16:9 Thumbnail Designer: sends the composed draft thumbnail + exact user prompt

@@ -21,6 +21,12 @@ struct SettingsView: View {
     @State private var cloudGPUOnline: Bool = false
     @State private var geminiKeyStatus: String = ""
     @State private var geminiKeyValid: Bool = false
+    @State private var cfTokenDraft: String = ""
+    @State private var cfAccountDraft: String = ""
+    @State private var showCFToken: Bool = false
+    @State private var isVerifyingCFToken: Bool = false
+    @State private var cfTokenStatus: String = ""
+    @State private var cfTokenValid: Bool = false
 
     var vietnameseVoices: [AVSpeechSynthesisVoice] {
         AVSpeechSynthesisVoice.speechVoices().filter { $0.language.lowercased().hasPrefix("vi") }
@@ -32,6 +38,7 @@ struct SettingsView: View {
                 Group {
                     cloudTurboSection
                     aiTranslationStyleSection
+                    cloudflareAISection
                     Section(
                         header: Text("Giọng Lồng Tiếng Chuẩn Review Truyện"),
                     footer: Text("Hỗ trợ giọng Cô Gái Hoạt Ngôn (CapCut/TikTok gốc như Linh Meow Vietsub) qua đăng nhập TikTok 1 chạm, cộng thêm Edge Neural v2 (Hoài My / Nam Minh) đã sửa lỗi 403 nên không còn rơi về giọng Google.")
@@ -587,6 +594,12 @@ struct SettingsView: View {
                 if geminiKeyDraft.isEmpty && !settings.geminiAPIKey.isEmpty {
                     geminiKeyDraft = settings.geminiAPIKey
                 }
+                if cfTokenDraft.isEmpty && !settings.cloudflareAPIToken.isEmpty {
+                    cfTokenDraft = settings.cloudflareAPIToken
+                }
+                if cfAccountDraft.isEmpty && !settings.cloudflareAccountID.isEmpty {
+                    cfAccountDraft = settings.cloudflareAccountID
+                }
             }
             .sheet(isPresented: $showTikTokVoiceLogin) {
                 TikTokTTSLoginSheet { capturedSession in
@@ -597,6 +610,153 @@ struct SettingsView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var cloudflareAISection: some View {
+        Section(
+            header: Text("Cloudflare Workers AI (Tạo ảnh bìa AI 16:9)"),
+            footer: Text("Miễn phí 10.000 Neurons/ngày (~230 ảnh FLUX.1 Schnell/ngày). Dán API Token (cfut_...) rồi bấm Xác nhận — app sẽ tự nhận Account ID hoặc bạn có thể dán Account ID thủ công.")
+        ) {
+            HStack(spacing: 8) {
+                Group {
+                    if showCFToken {
+                        TextField("cfut_...", text: $cfTokenDraft)
+                    } else {
+                        SecureField("cfut_... (dán API Token Cloudflare)", text: $cfTokenDraft)
+                    }
+                }
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .textFieldStyle(.roundedBorder)
+
+                Button {
+                    showCFToken.toggle()
+                } label: {
+                    Image(systemName: showCFToken ? "eye.slash.fill" : "eye.fill")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    if let clip = UIPasteboard.general.string {
+                        cfTokenDraft = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                } label: {
+                    Text("Dán")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.18))
+                        .foregroundColor(.orange)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Account ID (để trống = tự nhận từ Token)", text: $cfAccountDraft)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .textFieldStyle(.roundedBorder)
+
+                Button {
+                    if let clip = UIPasteboard.general.string {
+                        cfAccountDraft = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                } label: {
+                    Text("Dán")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.18))
+                        .foregroundColor(.orange)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    confirmAndVerifyCloudflareToken()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isVerifyingCFToken {
+                            ProgressView().scaleEffect(0.85)
+                        } else {
+                            Image(systemName: "cloud.fill")
+                        }
+                        Text(isVerifyingCFToken ? "Đang kiểm tra Cloudflare..." : "Xác nhận & Lưu Cloudflare")
+                            .fontWeight(.bold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color.orange)
+                    .foregroundColor(.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isVerifyingCFToken)
+
+                if !cfTokenDraft.isEmpty || !settings.cloudflareAPIToken.isEmpty {
+                    Button(role: .destructive) {
+                        cfTokenDraft = ""
+                        cfAccountDraft = ""
+                        settings.cloudflareAPIToken = ""
+                        settings.cloudflareAccountID = ""
+                        UserDefaults.standard.removeObject(forKey: "cf_cached_account_id_v1")
+                        cfTokenValid = false
+                        cfTokenStatus = "Đã xóa Cloudflare API Token."
+                    } label: {
+                        Image(systemName: "trash.fill")
+                            .padding(10)
+                            .background(Color.red.opacity(0.16))
+                            .foregroundColor(.red)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !cfTokenStatus.isEmpty {
+                Text(cfTokenStatus)
+                    .font(.caption)
+                    .foregroundColor(cfTokenValid ? .green : .orange)
+            } else if !settings.cloudflareAPIToken.isEmpty {
+                Text("✅ Đã lưu Cloudflare API Token (\(settings.cloudflareAPIToken.prefix(8))•••)")
+                    .font(.caption)
+                    .foregroundColor(.green)
+            }
+        }
+    }
+
+    private func confirmAndVerifyCloudflareToken() {
+        let cleanedToken = cfTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAccount = cfAccountDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        guard !cleanedToken.isEmpty else {
+            cfTokenValid = false
+            cfTokenStatus = "⚠️ Vui lòng dán Cloudflare API Token (cfut_...) trước."
+            return
+        }
+        settings.cloudflareAPIToken = cleanedToken
+        settings.cloudflareAccountID = cleanedAccount
+        cfTokenDraft = cleanedToken
+        cfAccountDraft = cleanedAccount
+        isVerifyingCFToken = true
+        cfTokenStatus = "Đang kiểm tra kết nối Cloudflare Workers AI..."
+
+        Task {
+            let res = await YouTubeManager.verifyCloudflareToken(token: cleanedToken, manualAccountID: cleanedAccount)
+            await MainActor.run {
+                self.isVerifyingCFToken = false
+                self.cfTokenValid = res.ok
+                self.cfTokenStatus = res.message
+                if let foundID = res.accountID, !foundID.isEmpty {
+                    self.settings.cloudflareAccountID = foundID
+                    self.cfAccountDraft = foundID
+                }
+            }
+        }
     }
 
     private func confirmAndVerifyGeminiKey() {

@@ -175,6 +175,8 @@ final class VideoProcessingEngine: ObservableObject {
         let ytSeriesTitle = settings.youtubeSeriesTitle
         let ytThumbStyle = settings.thumbnailStyle
         let ytAIPrompt = settings.aiThumbnailPrompt
+        let cfAPIToken = settings.cloudflareAPIToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfAccountID = settings.cloudflareAccountID.trimmingCharacters(in: .whitespacesAndNewlines)
         let autoTikTok = settings.autoUploadTikTok
         let rawTTKey = settings.tiktokClientKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let ttClientKey = rawTTKey.isEmpty ? "sbawf1vzm820rmrpqp" : rawTTKey
@@ -524,7 +526,9 @@ final class VideoProcessingEngine: ObservableObject {
                         frameOffsetSeed: thumbnailFrameSeed,
                         customBackgroundImage: customThumbnailImage,
                         geminiAPIKey: geminiKey,
-                        aiPrompt: ytAIPrompt
+                        aiPrompt: ytAIPrompt,
+                        cloudflareToken: cfAPIToken,
+                        cloudflareAccountID: cfAccountID
                     )
                     sharedMeta = meta
                     sharedThumbURL = thumbURL

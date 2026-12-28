@@ -238,6 +238,9 @@ final class AppSettings: ObservableObject {
     @AppStorage("aiTranslateStyle_v3") var aiTranslateStyle: String = AITranslationStyle.storytelling.rawValue
     @AppStorage("aiTranslatePronouns_v3") var aiTranslatePronouns: String = ""
     @AppStorage("aiTightDuration_v3") var aiTightDuration: Bool = true
+    // Cloudflare Workers AI Thumbnail Generator (10,000 Neurons/day free)
+    @AppStorage("cloudflareAPIToken_v1") var cloudflareAPIToken: String = ""
+    @AppStorage("cloudflareAccountID_v1") var cloudflareAccountID: String = ""
     @AppStorage("aiAntiRepeat_v3") var aiAntiRepeat: Bool = true
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
