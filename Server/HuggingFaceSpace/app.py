@@ -322,6 +322,70 @@ async def run_full_turbo_job(job_id: str, params: dict):
     except Exception as e:
         job.update(state="error", error=str(e), message=f"Lỗi: {e}")
 
+@app.post("/turbo/upload_chunk")
+async def turbo_upload_chunk(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    total_chunks: int = Form(...),
+    chunk: UploadFile = File(...),
+):
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", upload_id)[:32]
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    udir = WORK_ROOT / f"upload_{safe_id}"
+    udir.mkdir(parents=True, exist_ok=True)
+    part_path = udir / f"part_{chunk_index:05d}.bin"
+    with open(part_path, "wb") as f:
+        while True:
+            buf = await chunk.read(1024 * 1024)
+            if not buf:
+                break
+            f.write(buf)
+    return {"ok": True, "upload_id": safe_id, "chunk_index": chunk_index, "total_chunks": total_chunks}
+
+@app.post("/turbo/start_chunked")
+async def turbo_start_chunked(
+    upload_id: str = Form(...),
+    total_chunks: int = Form(...),
+    gemini_api_key: str = Form(""),
+    watermark: str = Form("Cua vietsub"),
+    voice: str = Form("vi-VN-HoaiMyNeural"),
+    rate: str = Form("+6%"),
+    pitch: str = Form("+0Hz"),
+    source_lang: str = Form("zh-CN"),
+    bgm_volume: float = Form(0.16),
+    blur_top: float = Form(0.79),
+    blur_height: float = Form(0.145),
+    full_hd: str = Form("0"),
+):
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", upload_id)[:32]
+    udir = WORK_ROOT / f"upload_{safe_id}"
+    if not udir.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found")
+    job_id = uuid.uuid4().hex[:10]
+    jdir = WORK_ROOT / f"job_{job_id}"
+    jdir.mkdir(parents=True, exist_ok=True)
+    in_mp4 = jdir / "input.mp4"
+    try:
+        with open(in_mp4, "wb") as out_f:
+            for idx in range(total_chunks):
+                part_path = udir / f"part_{idx:05d}.bin"
+                if not part_path.exists():
+                    raise HTTPException(status_code=400, detail=f"Missing chunk {idx}")
+                with open(part_path, "rb") as pf:
+                    shutil.copyfileobj(pf, out_f, length=1024 * 1024)
+    finally:
+        shutil.rmtree(udir, ignore_errors=True)
+    JOBS[job_id] = {"state": "running", "progress": 0.05, "message": "Đã ghép video xong, bắt đầu xử lý...", "dir": str(jdir), "segments": [], "output": ""}
+    params = {
+        "gemini_api_key": gemini_api_key.strip(), "watermark": watermark.strip(),
+        "voice": voice, "rate": rate, "pitch": pitch, "source_lang": source_lang,
+        "bgm_volume": float(bgm_volume), "blur_top": float(blur_top),
+        "blur_height": float(blur_height), "full_hd": full_hd == "1"
+    }
+    asyncio.create_task(run_full_turbo_job(job_id, params))
+    return {"job_id": job_id}
+
 @app.post("/turbo/submit")
 async def turbo_submit(
     video: UploadFile = File(...),

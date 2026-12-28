@@ -266,7 +266,7 @@ final class VideoProcessingEngine: ObservableObject {
                         completedViaFullCloud = true
                     } catch {
                         if Task.isCancelled { throw error }
-                        statusDetail = "⚠️ Cloud GPU không phản hồi (\(error.localizedDescription)) — tự chuyển sang Hyper-Turbo trên iPhone..."
+                        statusDetail = "⚠️ Full Cloud GPU chưa nhận video (\(error.localizedDescription)) — tự chuyển sang Cloud GPU Lai (gửi âm thanh siêu nhẹ)..."
                         try? await Task.sleep(nanoseconds: 900_000_000)
                     }
                 }
@@ -279,7 +279,7 @@ final class VideoProcessingEngine: ObservableObject {
                     var hybridPrebuiltSegments: [SubtitleSegment]? = nil
                     let hybridAudioDir = jobTempDir.appendingPathComponent("hybrid_audio", isDirectory: true)
 
-                    if !cleanCloudURL.isEmpty && cloudMode == .hybridAudio {
+                    if !cleanCloudURL.isEmpty && (cloudMode == .hybridAudio || cloudMode == .fullCloudGPU) {
                         do {
                             try FileManager.default.createDirectory(at: hybridAudioDir, withIntermediateDirectories: true)
                             stage = .transcribing
@@ -3972,6 +3972,127 @@ final class VideoProcessingEngine: ObservableObject {
         out.write(Data("\r\n--\(boundary)--\r\n".utf8))
     }
 
+    nonisolated private static func uploadVideoChunkedToCloud(
+        serverURL: String,
+        videoURL: URL,
+        fileSize: Int64,
+        fields: [String: String],
+        workDir: URL,
+        session: URLSession,
+        onStatus: @escaping (ProcessingStage, Double, String) -> Void
+    ) async throws -> String {
+        guard let chunkEndpoint = URL(string: serverURL + "/turbo/upload_chunk"),
+              let startEndpoint = URL(string: serverURL + "/turbo/start_chunked") else {
+            throw NSError(domain: "CuaVietsub", code: 500, userInfo: [NSLocalizedDescriptionKey: "Link Cloud GPU không hợp lệ."])
+        }
+
+        let chunkSize: Int64 = 10 * 1024 * 1024 // 10 MB per chunk (an toàn dưới giới hạn proxy Hugging Face / Cloudflare)
+        let totalChunks = max(1, Int((fileSize + chunkSize - 1) / chunkSize))
+        let uploadID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+        let uploadIDStr = String(uploadID)
+
+        let reader = try FileHandle(forReadingFrom: videoURL)
+        defer { try? reader.close() }
+
+        let tempChunkRaw = workDir.appendingPathComponent("cloud_chunk_raw.bin")
+        let tempChunkBody = workDir.appendingPathComponent("cloud_chunk_body.bin")
+        defer {
+            try? FileManager.default.removeItem(at: tempChunkRaw)
+            try? FileManager.default.removeItem(at: tempChunkBody)
+        }
+
+        let totalMB = Double(fileSize) / 1_048_576.0
+        for idx in 0..<totalChunks {
+            try Task.checkCancellation()
+            let data = reader.readData(ofLength: Int(chunkSize))
+            if data.isEmpty { break }
+            try data.write(to: tempChunkRaw, options: .atomic)
+
+            let boundary = "CuaChunk\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            try buildMultipartFile(
+                fileURL: tempChunkRaw,
+                fileFieldName: "chunk",
+                fileName: "part_\(idx).bin",
+                mimeType: "application/octet-stream",
+                fields: [
+                    "upload_id": uploadIDStr,
+                    "chunk_index": "\(idx)",
+                    "total_chunks": "\(totalChunks)"
+                ],
+                boundary: boundary,
+                destURL: tempChunkBody
+            )
+
+            var req = URLRequest(url: chunkEndpoint)
+            req.httpMethod = "POST"
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+            let pct = Double(idx + 1) / Double(totalChunks)
+            onStatus(
+                .preparing,
+                0.04 + pct * 0.06,
+                String(format: "⚡ Đang tải video %.0fMB lên Cloud GPU (%d/%d phần)...", totalMB, idx + 1, totalChunks)
+            )
+
+            var lastErr: Error? = nil
+            var uploadedOK = false
+            for attempt in 0..<3 {
+                try Task.checkCancellation()
+                do {
+                    let (respData, resp) = try await session.upload(for: req, fromFile: tempChunkBody)
+                    guard let http = resp as? HTTPURLResponse else {
+                        throw NSError(domain: "CuaVietsub", code: 502, userInfo: [NSLocalizedDescriptionKey: "Phản hồi Cloud GPU không hợp lệ."])
+                    }
+                    if http.statusCode == 404 {
+                        throw NSError(domain: "CuaVietsub", code: 404, userInfo: [NSLocalizedDescriptionKey: "HTTP 404 (Server chưa cập nhật app.py bản chia nhỏ file)."])
+                    }
+                    if (200...299).contains(http.statusCode) {
+                        uploadedOK = true
+                        break
+                    }
+                    let bodySnippet = String(data: respData.prefix(120), encoding: .utf8) ?? ""
+                    throw NSError(domain: "CuaVietsub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Cloud GPU báo HTTP \(http.statusCode) \(bodySnippet)"])
+                } catch {
+                    lastErr = error
+                    if (error as NSError).code == 404 { throw error }
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    }
+                }
+            }
+            if !uploadedOK {
+                throw lastErr ?? NSError(domain: "CuaVietsub", code: 502, userInfo: [NSLocalizedDescriptionKey: "Lỗi tải phần \(idx + 1)/\(totalChunks) lên Cloud GPU."])
+            }
+        }
+
+        // Kick off job on server after all chunks are uploaded
+        let startBoundary = "CuaStart\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var bodyData = Data()
+        var allFields = fields
+        allFields["upload_id"] = uploadIDStr
+        allFields["total_chunks"] = "\(totalChunks)"
+        for (k, v) in allFields {
+            let part = "--\(startBoundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\n\r\n\(v)\r\n"
+            bodyData.append(Data(part.utf8))
+        }
+        bodyData.append(Data("--\(startBoundary)--\r\n".utf8))
+
+        var startReq = URLRequest(url: startEndpoint)
+        startReq.httpMethod = "POST"
+        startReq.setValue("multipart/form-data; boundary=\(startBoundary)", forHTTPHeaderField: "Content-Type")
+        startReq.httpBody = bodyData
+
+        onStatus(.preparing, 0.10, "⚡ Cloud GPU đang ghép file & khởi chạy xử lý 15–20×...")
+        let (startData, startResp) = try await session.data(for: startReq)
+        guard let http = startResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let sJson = try? JSONSerialization.jsonObject(with: startData) as? [String: Any],
+              let jobID = sJson["job_id"] as? String else {
+            let code = (startResp as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(domain: "CuaVietsub", code: code == 0 ? 502 : code, userInfo: [NSLocalizedDescriptionKey: "Cloud GPU không khởi chạy được (HTTP \(code))."])
+        }
+        return jobID
+    }
+
     nonisolated private static func runFullCloudGPUPipeline(
         serverURL: String,
         videoURL: URL,
@@ -3993,58 +4114,102 @@ final class VideoProcessingEngine: ObservableObject {
             throw NSError(domain: "CuaVietsub", code: 500, userInfo: [NSLocalizedDescriptionKey: "Link Cloud GPU không hợp lệ."])
         }
 
-        let boundary = "CuaVietsubBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let bodyFile = workDir.appendingPathComponent("cloud_upload.bin")
-        defer { try? FileManager.default.removeItem(at: bodyFile) }
-
         let edgeVoice = voice.hasPrefix("vi-VN-") ? voice : "vi-VN-HoaiMyNeural"
         let ratePct = Int(((Double(speechRate) - 0.50) * 100.0).rounded())
         let rateStr = ratePct >= 0 ? "+\(ratePct)%" : "\(ratePct)%"
         let pitchStr = pitchHz >= 0 ? "+\(pitchHz)Hz" : "\(pitchHz)Hz"
 
-        try buildMultipartFile(
-            fileURL: videoURL,
-            fileFieldName: "video",
-            fileName: videoURL.lastPathComponent,
-            mimeType: "video/mp4",
-            fields: [
-                "gemini_api_key": geminiAPIKey,
-                "watermark": watermarkText,
-                "voice": edgeVoice,
-                "rate": rateStr,
-                "pitch": pitchStr,
-                "source_lang": sourceLang,
-                "bgm_volume": String(format: "%.2f", bgmVolume),
-                "blur_top": String(format: "%.3f", blurTopRatio),
-                "blur_height": String(format: "%.3f", blurHeightRatio),
-                "full_hd": useFullHD ? "1" : "0"
-            ],
-            boundary: boundary,
-            destURL: bodyFile
-        )
+        let commonFields: [String: String] = [
+            "gemini_api_key": geminiAPIKey,
+            "watermark": watermarkText,
+            "voice": edgeVoice,
+            "rate": rateStr,
+            "pitch": pitchStr,
+            "source_lang": sourceLang,
+            "bgm_volume": String(format: "%.2f", bgmVolume),
+            "blur_top": String(format: "%.3f", blurTopRatio),
+            "blur_height": String(format: "%.3f", blurHeightRatio),
+            "full_hd": useFullHD ? "1" : "0"
+        ]
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 600
         cfg.timeoutIntervalForResource = 1800
         let session = URLSession(configuration: cfg)
 
-        var submitReq = URLRequest(url: submitURL)
-        submitReq.httpMethod = "POST"
-        submitReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let fileSizeMB = Double(fileSize) / 1_048_576.0
 
-        onStatus(.preparing, 0.08, "⚡ Đang tải video lên Cloud GPU T4...")
-        let (submitData, submitResp) = try await session.upload(for: submitReq, fromFile: bodyFile)
-        guard let http = submitResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let sJson = try? JSONSerialization.jsonObject(with: submitData) as? [String: Any],
-              let jobID = sJson["job_id"] as? String else {
-            throw NSError(domain: "CuaVietsub", code: 502, userInfo: [NSLocalizedDescriptionKey: "Cloud GPU từ chối nhận video."])
+        var jobID: String? = nil
+
+        // Video > 20 MB: dùng tải chia nhỏ 10 MB/phần để không bị Hugging Face / Cloudflare chặn HTTP 413
+        if fileSize > 20 * 1024 * 1024 {
+            do {
+                jobID = try await uploadVideoChunkedToCloud(
+                    serverURL: serverURL,
+                    videoURL: videoURL,
+                    fileSize: fileSize,
+                    fields: commonFields,
+                    workDir: workDir,
+                    session: session,
+                    onStatus: onStatus
+                )
+            } catch {
+                if Task.isCancelled { throw error }
+                let nsErr = error as NSError
+                // Nếu server cũ trả 404 (chưa có /turbo/upload_chunk) và file > 45 MB thì báo rõ để chuyển sang Cloud Lai
+                if nsErr.code == 404 && fileSize > 45 * 1024 * 1024 {
+                    throw NSError(
+                        domain: "CuaVietsub",
+                        code: 413,
+                        userInfo: [NSLocalizedDescriptionKey: String(format: "Video %.0fMB vượt giới hạn gửi 1 lần của Space cũ — hãy cập nhật app.py lên Space để mở khóa Full Cloud GPU 15–20×.", fileSizeMB)]
+                    )
+                }
+                if nsErr.code != 404 {
+                    throw error
+                }
+            }
         }
-        try? FileManager.default.removeItem(at: bodyFile)
 
-        // Poll Cloud GPU job status
-        guard let statusURL = URL(string: serverURL + "/turbo/status/" + jobID),
-              let downloadURL = URL(string: serverURL + "/turbo/download/" + jobID),
-              let segsURL = URL(string: serverURL + "/turbo/segments/" + jobID) else {
+        if jobID == nil {
+            let boundary = "CuaVietsubBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            let bodyFile = workDir.appendingPathComponent("cloud_upload.bin")
+            defer { try? FileManager.default.removeItem(at: bodyFile) }
+
+            try buildMultipartFile(
+                fileURL: videoURL,
+                fileFieldName: "video",
+                fileName: videoURL.lastPathComponent,
+                mimeType: "video/mp4",
+                fields: commonFields,
+                boundary: boundary,
+                destURL: bodyFile
+            )
+
+            var submitReq = URLRequest(url: submitURL)
+            submitReq.httpMethod = "POST"
+            submitReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+            onStatus(.preparing, 0.08, "⚡ Đang tải video lên Cloud GPU T4...")
+            let (submitData, submitResp) = try await session.upload(for: submitReq, fromFile: bodyFile)
+            guard let http = submitResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let sJson = try? JSONSerialization.jsonObject(with: submitData) as? [String: Any],
+                  let parsedID = sJson["job_id"] as? String else {
+                let code = (submitResp as? HTTPURLResponse)?.statusCode ?? 0
+                let reason = code == 413
+                    ? String(format: "HTTP 413 (Video %.0fMB vượt giới hạn upload 1 lần của Space).", fileSizeMB)
+                    : "Cloud GPU từ chối nhận video (HTTP \(code))."
+                throw NSError(domain: "CuaVietsub", code: code == 0 ? 502 : code, userInfo: [NSLocalizedDescriptionKey: reason])
+            }
+            jobID = parsedID
+            try? FileManager.default.removeItem(at: bodyFile)
+        }
+
+        guard let finalJobID = jobID,
+              let statusURL = URL(string: serverURL + "/turbo/status/" + finalJobID),
+              let downloadURL = URL(string: serverURL + "/turbo/download/" + finalJobID),
+              let segsURL = URL(string: serverURL + "/turbo/segments/" + finalJobID) else {
             throw NSError(domain: "CuaVietsub", code: 503, userInfo: [NSLocalizedDescriptionKey: "URL trạng thái Cloud GPU lỗi."])
         }
 
@@ -4111,80 +4276,113 @@ final class VideoProcessingEngine: ObservableObject {
         guard let apiURL = URL(string: serverURL + "/hybrid/audio_pipeline") else {
             throw NSError(domain: "CuaVietsub", code: 510, userInfo: [NSLocalizedDescriptionKey: "Link Cloud GPU không hợp lệ."])
         }
-        // Extract lightweight M4A audio on iPhone (~18 MB for 1h15m -> uploads in 3 seconds!)
-        let extractedAudioURL = audioOutputDir.appendingPathComponent("source_audio.m4a")
-        try? FileManager.default.removeItem(at: extractedAudioURL)
-        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            throw NSError(domain: "CuaVietsub", code: 511, userInfo: [NSLocalizedDescriptionKey: "Không tách được âm thanh."])
-        }
-        exporter.outputURL = extractedAudioURL
-        exporter.outputFileType = .m4a
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            exporter.exportAsynchronously { cont.resume() }
-        }
-        guard exporter.status == .completed else {
-            throw exporter.error ?? NSError(domain: "CuaVietsub", code: 512, userInfo: [NSLocalizedDescriptionKey: "Lỗi tách âm thanh."])
-        }
-        defer { try? FileManager.default.removeItem(at: extractedAudioURL) }
 
-        let boundary = "CuaHybrid\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let bodyFile = audioOutputDir.appendingPathComponent("hybrid_upload.bin")
-        defer { try? FileManager.default.removeItem(at: bodyFile) }
+        let totalDur = (try? await asset.load(.duration).seconds) ?? 0.0
+        guard totalDur.isFinite && totalDur > 0.5 else {
+            throw NSError(domain: "CuaVietsub", code: 511, userInfo: [NSLocalizedDescriptionKey: "Không đọc được thời lượng âm thanh."])
+        }
+
+        // Chia âm thanh thành từng lát 8 phút (~2 MB M4A) để không bao giờ bị HTTP 413 hoặc HTTP 504 Timeout trên Space!
+        let sliceLen: Double = 480.0
+        let totalSlices = max(1, Int(ceil(totalDur / sliceLen)))
 
         let edgeVoice = voice.hasPrefix("vi-VN-") ? voice : "vi-VN-HoaiMyNeural"
         let ratePct = Int(((Double(speechRate) - 0.50) * 100.0).rounded())
         let rateStr = ratePct >= 0 ? "+\(ratePct)%" : "\(ratePct)%"
         let pitchStr = pitchHz >= 0 ? "+\(pitchHz)Hz" : "\(pitchHz)Hz"
 
-        try buildMultipartFile(
-            fileURL: extractedAudioURL,
-            fileFieldName: "audio",
-            fileName: "source_audio.m4a",
-            mimeType: "audio/mp4",
-            fields: [
-                "gemini_api_key": geminiAPIKey,
-                "voice": edgeVoice,
-                "rate": rateStr,
-                "pitch": pitchStr,
-                "source_lang": sourceLang
-            ],
-            boundary: boundary,
-            destURL: bodyFile
-        )
-
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 600
-        cfg.timeoutIntervalForResource = 1200
+        cfg.timeoutIntervalForRequest = 300
+        cfg.timeoutIntervalForResource = 600
         let session = URLSession(configuration: cfg)
 
-        var req = URLRequest(url: apiURL)
-        req.httpMethod = "POST"
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var allResult: [SubtitleSegment] = []
 
-        onStatus(.transcribing, 0.14, "⚡ Cloud T4 đang chạy Whisper GPU + Dịch AI + 32 luồng giọng...")
-        let (respData, resp) = try await session.upload(for: req, fromFile: bodyFile)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
-              let items = json["segments"] as? [[String: Any]] else {
-            throw NSError(domain: "CuaVietsub", code: 513, userInfo: [NSLocalizedDescriptionKey: "Cloud Hybrid không trả về dữ liệu giọng."])
-        }
+        for sliceIdx in 0..<totalSlices {
+            try Task.checkCancellation()
+            let sliceStart = Double(sliceIdx) * sliceLen
+            let sliceEnd = min(totalDur, sliceStart + sliceLen)
+            let sliceDur = sliceEnd - sliceStart
+            if sliceDur < 0.3 { continue }
 
-        var result: [SubtitleSegment] = []
-        for (idx, item) in items.enumerated() {
-            let s = (item["start"] as? Double) ?? 0
-            let e = (item["end"] as? Double) ?? (s + 1.5)
-            let srcTxt = (item["source"] as? String) ?? ""
-            let viTxt = (item["vi"] as? String) ?? ""
-            var fname: String? = nil
-            if let b64 = item["audio_b64"] as? String, let data = Data(base64Encoded: b64), data.count > 200 {
-                let name = "hybrid_\(idx).mp3"
-                let dest = audioOutputDir.appendingPathComponent(name)
-                try? data.write(to: dest)
-                fname = name
+            let extractedAudioURL = audioOutputDir.appendingPathComponent("source_slice_\(sliceIdx).m4a")
+            let bodyFile = audioOutputDir.appendingPathComponent("hybrid_upload_\(sliceIdx).bin")
+            try? FileManager.default.removeItem(at: extractedAudioURL)
+            try? FileManager.default.removeItem(at: bodyFile)
+            defer {
+                try? FileManager.default.removeItem(at: extractedAudioURL)
+                try? FileManager.default.removeItem(at: bodyFile)
             }
-            result.append(SubtitleSegment(start: s, end: e, sourceText: srcTxt, vietnameseText: viTxt, audioFileName: fname))
+
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+                throw NSError(domain: "CuaVietsub", code: 511, userInfo: [NSLocalizedDescriptionKey: "Không tách được âm thanh."])
+            }
+            exporter.outputURL = extractedAudioURL
+            exporter.outputFileType = .m4a
+            exporter.timeRange = CMTimeRange(
+                start: CMTime(seconds: sliceStart, preferredTimescale: 600),
+                duration: CMTime(seconds: sliceDur, preferredTimescale: 600)
+            )
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                exporter.exportAsynchronously { cont.resume() }
+            }
+            guard exporter.status == .completed else {
+                throw exporter.error ?? NSError(domain: "CuaVietsub", code: 512, userInfo: [NSLocalizedDescriptionKey: "Lỗi tách âm thanh đoạn \(sliceIdx + 1)."])
+            }
+
+            let boundary = "CuaHybrid\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            try buildMultipartFile(
+                fileURL: extractedAudioURL,
+                fileFieldName: "audio",
+                fileName: "slice_\(sliceIdx).m4a",
+                mimeType: "audio/mp4",
+                fields: [
+                    "gemini_api_key": geminiAPIKey,
+                    "voice": edgeVoice,
+                    "rate": rateStr,
+                    "pitch": pitchStr,
+                    "source_lang": sourceLang
+                ],
+                boundary: boundary,
+                destURL: bodyFile
+            )
+
+            var req = URLRequest(url: apiURL)
+            req.httpMethod = "POST"
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+            let frac = 0.08 + (Double(sliceIdx) / Double(totalSlices)) * 0.32
+            onStatus(
+                .transcribing,
+                frac,
+                "⚡ Cloud GPU đang xử lý thoại + dịch + giọng đoạn \(sliceIdx + 1)/\(totalSlices) (\(Self.formatClock(sliceStart))–\(Self.formatClock(sliceEnd)))..."
+            )
+
+            let (respData, resp) = try await session.upload(for: req, fromFile: bodyFile)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let items = json["segments"] as? [[String: Any]] else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                throw NSError(domain: "CuaVietsub", code: code == 0 ? 513 : code, userInfo: [NSLocalizedDescriptionKey: "Cloud Hybrid không trả về dữ liệu giọng đoạn \(sliceIdx + 1) (HTTP \(code))."])
+            }
+
+            for (idx, item) in items.enumerated() {
+                let s = ((item["start"] as? Double) ?? 0) + sliceStart
+                let e = ((item["end"] as? Double) ?? (s - sliceStart + 1.5)) + sliceStart
+                let srcTxt = (item["source"] as? String) ?? ""
+                let viTxt = (item["vi"] as? String) ?? ""
+                var fname: String? = nil
+                if let b64 = item["audio_b64"] as? String, let data = Data(base64Encoded: b64), data.count > 200 {
+                    let name = "hybrid_s\(sliceIdx)_\(idx).mp3"
+                    let dest = audioOutputDir.appendingPathComponent(name)
+                    try? data.write(to: dest)
+                    fname = name
+                }
+                allResult.append(SubtitleSegment(start: s, end: e, sourceText: srcTxt, vietnameseText: viTxt, audioFileName: fname))
+            }
         }
-        onStatus(.rendering, 0.42, "⚡ Đã nhận \(result.count) câu giọng từ Cloud — iPhone bắt đầu dựng H.264 siêu tốc!")
-        return result
+
+        onStatus(.rendering, 0.42, "⚡ Đã nhận \(allResult.count) câu giọng từ Cloud — iPhone bắt đầu dựng H.264 siêu tốc!")
+        return allResult
     }
 }
