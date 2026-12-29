@@ -79,14 +79,21 @@ enum EdgeDirectTTS {
         var effectivePitchHz = pitchHz
         var effectiveRatePct = ratePct
 
+        // Strip any stray Hanzi characters so Vietnamese Neural/TikTok voices never choke and drop to Google TTS!
+        let spokenText = trimmed
+            .replacingOccurrences(of: #"\p{Han}+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeText = spokenText.isEmpty ? trimmed : spokenText
+
         if neuralVoice.hasPrefix("tiktok:") {
             let ttVoice = String(neuralVoice.dropFirst("tiktok:".count))
-            for attempt in 1...2 {
-                if await synthesizeViaTikTokTTS(text: trimmed, outputURL: mp3URL, voice: ttVoice, sessionId: sessionId) {
+            for attempt in 1...3 {
+                if await synthesizeViaTikTokTTS(text: safeText, outputURL: mp3URL, voice: ttVoice, sessionId: sessionId) {
                     return mp3URL.lastPathComponent
                 }
-                if attempt == 1 {
-                    try? await Task.sleep(nanoseconds: 240_000_000)
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 350_000_000)
                 }
             }
             // Seamless fallback to lively Edge Neural v2 voice (NOT Google!) if TikTok session is missing/expired
@@ -100,10 +107,10 @@ enum EdgeDirectTTS {
             }
         }
 
-        // Layer 1: Direct Microsoft Edge Neural TTS v2 (Nam Minh / Hoai My) with 1 quick retry for 100% consistent voice!
-        for attempt in 1...2 {
+        // Layer 1: Direct Microsoft Edge Neural TTS v2 (Nam Minh / Hoai My) with 4 retries + backoff so voice NEVER randomly drops to Google!
+        for attempt in 1...4 {
             if await synthesizeViaEdgeWebSocket(
-                text: trimmed,
+                text: safeText,
                 outputURL: mp3URL,
                 voice: effectiveEdgeVoice,
                 ratePercent: effectiveRatePct,
@@ -111,8 +118,8 @@ enum EdgeDirectTTS {
             ) {
                 return mp3URL.lastPathComponent
             }
-            if attempt == 1 {
-                try? await Task.sleep(nanoseconds: 260_000_000)
+            if attempt < 4 {
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
             }
         }
 

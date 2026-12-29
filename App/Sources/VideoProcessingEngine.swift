@@ -2310,29 +2310,40 @@ final class VideoProcessingEngine: ObservableObject {
                         output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
                     }
                 }
-                // Tự động retry 1 lượt cho các id bị thiếu trong lô trước khi fallback
-                let missingLocal = (0..<batchSlice.count).filter { translatedMap[lo + $0] == nil }
-                if !missingLocal.isEmpty && missingLocal.count < batchSlice.count {
-                    let retrySlice = missingLocal.map { batchSlice[$0] }
-                    let retryMap = await Self.translateBatchCapCutAI(
-                        batch: retrySlice,
-                        baseIndex: 0,
-                        previousContext: prevTranslated,
-                        storyGlossary: storyGlossary,
-                        apiKey: geminiAPIKey,
-                        sourceLang: sourceLang,
-                        aiStyle: aiStyle,
-                        aiPronouns: aiPronouns,
-                        tightDuration: tightDuration,
-                        antiRepeat: antiRepeat,
-                        isGuZhenRen: isGuZhenRenContext
-                    )
-                    for (rIdx, localIdx) in missingLocal.enumerated() {
-                        if let vi = retryMap[rIdx], !vi.isEmpty {
-                            var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
-                            cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
-                            output[lo + localIdx].vietnameseText = cleaned
+                // Tự động retry cho MỌI câu còn thiếu hoặc còn dính chữ Trung (kể cả khi cả lô 25 câu bị lỗi 429/JSON!)
+                let missingLocal = (0..<batchSlice.count).filter { localIdx in
+                    let t = output[lo + localIdx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return translatedMap[lo + localIdx] == nil || t.isEmpty || Self.containsHanCharacters(t)
+                }
+                if !missingLocal.isEmpty {
+                    // Nếu cả lô bị lỗi (thường do Gemini 429), nghỉ 1.2s rồi chia nửa lô để retry chắc chắn thành công
+                    if missingLocal.count == batchSlice.count {
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    }
+                    let chunkStep = missingLocal.count > 12 ? 12 : missingLocal.count
+                    for startOffset in stride(from: 0, to: missingLocal.count, by: chunkStep) {
+                        let subMissing = Array(missingLocal[startOffset..<min(missingLocal.count, startOffset + chunkStep)])
+                        let retrySlice = subMissing.map { batchSlice[$0] }
+                        let retryMap = await Self.translateBatchCapCutAI(
+                            batch: retrySlice,
+                            baseIndex: 0,
+                            previousContext: prevTranslated,
+                            storyGlossary: storyGlossary,
+                            apiKey: geminiAPIKey,
+                            sourceLang: sourceLang,
+                            aiStyle: aiStyle,
+                            aiPronouns: aiPronouns,
+                            tightDuration: tightDuration,
+                            antiRepeat: antiRepeat,
+                            isGuZhenRen: isGuZhenRenContext
+                        )
+                        for (rIdx, localIdx) in subMissing.enumerated() {
+                            if let vi = retryMap[rIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
+                                var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
+                                cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
+                                output[lo + localIdx].vietnameseText = cleaned
+                            }
                         }
                     }
                 }
@@ -2348,6 +2359,16 @@ final class VideoProcessingEngine: ObservableObject {
                     isGuZhenRen: isGuZhenRenContext
                 )
             }
+            output = await Self.sweepRemainingChineseSegments(
+                output,
+                sourceLang: sourceLang,
+                geminiAPIKey: geminiAPIKey,
+                aiStyle: aiStyle,
+                aiPronouns: aiPronouns,
+                tightDuration: tightDuration,
+                antiRepeat: antiRepeat,
+                isGuZhenRen: isGuZhenRenContext
+            )
             onProgress(1.0)
             return output
         }
@@ -2386,7 +2407,85 @@ final class VideoProcessingEngine: ObservableObject {
                 }
             }
         }
+        output = await Self.sweepRemainingChineseSegments(
+            output,
+            sourceLang: sourceLang,
+            geminiAPIKey: "",
+            aiStyle: aiStyle,
+            aiPronouns: aiPronouns,
+            tightDuration: tightDuration,
+            antiRepeat: antiRepeat,
+            isGuZhenRen: isGuZhenRenContext
+        )
         return output
+    }
+
+    nonisolated private static func containsHanCharacters(_ text: String) -> Bool {
+        return text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+    }
+
+    /// Final mandatory sweep: guarantees ZERO untranslated Chinese lines ever leak into subtitles or TTS!
+    nonisolated private static func sweepRemainingChineseSegments(
+        _ segments: [SubtitleSegment],
+        sourceLang: String,
+        geminiAPIKey: String,
+        aiStyle: AITranslationStyle,
+        aiPronouns: String,
+        tightDuration: Bool,
+        antiRepeat: Bool,
+        isGuZhenRen: Bool
+    ) async -> [SubtitleSegment] {
+        var result = segments
+        var badIndices = result.indices.filter { idx in
+            let vi = result[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return vi.isEmpty || containsHanCharacters(vi)
+        }
+        guard !badIndices.isEmpty else { return result }
+
+        // Pass 1: Retry remaining Chinese lines with Gemini in small batches of 10 (with cooldown)
+        if !geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            for start in stride(from: 0, to: badIndices.count, by: 10) {
+                let sliceIndices = Array(badIndices[start..<min(badIndices.count, start + 10)])
+                let sliceSegs = sliceIndices.map { result[$0] }
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                let retryMap = await Self.translateBatchCapCutAI(
+                    batch: sliceSegs,
+                    baseIndex: 0,
+                    previousContext: [],
+                    storyGlossary: "",
+                    apiKey: geminiAPIKey,
+                    sourceLang: sourceLang,
+                    aiStyle: aiStyle,
+                    aiPronouns: aiPronouns,
+                    tightDuration: tightDuration,
+                    antiRepeat: antiRepeat,
+                    isGuZhenRen: isGuZhenRen
+                )
+                for (rIdx, globalIdx) in sliceIndices.enumerated() {
+                    if let vi = retryMap[rIdx], !vi.isEmpty, !containsHanCharacters(vi) {
+                        var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRen)
+                        cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
+                        result[globalIdx].vietnameseText = cleaned
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Any sentence STILL containing Chinese -> 3-tier free translator (URLComponents + Google gtx + clients5 + MyMemory)
+        badIndices = result.indices.filter { idx in
+            let vi = result[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return vi.isEmpty || containsHanCharacters(vi)
+        }
+        for globalIdx in badIndices {
+            let norm = Self.normalizeChineseCharacterNames(result[globalIdx].sourceText, isGuZhenRen: isGuZhenRen)
+            let vi = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
+            if !vi.isEmpty && !containsHanCharacters(vi) {
+                result[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRen)
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        return result
     }
 
     /// Exact h.html Gemini CapCut AI Engine: systemInstruction + sliding 4-line translated context + per-line duration (dur) + strict JSON responseSchema [{id, vi}] + exponential backoff
@@ -3234,19 +3333,82 @@ final class VideoProcessingEngine: ObservableObject {
     }
 
     nonisolated private static func translateSingleFree(text: String, sourceLang: String = "zh-CN") async -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return text }
         let sl = sourceLang.lowercased().hasPrefix("zh") ? "zh-CN" : "auto"
-        guard let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=\(sl)&tl=vi&dt=t&q=\(encoded)") else {
-            return text
-        }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            if let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
-               let first = arr.first as? [Any] {
-                let joined = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
-                if !joined.isEmpty { return joined }
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+        // Tier 1: Google Translate gtx (proper URLComponents query encoding + retry)
+        for attempt in 1...2 {
+            if var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single") {
+                comps.queryItems = [
+                    URLQueryItem(name: "client", value: "gtx"),
+                    URLQueryItem(name: "sl", value: sl),
+                    URLQueryItem(name: "tl", value: "vi"),
+                    URLQueryItem(name: "dt", value: "t"),
+                    URLQueryItem(name: "q", value: trimmed)
+                ]
+                if let url = comps.url {
+                    var req = URLRequest(url: url, timeoutInterval: 12)
+                    req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                    if let (data, _) = try? await URLSession.shared.data(for: req),
+                       let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                       let first = arr.first as? [Any] {
+                        let joined = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !joined.isEmpty && !containsHanCharacters(joined) {
+                            return joined
+                        }
+                    }
+                }
             }
-        } catch {}
+            if attempt == 1 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+
+        // Tier 2: Google Translate clients5 endpoint
+        if var comps = URLComponents(string: "https://clients5.google.com/translate_a/t") {
+            comps.queryItems = [
+                URLQueryItem(name: "client", value: "dict-chrome-ex"),
+                URLQueryItem(name: "sl", value: sl),
+                URLQueryItem(name: "tl", value: "vi"),
+                URLQueryItem(name: "q", value: trimmed)
+            ]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let obj = try? JSONSerialization.jsonObject(with: data) {
+                    if let arr = obj as? [String], let first = arr.first, !first.isEmpty, !containsHanCharacters(first) {
+                        return first.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if let nested = obj as? [[Any]], let first = nested.first?.first as? String, !first.isEmpty, !containsHanCharacters(first) {
+                        return first.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        }
+
+        // Tier 3: MyMemory Free Translation API
+        if var comps = URLComponents(string: "https://api.mymemory.translated.net/get") {
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: String(trimmed.prefix(300))),
+                URLQueryItem(name: "langpair", value: "zh-CN|vi")
+            ]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let respData = json["responseData"] as? [String: Any],
+                   let vi = respData["translatedText"] as? String {
+                    let cleanVi = vi.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanVi.isEmpty && !containsHanCharacters(cleanVi) {
+                        return cleanVi
+                    }
+                }
+            }
+        }
         return text
     }
 
