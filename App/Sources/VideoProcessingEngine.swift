@@ -86,31 +86,35 @@ final class VideoProcessingEngine: ObservableObject {
         let titleForTT = lastSharedCaption.components(separatedBy: "\n").first ?? "Cua Vietsub"
 
         isRetryingTikTokUpload = true
-        statusDetail = "Đang gửi video lên TikTok..."
+        statusDetail = "Đang gửi video lên các tài khoản TikTok đang bật..."
         UIPasteboard.general.string = lastSharedCaption
 
         Task {
-            do {
-                let mode = try await TikTokManager.shared.uploadAndPublishPublic(
-                    videoURL: targetURL,
-                    sharedTitle: titleForTT,
-                    privacyLevel: ttPrivacy,
-                    clientKey: ttClientKey,
-                    clientSecret: ttClientSecret,
-                    onStatus: { liveMsg in
-                        Task { @MainActor in
-                            self.statusDetail = liveMsg
-                        }
+            let results = await TikTokManager.shared.uploadAndPublishToEnabledAccounts(
+                videoURL: targetURL,
+                sharedTitle: titleForTT,
+                privacyLevel: ttPrivacy,
+                clientKey: ttClientKey,
+                clientSecret: ttClientSecret,
+                onStatus: { liveMsg in
+                    Task { @MainActor in
+                        self.statusDetail = liveMsg
                     }
-                )
-                await MainActor.run {
-                    self.isRetryingTikTokUpload = false
-                    self.statusDetail = "✅ TikTok: \(mode) (đã copy sẵn mô tả!)"
                 }
-            } catch {
-                await MainActor.run {
-                    self.isRetryingTikTokUpload = false
-                    self.statusDetail = "⚠️ Lỗi gửi TikTok: \(error.localizedDescription) — bấm Đăng TikTok (Outro) để đăng thủ công."
+            )
+            await MainActor.run {
+                self.isRetryingTikTokUpload = false
+                if results.isEmpty {
+                    self.statusDetail = "⚠️ Chưa bật tài khoản TikTok nào trong Cài Đặt — bấm Đăng TikTok (Outro) để đăng thủ công."
+                } else {
+                    let okCount = results.filter { $0.mode != nil }.count
+                    let summary = results.map { r in
+                        if let m = r.mode { return "\(r.accountName): \(m)" }
+                        return "\(r.accountName) lỗi: \(r.error ?? "không rõ")"
+                    }.joined(separator: " | ")
+                    self.statusDetail = okCount > 0
+                        ? "✅ TikTok (\(okCount)/\(results.count)): \(summary)"
+                        : "⚠️ Lỗi gửi TikTok: \(summary)"
                 }
             }
         }
@@ -553,7 +557,7 @@ final class VideoProcessingEngine: ObservableObject {
                 var sharedMeta: YouTubeMetadata? = nil
                 var sharedThumbURL: URL? = nil
 
-                if autoYT || autoTikTok {
+                if autoYT || autoTikTok || autoFacebook {
                     stage = .publishingYouTube
                     statusDetail = "Đang tạo Tiêu đề & Thumbnail 1280x720 dùng chung YouTube + TikTok..."
                     let meta = await YouTubeManager.generateMetadata(
@@ -586,20 +590,30 @@ final class VideoProcessingEngine: ObservableObject {
 
                 var statusParts: [String] = []
                 if autoYT, let meta = sharedMeta {
-                    if YouTubeManager.shared.isSignedIn && !ytClientID.isEmpty {
-                        statusDetail = "Đang tự động đăng lên YouTube (\(ytPrivacy))..."
-                        do {
-                            let ytLink = try await YouTubeManager.shared.uploadAndPublish(
-                                videoURL: finalVideoURL,
-                                thumbnailURL: sharedThumbURL,
-                                metadata: meta,
-                                privacyStatus: ytPrivacy,
-                                clientID: ytClientID
-                            )
-                            statusParts.append("YouTube: \(ytLink)")
-                        } catch {
-                            statusParts.append("Lỗi đăng YT: \(error.localizedDescription)")
+                    let activeChannels = YouTubeManager.shared.enabledAccounts
+                    if !activeChannels.isEmpty && !ytClientID.isEmpty {
+                        statusDetail = "Đang tự động đăng lên \(activeChannels.count) kênh YouTube (\(ytPrivacy))..."
+                        let ytResults = await YouTubeManager.shared.uploadAndPublishToEnabledChannels(
+                            videoURL: finalVideoURL,
+                            thumbnailURL: sharedThumbURL,
+                            metadata: meta,
+                            privacyStatus: ytPrivacy,
+                            clientID: ytClientID,
+                            onChannelStatus: { msg in
+                                Task { @MainActor in
+                                    self.statusDetail = msg
+                                }
+                            }
+                        )
+                        for res in ytResults {
+                            if let link = res.url {
+                                statusParts.append("YT [\(res.channelTitle)]: \(link)")
+                            } else if let err = res.error {
+                                statusParts.append("Lỗi YT [\(res.channelTitle)]: \(err)")
+                            }
                         }
+                    } else if YouTubeManager.shared.isSignedIn {
+                        statusParts.append("Đã tạo Thumbnail (các kênh YT đang tắt)")
                     } else {
                         statusParts.append("Đã tạo Thumbnail YouTube")
                     }
@@ -639,25 +653,31 @@ final class VideoProcessingEngine: ObservableObject {
                         lastSharedCaption = TikTokManager.buildSharedCaption(title: titleForTT)
                         UIPasteboard.general.string = lastSharedCaption
 
-                        if TikTokManager.shared.isSignedIn && !ttClientKey.isEmpty {
-                            statusDetail = "Đang tự động đăng TikTok (\(cutLabel) + Outro, Công khai)..."
-                            do {
-                                let mode = try await TikTokManager.shared.uploadAndPublishPublic(
-                                    videoURL: builtURL,
-                                    sharedTitle: titleForTT,
-                                    privacyLevel: ttPrivacy,
-                                    clientKey: ttClientKey,
-                                    clientSecret: ttClientSecret,
-                                    onStatus: { liveMsg in
-                                        Task { @MainActor in
-                                            self.statusDetail = liveMsg
-                                        }
+                        let enabledTT = TikTokManager.shared.enabledAccounts
+                        if !enabledTT.isEmpty && !ttClientKey.isEmpty {
+                            statusDetail = "Đang tự động đăng TikTok lên \(enabledTT.count) tài khoản đang bật (\(cutLabel) + Outro)..."
+                            let ttResults = await TikTokManager.shared.uploadAndPublishToEnabledAccounts(
+                                videoURL: builtURL,
+                                sharedTitle: titleForTT,
+                                privacyLevel: ttPrivacy,
+                                clientKey: ttClientKey,
+                                clientSecret: ttClientSecret,
+                                onStatus: { liveMsg in
+                                    Task { @MainActor in
+                                        self.statusDetail = liveMsg
                                     }
-                                )
-                                statusParts.append("TikTok (\(cutLabel) + Outro): \(mode)")
-                            } catch {
+                                }
+                            )
+                            let okTT = ttResults.filter { $0.mode != nil }
+                            let errTT = ttResults.filter { $0.mode == nil }
+                            if !okTT.isEmpty {
+                                let names = okTT.map(\.accountName).joined(separator: ", ")
+                                statusParts.append("TikTok (\(okTT.count)/\(ttResults.count) TK: \(names), \(cutLabel) + Outro)")
+                            }
+                            if !errTT.isEmpty {
                                 UIPasteboard.general.string = lastSharedCaption
-                                statusParts.append("TikTok đã xuất (\(cutLabel) + Outro), lỗi auto-upload: \(error.localizedDescription)")
+                                let errs = errTT.map { "\($0.accountName): \($0.error ?? "lỗi")" }.joined(separator: "; ")
+                                statusParts.append("Lỗi TikTok: \(errs)")
                             }
                         } else {
                             UIPasteboard.general.string = lastSharedCaption
@@ -669,6 +689,84 @@ final class VideoProcessingEngine: ObservableObject {
                         lastSharedCaption = TikTokManager.buildSharedCaption(title: titleForTT)
                         UIPasteboard.general.string = lastSharedCaption
                         statusParts.append("Lỗi ghép Outro TikTok (\(error.localizedDescription)) — đã dùng video chính để đăng TikTok")
+                    }
+                }
+
+                if autoFacebook {
+                    stage = .publishingFacebook
+                    let finalDur = max(globalOutputCursor, totalDuration)
+                    statusDetail = finalDur <= 600.0
+                        ? "Đang ghép Outro 5 giây (YouTube CTA) cho Facebook..."
+                        : "Đang cắt đoạn cao trào & ghép Outro 5 giây cho Facebook..."
+
+                    let fbCutInfo = await TikTokManager.computeSmartCutDuration(
+                        totalDuration: finalDur,
+                        segments: allGlobalSegments,
+                        geminiAPIKey: geminiKey
+                    )
+                    let enabledYT = YouTubeManager.shared.enabledAccounts
+                    let fbBaseName = fbCutInfo.isFullVideo ? "\(baseName)_FB_Full" : "\(baseName)_FB_Cut"
+                    let fbOutURL = FileStorageManager.shared.uniqueOutputURL(baseName: fbBaseName, ext: "mp4", in: .facebook)
+                    let fbTitle = sharedMeta?.title ?? baseName
+                    let fbDesc = FacebookManager.buildFacebookDescription(
+                        youtubeDescription: sharedMeta?.description ?? fbTitle,
+                        enabledChannels: enabledYT
+                    )
+
+                    do {
+                        let builtFBURL = try await FacebookManager.buildFacebookVideo(
+                            sourceVideoURL: finalVideoURL,
+                            cutDuration: fbCutInfo.cutDuration,
+                            thumbnailURL: sharedThumbURL,
+                            enabledChannels: enabledYT,
+                            outputURL: fbOutURL
+                        )
+                        let fbCutLabel = fbCutInfo.isFullVideo ? "FULL" : "cắt \(Self.formatClock(fbCutInfo.cutDuration))"
+                        UIPasteboard.general.string = fbDesc
+
+                        let enabledFB = FacebookManager.shared.enabledAccounts
+                        if !enabledFB.isEmpty {
+                            statusDetail = "Đang tự động đăng Facebook lên \(enabledFB.count) Page đang bật (\(fbCutLabel) + Outro 5s)..."
+                            let fbResults = await FacebookManager.shared.uploadVideoToEnabledPages(
+                                videoURL: builtFBURL,
+                                title: fbTitle,
+                                description: fbDesc,
+                                onPageStatus: { liveMsg in
+                                    Task { @MainActor in
+                                        self.statusDetail = liveMsg
+                                    }
+                                }
+                            )
+                            let okFB = fbResults.filter { $0.url != nil }
+                            let errFB = fbResults.filter { $0.url == nil }
+                            if !okFB.isEmpty {
+                                let names = okFB.map(\.pageName).joined(separator: ", ")
+                                statusParts.append("Facebook (\(okFB.count)/\(fbResults.count) Page: \(names), \(fbCutLabel) + Outro 5s)")
+                            }
+                            if !errFB.isEmpty {
+                                let errs = errFB.map { "\($0.pageName): \($0.error ?? "lỗi")" }.joined(separator: "; ")
+                                statusParts.append("Lỗi Facebook: \(errs)")
+                            }
+                        } else if !fbPageID.isEmpty && !fbPageToken.isEmpty {
+                            statusDetail = "Đang tự động đăng video (\(fbCutLabel) + Outro 5s) lên Page Facebook..."
+                            do {
+                                let fbLink = try await FacebookManager.uploadVideoToFacebookPage(
+                                    videoURL: builtFBURL,
+                                    title: fbTitle,
+                                    description: fbDesc,
+                                    pageID: fbPageID,
+                                    pageAccessToken: fbPageToken
+                                )
+                                statusParts.append("Facebook (\(fbCutLabel) + Outro 5s): \(fbLink)")
+                            } catch {
+                                statusParts.append("FB đã xuất (\(fbCutLabel) + Outro 5s + copy mô tả), lỗi đăng Page: \(error.localizedDescription)")
+                            }
+                        } else {
+                            statusParts.append("FB đã xuất (\(fbCutLabel) + Outro 5s + copy mô tả có link YT) trong Thư Viện → Facebook")
+                        }
+                    } catch {
+                        UIPasteboard.general.string = fbDesc
+                        statusParts.append("Lỗi ghép Outro 5s Facebook: \(error.localizedDescription)")
                     }
                 }
 

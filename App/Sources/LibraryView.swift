@@ -18,6 +18,7 @@ struct LibraryView: View {
         switch selectedFolder {
         case .completed: base = storage.completedVideos
         case .tiktok: base = storage.tiktokVideos
+        case .facebook: base = storage.facebookVideos
         case .downloaded: base = storage.downloadedVideos
         case .subtitles: base = storage.subtitleFiles
         }
@@ -163,7 +164,7 @@ struct LibraryView: View {
                                 if isSelecting {
                                     if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) }
                                     else { selectedIDs.insert(item.id) }
-                                } else if item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok {
+                                } else if item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok || item.folder == .facebook {
                                     playingItem = item
                                 }
                             }
@@ -269,12 +270,12 @@ struct MediaRowCard: View {
                         .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 } else {
-                    let isVideo = (item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok)
-                    let tint: Color = item.folder == .completed ? .cyan : (item.folder == .tiktok ? .pink : (item.folder == .downloaded ? .green : .purple))
+                    let isVideo = (item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok || item.folder == .facebook)
+                    let tint: Color = item.folder == .completed ? .cyan : (item.folder == .tiktok ? .pink : (item.folder == .facebook ? .blue : (item.folder == .downloaded ? .green : .purple)))
                     RoundedRectangle(cornerRadius: 8)
                         .fill(tint.opacity(0.16))
                         .frame(width: 68, height: 46)
-                    Image(systemName: item.folder == .tiktok ? "music.note.tv.fill" : (isVideo ? "play.rectangle.fill" : "doc.text.fill"))
+                    Image(systemName: item.folder == .tiktok ? "music.note.tv.fill" : (item.folder == .facebook ? "globe" : (isVideo ? "play.rectangle.fill" : "doc.text.fill")))
                         .foregroundColor(tint)
                 }
             }
@@ -315,7 +316,7 @@ struct MediaRowCard: View {
         }
         .padding(.vertical, 4)
         .contextMenu {
-            if item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok {
+            if item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok || item.folder == .facebook {
                 Button(action: onPlay) { Label("Xem video", systemImage: "play.fill") }
                 if item.folder == .downloaded {
                     Button(action: onSendToStudio) { Label("Đưa vào Tạo Video", systemImage: "wand.and.stars") }
@@ -326,7 +327,7 @@ struct MediaRowCard: View {
             Button(role: .destructive, action: onDelete) { Label("Xoá ngay", systemImage: "trash") }
         }
         .task {
-            if (item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok) && thumb == nil {
+            if (item.folder == .completed || item.folder == .downloaded || item.folder == .tiktok || item.folder == .facebook) && thumb == nil {
                 thumb = await ThumbnailHelper.generateThumbnail(for: item.url)
             }
         }

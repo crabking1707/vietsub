@@ -9,6 +9,7 @@ final class FileStorageManager: ObservableObject {
 
     @Published var completedVideos: [SavedMediaItem] = []
     @Published var tiktokVideos: [SavedMediaItem] = []
+    @Published var facebookVideos: [SavedMediaItem] = []
     @Published var downloadedVideos: [SavedMediaItem] = []
     @Published var subtitleFiles: [SavedMediaItem] = []
     @Published var totalUsedBytes: Int64 = 0
@@ -38,6 +39,7 @@ final class FileStorageManager: ObservableObject {
     let documentsURL: URL
     let completedFolderURL: URL
     let tiktokFolderURL: URL
+    let facebookFolderURL: URL
     let subtitlesFolderURL: URL
     let thumbnailsFolderURL: URL
     let douyinFolderURL: URL
@@ -49,6 +51,7 @@ final class FileStorageManager: ObservableObject {
         self.documentsURL = docs
         self.completedFolderURL = docs.appendingPathComponent(LibraryFolder.completed.rawValue, isDirectory: true)
         self.tiktokFolderURL = docs.appendingPathComponent("TikTok Đã Cắt", isDirectory: true)
+        self.facebookFolderURL = docs.appendingPathComponent("Facebook Đã Cắt", isDirectory: true)
         self.subtitlesFolderURL = docs.appendingPathComponent(LibraryFolder.subtitles.rawValue, isDirectory: true)
         self.thumbnailsFolderURL = docs.appendingPathComponent("Thumbnails", isDirectory: true)
         self.douyinFolderURL = docs.appendingPathComponent("Douyin Đã Tải", isDirectory: true)
@@ -60,7 +63,7 @@ final class FileStorageManager: ObservableObject {
 
     func ensureFoldersExist() {
         let fm = FileManager.default
-        for folder in [completedFolderURL, tiktokFolderURL, subtitlesFolderURL, thumbnailsFolderURL, douyinFolderURL, tempFolderURL] {
+        for folder in [completedFolderURL, tiktokFolderURL, facebookFolderURL, subtitlesFolderURL, thumbnailsFolderURL, douyinFolderURL, tempFolderURL] {
             if !fm.fileExists(atPath: folder.path) {
                 try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
             }
@@ -71,12 +74,14 @@ final class FileStorageManager: ObservableObject {
         ensureFoldersExist()
         let compURL = completedFolderURL
         let ttURL = tiktokFolderURL
+        let fbURL = facebookFolderURL
         let dlURL = douyinFolderURL
         let subURL = subtitlesFolderURL
         let tmpURL = tempFolderURL
         Task.detached(priority: .userInitiated) {
             let videos = Self.scanFolder(compURL, folder: .completed)
             let ttVideos = Self.scanFolder(ttURL, folder: .tiktok)
+            let fbVideos = Self.scanFolder(fbURL, folder: .facebook)
             let downloads = Self.scanFolder(dlURL, folder: .downloaded)
             let subs = Self.scanFolder(subURL, folder: .subtitles)
             let tempBytes = Self.folderSize(tmpURL)
@@ -89,6 +94,7 @@ final class FileStorageManager: ObservableObject {
             await MainActor.run {
                 self.completedVideos = videos
                 self.tiktokVideos = ttVideos
+                self.facebookVideos = fbVideos
                 self.downloadedVideos = downloads
                 self.subtitleFiles = subs
                 self.tempCacheBytes = tempBytes
@@ -112,7 +118,7 @@ final class FileStorageManager: ObservableObject {
             let size = Int64(values?.fileSize ?? 0)
             let date = values?.creationDate ?? Date()
             var duration: Double = 0
-            if folder == .completed || folder == .downloaded || folder == .tiktok {
+            if folder == .completed || folder == .downloaded || folder == .tiktok || folder == .facebook {
                 let asset = AVURLAsset(url: url)
                 let cm = asset.duration
                 if cm.isNumeric && cm.seconds.isFinite {
@@ -160,6 +166,7 @@ final class FileStorageManager: ObservableObject {
         switch folder {
         case .completed: target = completedFolderURL
         case .tiktok: target = tiktokFolderURL
+        case .facebook: target = facebookFolderURL
         case .downloaded: target = douyinFolderURL
         case .subtitles: target = subtitlesFolderURL
         }
@@ -195,6 +202,7 @@ final class FileStorageManager: ObservableObject {
         switch folder {
         case .completed: dir = completedFolderURL
         case .tiktok: dir = tiktokFolderURL
+        case .facebook: dir = facebookFolderURL
         case .downloaded: dir = douyinFolderURL
         case .subtitles: dir = subtitlesFolderURL
         }

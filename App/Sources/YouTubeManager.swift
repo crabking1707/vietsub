@@ -11,28 +11,104 @@ struct YouTubeMetadata {
     let tags: [String]
 }
 
+struct YouTubeChannelAccount: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var channelTitle: String
+    var channelHandle: String
+    var accessToken: String
+    var refreshToken: String
+    var expiresAt: Double
+    var isEnabled: Bool
+}
+
 @MainActor
 final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = YouTubeManager()
 
+    @Published var accounts: [YouTubeChannelAccount] = []
     @Published var isSignedIn: Bool = false
     @Published var channelTitle: String = ""
     @Published var statusText: String = ""
     @Published var isBusy: Bool = false
 
     private let defaults = UserDefaults.standard
+    private let kAccounts = "yt_accounts_v2"
     private let kAccessToken = "yt_access_token_v1"
     private let kRefreshToken = "yt_refresh_token_v1"
     private let kExpiresAt = "yt_expires_at_v1"
     private let kChannelTitle = "yt_channel_title_v1"
     private var authSession: ASWebAuthenticationSession?
 
+    var enabledAccounts: [YouTubeChannelAccount] {
+        accounts.filter(\.isEnabled)
+    }
+
     private override init() {
         super.init()
-        let rt = defaults.string(forKey: kRefreshToken) ?? ""
-        let at = defaults.string(forKey: kAccessToken) ?? ""
-        self.isSignedIn = !rt.isEmpty || !at.isEmpty
-        self.channelTitle = defaults.string(forKey: kChannelTitle) ?? ""
+        loadAccounts()
+    }
+
+    private func loadAccounts() {
+        if let data = defaults.data(forKey: kAccounts),
+           let decoded = try? JSONDecoder().decode([YouTubeChannelAccount].self, from: data),
+           !decoded.isEmpty {
+            self.accounts = decoded
+        } else {
+            // Tự động di chuyển tài khoản YouTube cũ (v1) sang danh sách nhiều kênh (v2)
+            let rt = defaults.string(forKey: kRefreshToken) ?? ""
+            let at = defaults.string(forKey: kAccessToken) ?? ""
+            if !rt.isEmpty || !at.isEmpty {
+                let legacyTitle = defaults.string(forKey: kChannelTitle) ?? ""
+                let migrated = YouTubeChannelAccount(
+                    id: "legacy_primary",
+                    channelTitle: legacyTitle.isEmpty ? "Kênh YouTube chính" : legacyTitle,
+                    channelHandle: "",
+                    accessToken: at,
+                    refreshToken: rt,
+                    expiresAt: defaults.double(forKey: kExpiresAt),
+                    isEnabled: true
+                )
+                self.accounts = [migrated]
+                saveAccounts()
+            }
+        }
+        syncLegacyState()
+    }
+
+    private func saveAccounts() {
+        if let data = try? JSONEncoder().encode(accounts) {
+            defaults.set(data, forKey: kAccounts)
+        }
+        syncLegacyState()
+    }
+
+    private func syncLegacyState() {
+        isSignedIn = !accounts.isEmpty
+        let enabled = accounts.filter(\.isEnabled)
+        if !enabled.isEmpty {
+            channelTitle = enabled.map(\.channelTitle).joined(separator: ", ")
+        } else {
+            channelTitle = accounts.first?.channelTitle ?? ""
+        }
+    }
+
+    func setAccountEnabled(id: String, enabled: Bool) {
+        guard let idx = accounts.firstIndex(where: { $0.id == id }) else { return }
+        accounts[idx].isEnabled = enabled
+        saveAccounts()
+    }
+
+    func removeAccount(id: String) {
+        let removedName = accounts.first(where: { $0.id == id })?.channelTitle ?? "kênh"
+        accounts.removeAll { $0.id == id }
+        if accounts.isEmpty {
+            defaults.removeObject(forKey: kAccessToken)
+            defaults.removeObject(forKey: kRefreshToken)
+            defaults.removeObject(forKey: kExpiresAt)
+            defaults.removeObject(forKey: kChannelTitle)
+        }
+        saveAccounts()
+        statusText = "Đã ngắt kết nối kênh: \(removedName)."
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
@@ -52,13 +128,14 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     }
 
     func signOut() {
+        accounts.removeAll()
+        defaults.removeObject(forKey: kAccounts)
         defaults.removeObject(forKey: kAccessToken)
         defaults.removeObject(forKey: kRefreshToken)
         defaults.removeObject(forKey: kExpiresAt)
         defaults.removeObject(forKey: kChannelTitle)
-        isSignedIn = false
-        channelTitle = ""
-        statusText = "Đã ngắt kết nối YouTube."
+        syncLegacyState()
+        statusText = "Đã ngắt kết nối toàn bộ kênh YouTube."
     }
 
     func signIn(clientID: String) {
@@ -81,12 +158,14 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             URLQueryItem(name: "code_challenge", value: challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "access_type", value: "offline"),
-            URLQueryItem(name: "prompt", value: "consent")
+            URLQueryItem(name: "prompt", value: "select_account consent")
         ]
         guard let authURL = comps.url else { return }
 
         isBusy = true
-        statusText = "Đang mở trang đăng nhập Google..."
+        statusText = accounts.isEmpty
+            ? "Đang mở trang đăng nhập Google..."
+            : "Đang mở chọn tài khoản Google để thêm kênh mới..."
 
         let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: scheme) { [weak self] callbackURL, error in
             Task { @MainActor in
@@ -108,7 +187,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             }
         }
         session.presentationContextProvider = self
-        session.prefersEphemeralWebBrowserSession = false
+        // Khi đã có >= 1 tài khoản, bật phiên ẩn danh tạm để Google luôn cho phép chọn/đăng nhập Gmail khác dễ dàng
+        session.prefersEphemeralWebBrowserSession = !accounts.isEmpty
         self.authSession = session
         session.start()
     }
@@ -140,43 +220,83 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 return
             }
             let expiresIn = (json["expires_in"] as? Double) ?? 3500
-            defaults.set(access, forKey: kAccessToken)
-            defaults.set(Date().timeIntervalSince1970 + expiresIn - 60, forKey: kExpiresAt)
-            if let refresh = json["refresh_token"] as? String, !refresh.isEmpty {
-                defaults.set(refresh, forKey: kRefreshToken)
+            let expiresAt = Date().timeIntervalSince1970 + expiresIn - 60
+            let refresh = (json["refresh_token"] as? String) ?? ""
+
+            let info = await fetchChannelInfo(accessToken: access)
+            let chId = info.id.isEmpty ? UUID().uuidString : info.id
+            let chTitle = info.title.isEmpty ? "Kênh YouTube #\(accounts.count + 1)" : info.title
+            let chHandle = info.handle
+
+            if let existingIdx = accounts.firstIndex(where: { $0.id == chId || ($0.id == "legacy_primary" && $0.channelTitle == chTitle) }) {
+                var updated = accounts[existingIdx]
+                updated.channelTitle = chTitle
+                if !chHandle.isEmpty { updated.channelHandle = chHandle }
+                updated.accessToken = access
+                if !refresh.isEmpty { updated.refreshToken = refresh }
+                updated.expiresAt = expiresAt
+                accounts[existingIdx] = updated
+                saveAccounts()
+                isBusy = false
+                statusText = "✅ Đã làm mới kết nối kênh: \(chTitle)"
+            } else {
+                let newAcc = YouTubeChannelAccount(
+                    id: chId,
+                    channelTitle: chTitle,
+                    channelHandle: chHandle,
+                    accessToken: access,
+                    refreshToken: refresh,
+                    expiresAt: expiresAt,
+                    isEnabled: true
+                )
+                accounts.append(newAcc)
+                saveAccounts()
+                isBusy = false
+                statusText = "✅ Đã thêm kênh: \(chTitle) (Tổng \(accounts.count) kênh)"
             }
-            isSignedIn = true
-            await fetchChannelTitle(accessToken: access)
-            isBusy = false
-            statusText = channelTitle.isEmpty ? "✅ Đã kết nối YouTube!" : "✅ Đã kết nối kênh: \(channelTitle)"
         } catch {
             isBusy = false
             statusText = "Lỗi mạng khi kết nối Google: \(error.localizedDescription)"
         }
     }
 
-    private func fetchChannelTitle(accessToken: String) async {
-        guard let url = URL(string: "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true") else { return }
+    private func fetchChannelInfo(accessToken: String) async -> (id: String, title: String, handle: String) {
+        guard let url = URL(string: "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true") else {
+            return ("", "", "")
+        }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         if let (data, _) = try? await URLSession.shared.data(for: req),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let items = json["items"] as? [[String: Any]],
-           let snippet = items.first?["snippet"] as? [String: Any],
-           let title = snippet["title"] as? String {
-            defaults.set(title, forKey: kChannelTitle)
-            self.channelTitle = title
+           let first = items.first {
+            let cid = first["id"] as? String ?? ""
+            let snippet = first["snippet"] as? [String: Any]
+            let title = snippet?["title"] as? String ?? ""
+            let handle = snippet?["customUrl"] as? String ?? ""
+            return (cid, title, handle)
         }
+        return ("", "", "")
     }
 
-    func validAccessToken(clientID: String) async throws -> String {
-        let now = Date().timeIntervalSince1970
-        let exp = defaults.double(forKey: kExpiresAt)
-        if let current = defaults.string(forKey: kAccessToken), !current.isEmpty, now < exp {
-            return current
+    func validAccessToken(for accountID: String? = nil, clientID: String) async throws -> String {
+        let targetIdx: Int?
+        if let accountID {
+            targetIdx = accounts.firstIndex(where: { $0.id == accountID })
+        } else {
+            targetIdx = accounts.firstIndex(where: { $0.isEnabled }) ?? accounts.indices.first
         }
-        guard let refresh = defaults.string(forKey: kRefreshToken), !refresh.isEmpty else {
-            throw NSError(domain: "YouTube", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa đăng nhập YouTube trong Cài đặt."])
+        guard let idx = targetIdx else {
+            throw NSError(domain: "YouTube", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa đăng nhập kênh YouTube nào trong Cài đặt."])
+        }
+
+        let acc = accounts[idx]
+        let now = Date().timeIntervalSince1970
+        if !acc.accessToken.isEmpty && now < acc.expiresAt {
+            return acc.accessToken
+        }
+        guard !acc.refreshToken.isEmpty else {
+            throw NSError(domain: "YouTube", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên kênh \(acc.channelTitle) hết hạn. Hãy đăng nhập lại."])
         }
         let cleanID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: "https://oauth2.googleapis.com/token") else {
@@ -187,7 +307,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = Self.formEncode([
             "client_id": cleanID,
-            "refresh_token": refresh,
+            "refresh_token": acc.refreshToken,
             "grant_type": "refresh_token"
         ]).data(using: .utf8)
 
@@ -195,11 +315,14 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let newAccess = json["access_token"] as? String else {
-            throw NSError(domain: "YouTube", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên đăng nhập YouTube hết hạn. Hãy đăng nhập lại trong Cài đặt."])
+            throw NSError(domain: "YouTube", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên kênh \(acc.channelTitle) hết hạn. Hãy đăng nhập lại trong Cài đặt."])
         }
         let expiresIn = (json["expires_in"] as? Double) ?? 3500
-        defaults.set(newAccess, forKey: kAccessToken)
-        defaults.set(Date().timeIntervalSince1970 + expiresIn - 60, forKey: kExpiresAt)
+        if let curIdx = accounts.firstIndex(where: { $0.id == acc.id }) {
+            accounts[curIdx].accessToken = newAccess
+            accounts[curIdx].expiresAt = Date().timeIntervalSince1970 + expiresIn - 60
+            saveAccounts()
+        }
         return newAccess
     }
 
@@ -223,17 +346,22 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
 
         var coreTitle = manualTitle
         var descSummary = ""
-        var tags = ["cuavietsub", "reviewtruyen", "truyentranh", "vietsub", "longtieng"]
+        var tags = [
+            "hoạt hình trung quốc", "hoạt hình 2d", "hoạt hình thuyết minh",
+            "phim hoạt hình vietsub", "review truyện tranh", "hoạt hình hài hước",
+            "truyện tranh thuyết minh", "vietsub", "lồng tiếng", "crabking vietsub"
+        ]
 
         if !geminiAPIKey.isEmpty && !sampleScript.isEmpty,
            let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(geminiAPIKey)") {
             let titleRule = manualTitle.isEmpty
-                ? "Tạo 1 tên truyện/tiêu đề chính thật cuốn hút (6 đến 10 từ, viết hoa chữ cái đầu mỗi từ, KHÔNG ghi chữ Tập hay tên kênh, ví dụ: 'Sinh Tồn Ký Túc Xá Cùng Hàn Beta' hoặc 'Huyền Vũ Tứ Tượng - Khôi Phục Trật Tự Sơn Hải')."
+                ? "Tạo 1 tên truyện/tiêu đề chính thật cuốn hút (6 đến 10 từ, viết hoa chữ cái đầu, KHÔNG ghi chữ Tập hay tên kênh, ví dụ: 'Sinh Tồn Ký Túc Xá Cùng Hàn Beta')."
                 : "Giữ nguyên tên truyện chính là: '\(manualTitle)'."
             let prompt = """
-            Dựa vào kịch bản review truyện sau:
+            Dựa vào kịch bản phim hoạt hình / truyện tranh Trung Quốc lồng tiếng tiếng Việt sau:
             \(titleRule)
-            Đồng thời viết mô tả ngắn 2-3 câu hấp dẫn.
+            1. Viết mô tả tóm tắt nội dung tập phim dài 2-3 câu tiếng Việt hấp dẫn, có chứa tự nhiên từ khóa tìm kiếm (hoạt hình 2D, thuyết minh, tên truyện).
+            2. Tạo 12 từ khóa (tags) tiếng Việt sát nội dung phim mà người xem YouTube hay tìm (KHÔNG spam hashtag, KHÔNG dùng từ khóa không liên quan).
             Trả về đúng JSON hợp lệ: {"seriesTitle":"...","summary":"...","tags":["...","..."]}
             Kịch bản:
             \(String(sampleScript.prefix(1800)))
@@ -277,20 +405,53 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             descSummary = segments.prefix(6).map(\.vietnameseText).joined(separator: " ")
         }
 
-        // Exact requested YouTube format: Tập <Số tập> | <Tên Truyện> | Crabking vietsub
+        // Viết hoa chữ cái đầu tiêu đề nếu người dùng gõ chữ thường
+        if let firstChar = coreTitle.first, firstChar.isLowercase {
+            coreTitle = firstChar.uppercased() + coreTitle.dropFirst()
+        }
+
+        // Chuẩn hóa danh sách tags: loại trùng, bổ sung từ khóa chuẩn SEO YouTube VN, giới hạn tổng <= 460 ký tự
+        let baseSEOTags = [
+            coreTitle,
+            "hoạt hình trung quốc",
+            "hoạt hình 2d",
+            "hoạt hình thuyết minh",
+            "phim hoạt hình vietsub",
+            "truyện tranh thuyết minh",
+            "hoạt hình hài hước",
+            brand
+        ]
+        var mergedTags: [String] = []
+        var seenLower = Set<String>()
+        var totalTagChars = 0
+        for rawTag in (tags + baseSEOTags) {
+            let clean = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "#", with: "")
+            let key = clean.lowercased()
+            guard !clean.isEmpty, clean.count <= 40, !seenLower.contains(key) else { continue }
+            if totalTagChars + clean.count + 2 > 460 { break }
+            seenLower.insert(key)
+            mergedTags.append(clean)
+            totalTagChars += clean.count + 2
+        }
+
+        // Exact requested YouTube format: Tập <Số tập> | <Tên Truyện> | <Brand>
         let finalTitle = String("Tập \(epClean) | \(coreTitle) | \(brand)".prefix(98))
+        let cleanSummary = descSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         let desc = """
-        Mình là crabking đây,chúc mọi người xem vui vẻ
+        Tập \(epClean) | \(coreTitle) | \(brand)
 
-        Tập \(epClean) l \(coreTitle) | Crabking vietsub
+        \(cleanSummary)
 
-        #phimhoathinh #hoathinh3d #hoathinhtrungquoc #subphimdouyin #xuhuong2024 #thinhhanh #abcxyz #xyzbca #anime #hoathinhtrungquoc #fyp #phimhay #xhtiktok #trending #laligachampion #phimhaymoingay #trendingvideo #vairal #viral_video #hoathinh3dtrungquoc #xuhuong #hoathinhtrungquoc #hieusenpai
+        Mình là \(brand) đây, chúc mọi người xem phim hoạt hình thuyết minh vui vẻ! Nhớ bấm Đăng Ký kênh và bật chuông thông báo để xem các tập mới nhất nhé.
 
-        © Copyright by crabking Vietsub - Do not reup !
-        © All Music , Pictures, Videos and Sounds That Appear In This Video Are Owned By Their Respective Owners
-        © Copyright Disclaimer, Under Section 107 of the Copyright Act 1976, allowance is made for 'fair use' for purposes such as criticism, comment, news reporting, teaching, scholarship, and research. Fair use is a use permitted by copyright statute that might otherwise be infringing. Non-profit, educational or personal use tips the balance in favor of fair use
+        #hoathinh2d #hoathinhtrungquoc #hoathinhthuyetminh #vietsub #phimhoathinh
+
+        © Copyright by \(brand) - Do not reup!
+        © All Music, Pictures, Videos and Sounds That Appear In This Video Are Owned By Their Respective Owners.
+        © Copyright Disclaimer Under Section 107 of the Copyright Act 1976, allowance is made for 'fair use' for purposes such as criticism, comment, news reporting, teaching, scholarship, and research.
         """
-        return YouTubeMetadata(title: finalTitle, description: desc, tags: tags)
+        return YouTubeMetadata(title: finalTitle, description: desc, tags: mergedTags)
     }
 
     nonisolated static func resolveEpisodeString(episodeInput: String, fallbackName: String) -> String {
@@ -1171,7 +1332,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 if displayHeadline.count > 18 { botSize = 78 }
                 if displayHeadline.count > 28 { botSize = 62 }
                 if displayHeadline.count > 38 { botSize = 52 }
-                let botRect = CGRect(x: 24, y: 566, width: size.width - 48, height: 136)
+                let botRect = CGRect(x: 28, y: 508, width: size.width - 56, height: 132)
 
                 if words.count >= 3 {
                     let c1 = max(1, Int((Double(words.count) * 0.38).rounded()))
@@ -2116,19 +2277,50 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     }
 
     // MARK: - Resumable Video Upload + Public Publish + Auto Thumbnail Set
+    func uploadAndPublishToEnabledChannels(
+        videoURL: URL,
+        thumbnailURL: URL?,
+        metadata: YouTubeMetadata,
+        privacyStatus: String,
+        clientID: String,
+        onChannelStatus: ((String) -> Void)? = nil
+    ) async -> [(channelTitle: String, url: String?, error: String?)] {
+        let targets = enabledAccounts
+        guard !targets.isEmpty else { return [] }
+        var results: [(channelTitle: String, url: String?, error: String?)] = []
+        for (idx, ch) in targets.enumerated() {
+            onChannelStatus?("Đang đăng YouTube (\(idx + 1)/\(targets.count)): \(ch.channelTitle)...")
+            do {
+                let link = try await uploadAndPublish(
+                    videoURL: videoURL,
+                    thumbnailURL: thumbnailURL,
+                    metadata: metadata,
+                    privacyStatus: privacyStatus,
+                    clientID: clientID,
+                    accountID: ch.id
+                )
+                results.append((channelTitle: ch.channelTitle, url: link, error: nil))
+            } catch {
+                results.append((channelTitle: ch.channelTitle, url: nil, error: error.localizedDescription))
+            }
+        }
+        return results
+    }
+
     func uploadAndPublish(
         videoURL: URL,
         thumbnailURL: URL?,
         metadata: YouTubeMetadata,
         privacyStatus: String,
-        clientID: String
+        clientID: String,
+        accountID: String? = nil
     ) async throws -> String {
-        let token = try await validAccessToken(clientID: clientID)
+        let token = try await validAccessToken(for: accountID, clientID: clientID)
         let fileAttrs = try FileManager.default.attributesOfItem(atPath: videoURL.path)
         let fileSize = (fileAttrs[.size] as? NSNumber)?.int64Value ?? 0
 
         // Step 1: Initiate YouTube Resumable Upload session
-        guard let initURL = URL(string: "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status") else {
+        guard let initURL = URL(string: "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status&notifySubscribers=true") else {
             throw NSError(domain: "YouTube", code: 1, userInfo: [NSLocalizedDescriptionKey: "URL upload không hợp lệ."])
         }
         let bodyObj: [String: Any] = [
@@ -2136,12 +2328,15 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 "title": metadata.title,
                 "description": metadata.description,
                 "tags": metadata.tags,
-                "categoryId": "24",
-                "defaultLanguage": "vi"
+                "categoryId": "1",
+                "defaultLanguage": "vi",
+                "defaultAudioLanguage": "vi"
             ],
             "status": [
                 "privacyStatus": privacyStatus,
-                "selfDeclaredMadeForKids": false
+                "selfDeclaredMadeForKids": false,
+                "embeddable": true,
+                "publicStatsViewable": true
             ]
         ]
         let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)

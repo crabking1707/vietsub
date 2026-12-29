@@ -5,10 +5,20 @@ import CoreImage
 import AuthenticationServices
 import CryptoKit
 
+struct TikTokAccount: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var displayName: String
+    var accessToken: String
+    var refreshToken: String
+    var expiresAt: Double
+    var isEnabled: Bool
+}
+
 @MainActor
 final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = TikTokManager()
 
+    @Published var accounts: [TikTokAccount] = []
     @Published var isSignedIn: Bool = false
     @Published var displayName: String = ""
     @Published var statusText: String = ""
@@ -19,18 +29,81 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
     static let redirectURI = "https://crabking1707.github.io/vietsub/tiktok-callback.html"
 
     private let defaults = UserDefaults.standard
+    private let kAccounts = "tt_accounts_v2"
     private let kAccessToken = "tt_access_token_v1"
     private let kRefreshToken = "tt_refresh_token_v1"
     private let kExpiresAt = "tt_expires_at_v1"
     private let kDisplayName = "tt_display_name_v1"
     private var authSession: ASWebAuthenticationSession?
 
+    var enabledAccounts: [TikTokAccount] {
+        accounts.filter(\.isEnabled)
+    }
+
     private override init() {
         super.init()
-        let rt = defaults.string(forKey: kRefreshToken) ?? ""
-        let at = defaults.string(forKey: kAccessToken) ?? ""
-        self.isSignedIn = !rt.isEmpty || !at.isEmpty
-        self.displayName = defaults.string(forKey: kDisplayName) ?? ""
+        loadAccounts()
+    }
+
+    private func loadAccounts() {
+        if let data = defaults.data(forKey: kAccounts),
+           let decoded = try? JSONDecoder().decode([TikTokAccount].self, from: data),
+           !decoded.isEmpty {
+            self.accounts = decoded
+        } else {
+            let rt = defaults.string(forKey: kRefreshToken) ?? ""
+            let at = defaults.string(forKey: kAccessToken) ?? ""
+            if !rt.isEmpty || !at.isEmpty {
+                let legacyName = defaults.string(forKey: kDisplayName) ?? ""
+                let migrated = TikTokAccount(
+                    id: "legacy_tt_primary",
+                    displayName: legacyName.isEmpty ? "Tài khoản TikTok chính" : legacyName,
+                    accessToken: at,
+                    refreshToken: rt,
+                    expiresAt: defaults.double(forKey: kExpiresAt),
+                    isEnabled: true
+                )
+                self.accounts = [migrated]
+                saveAccounts()
+            }
+        }
+        syncLegacyState()
+    }
+
+    private func saveAccounts() {
+        if let data = try? JSONEncoder().encode(accounts) {
+            defaults.set(data, forKey: kAccounts)
+        }
+        syncLegacyState()
+    }
+
+    private func syncLegacyState() {
+        isSignedIn = !accounts.isEmpty
+        let enabled = accounts.filter(\.isEnabled)
+        if !enabled.isEmpty {
+            displayName = enabled.map(\.displayName).joined(separator: ", ")
+        } else {
+            displayName = accounts.first?.displayName ?? ""
+        }
+    }
+
+    func setAccountEnabled(id: String, enabled: Bool) {
+        guard let idx = accounts.firstIndex(where: { $0.id == id }) else { return }
+        accounts[idx].isEnabled = enabled
+        saveAccounts()
+    }
+
+    func removeAccount(id: String) {
+        let removedName = accounts.first(where: { $0.id == id })?.displayName ?? "tài khoản"
+        accounts.removeAll { $0.id == id }
+        if accounts.isEmpty {
+            defaults.removeObject(forKey: kAccessToken)
+            defaults.removeObject(forKey: kRefreshToken)
+            defaults.removeObject(forKey: kExpiresAt)
+            defaults.removeObject(forKey: kDisplayName)
+        }
+        saveAccounts()
+        statusText = "Đã ngắt kết nối TikTok: \(removedName)."
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
@@ -42,16 +115,16 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
     }
 
     func signOut() {
+        accounts.removeAll()
+        defaults.removeObject(forKey: kAccounts)
         defaults.removeObject(forKey: kAccessToken)
         defaults.removeObject(forKey: kRefreshToken)
         defaults.removeObject(forKey: kExpiresAt)
         defaults.removeObject(forKey: kDisplayName)
-        isSignedIn = false
-        displayName = ""
-        statusText = "Đã ngắt kết nối TikTok."
+        syncLegacyState()
+        statusText = "Đã ngắt kết nối toàn bộ tài khoản TikTok."
     }
 
-    /// Official TikTok OAuth 2.0 PKCE Sign-In (user signs in with Google hieumc.17072009@gmail.com on TikTok's official page)
     func signIn(clientKey: String, clientSecret: String, accountEmail: String, redirectURI: String) {
         let cleanKey = clientKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -83,8 +156,9 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         guard let authURL = comps.url else { return }
 
         isBusy = true
-        let hintEmail = accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.defaultAccountEmail : accountEmail
-        statusText = "Đang mở đăng nhập TikTok (chọn đăng nhập Google \(hintEmail))..."
+        statusText = accounts.isEmpty
+            ? "Đang mở đăng nhập TikTok..."
+            : "Đang mở đăng nhập để thêm tài khoản TikTok mới..."
 
         let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: Self.callbackScheme) { [weak self] callbackURL, error in
             Task { @MainActor in
@@ -106,7 +180,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             }
         }
         session.presentationContextProvider = self
-        session.prefersEphemeralWebBrowserSession = false
+        session.prefersEphemeralWebBrowserSession = !accounts.isEmpty
         self.authSession = session
         session.start()
     }
@@ -141,43 +215,78 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                 return
             }
             let expiresIn = (json["expires_in"] as? Double) ?? 80000
-            defaults.set(access, forKey: kAccessToken)
-            defaults.set(Date().timeIntervalSince1970 + expiresIn - 120, forKey: kExpiresAt)
-            if let refresh = json["refresh_token"] as? String, !refresh.isEmpty {
-                defaults.set(refresh, forKey: kRefreshToken)
+            let expiresAt = Date().timeIntervalSince1970 + expiresIn - 120
+            let refresh = (json["refresh_token"] as? String) ?? ""
+            let openIDFromToken = (json["open_id"] as? String) ?? ""
+
+            let info = await fetchUserInfo(accessToken: access)
+            let accID = !info.openID.isEmpty ? info.openID : (!openIDFromToken.isEmpty ? openIDFromToken : UUID().uuidString)
+            let accName = info.name.isEmpty ? "TikTok #\(accounts.count + 1)" : info.name
+
+            if let existingIdx = accounts.firstIndex(where: { $0.id == accID || ($0.id == "legacy_tt_primary" && $0.displayName == accName) }) {
+                var updated = accounts[existingIdx]
+                updated.displayName = accName
+                updated.accessToken = access
+                if !refresh.isEmpty { updated.refreshToken = refresh }
+                updated.expiresAt = expiresAt
+                accounts[existingIdx] = updated
+                saveAccounts()
+                isBusy = false
+                statusText = "✅ Đã làm mới kết nối TikTok: \(accName)"
+            } else {
+                let newAcc = TikTokAccount(
+                    id: accID,
+                    displayName: accName,
+                    accessToken: access,
+                    refreshToken: refresh,
+                    expiresAt: expiresAt,
+                    isEnabled: true
+                )
+                accounts.append(newAcc)
+                saveAccounts()
+                isBusy = false
+                statusText = "✅ Đã thêm tài khoản TikTok: \(accName) (Tổng \(accounts.count) tài khoản)"
             }
-            isSignedIn = true
-            await fetchUserDisplayName(accessToken: access)
-            isBusy = false
-            statusText = displayName.isEmpty ? "✅ Đã kết nối TikTok!" : "✅ Đã kết nối TikTok: \(displayName)"
         } catch {
             isBusy = false
             statusText = "Lỗi mạng khi kết nối TikTok: \(error.localizedDescription)"
         }
     }
 
-    private func fetchUserDisplayName(accessToken: String) async {
-        guard let url = URL(string: "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name") else { return }
+    private func fetchUserInfo(accessToken: String) async -> (openID: String, name: String) {
+        guard let url = URL(string: "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name") else {
+            return ("", "")
+        }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         if let (data, _) = try? await URLSession.shared.data(for: req),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let dataObj = json["data"] as? [String: Any],
-           let user = dataObj["user"] as? [String: Any],
-           let name = user["display_name"] as? String, !name.isEmpty {
-            defaults.set(name, forKey: kDisplayName)
-            self.displayName = name
+           let user = dataObj["user"] as? [String: Any] {
+            let oid = user["open_id"] as? String ?? ""
+            let name = user["display_name"] as? String ?? ""
+            return (oid, name)
         }
+        return ("", "")
     }
 
-    func validAccessToken(clientKey: String, clientSecret: String) async throws -> String {
-        let now = Date().timeIntervalSince1970
-        let exp = defaults.double(forKey: kExpiresAt)
-        if let current = defaults.string(forKey: kAccessToken), !current.isEmpty, now < exp {
-            return current
+    func validAccessToken(for accountID: String? = nil, clientKey: String, clientSecret: String) async throws -> String {
+        let targetIdx: Int?
+        if let accountID {
+            targetIdx = accounts.firstIndex(where: { $0.id == accountID })
+        } else {
+            targetIdx = accounts.firstIndex(where: { $0.isEnabled }) ?? accounts.indices.first
         }
-        guard let refresh = defaults.string(forKey: kRefreshToken), !refresh.isEmpty else {
-            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa đăng nhập TikTok trong Cài đặt."])
+        guard let idx = targetIdx else {
+            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Chưa đăng nhập tài khoản TikTok nào trong Cài đặt."])
+        }
+        let acc = accounts[idx]
+        let now = Date().timeIntervalSince1970
+        if !acc.accessToken.isEmpty && now < acc.expiresAt {
+            return acc.accessToken
+        }
+        guard !acc.refreshToken.isEmpty else {
+            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên TikTok \(acc.displayName) hết hạn. Hãy đăng nhập lại."])
         }
         guard let url = URL(string: "https://open.tiktokapis.com/v2/oauth/token/") else {
             throw NSError(domain: "TikTok", code: 400, userInfo: [NSLocalizedDescriptionKey: "URL token TikTok lỗi."])
@@ -188,7 +297,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         var params: [String: String] = [
             "client_key": clientKey.trimmingCharacters(in: .whitespacesAndNewlines),
             "grant_type": "refresh_token",
-            "refresh_token": refresh
+            "refresh_token": acc.refreshToken
         ]
         let cleanSec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanSec.isEmpty { params["client_secret"] = cleanSec }
@@ -198,13 +307,16 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let newAccess = json["access_token"] as? String else {
-            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên đăng nhập TikTok hết hạn. Hãy đăng nhập lại trong Cài đặt."])
+            throw NSError(domain: "TikTok", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên TikTok \(acc.displayName) hết hạn. Hãy đăng nhập lại trong Cài đặt."])
         }
         let expiresIn = (json["expires_in"] as? Double) ?? 80000
-        defaults.set(newAccess, forKey: kAccessToken)
-        defaults.set(Date().timeIntervalSince1970 + expiresIn - 120, forKey: kExpiresAt)
-        if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
-            defaults.set(newRefresh, forKey: kRefreshToken)
+        if let curIdx = accounts.firstIndex(where: { $0.id == acc.id }) {
+            accounts[curIdx].accessToken = newAccess
+            accounts[curIdx].expiresAt = Date().timeIntervalSince1970 + expiresIn - 120
+            if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
+                accounts[curIdx].refreshToken = newRefresh
+            }
+            saveAccounts()
         }
         return newAccess
     }
@@ -669,15 +781,47 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
     }
 
     // MARK: - Direct Auto-Publish via TikTok Content Posting API v2
-    func uploadAndPublishPublic(
+    func uploadAndPublishToEnabledAccounts(
         videoURL: URL,
         sharedTitle: String,
         privacyLevel: String,
         clientKey: String,
         clientSecret: String,
         onStatus: ((String) -> Void)? = nil
+    ) async -> [(accountName: String, mode: String?, error: String?)] {
+        let targets = enabledAccounts
+        guard !targets.isEmpty else { return [] }
+        var results: [(accountName: String, mode: String?, error: String?)] = []
+        for (idx, acc) in targets.enumerated() {
+            onStatus?("Đang đăng TikTok (\(idx + 1)/\(targets.count)): \(acc.displayName)...")
+            do {
+                let mode = try await uploadAndPublishPublic(
+                    videoURL: videoURL,
+                    sharedTitle: sharedTitle,
+                    privacyLevel: privacyLevel,
+                    clientKey: clientKey,
+                    clientSecret: clientSecret,
+                    accountID: acc.id,
+                    onStatus: onStatus
+                )
+                results.append((accountName: acc.displayName, mode: mode, error: nil))
+            } catch {
+                results.append((accountName: acc.displayName, mode: nil, error: error.localizedDescription))
+            }
+        }
+        return results
+    }
+
+    func uploadAndPublishPublic(
+        videoURL: URL,
+        sharedTitle: String,
+        privacyLevel: String,
+        clientKey: String,
+        clientSecret: String,
+        accountID: String? = nil,
+        onStatus: ((String) -> Void)? = nil
     ) async throws -> String {
-        let token = try await validAccessToken(clientKey: clientKey, clientSecret: clientSecret)
+        let token = try await validAccessToken(for: accountID, clientKey: clientKey, clientSecret: clientSecret)
         let attrs = try FileManager.default.attributesOfItem(atPath: videoURL.path)
         let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         guard fileSize > 1024 else {

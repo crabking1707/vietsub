@@ -22,6 +22,7 @@ struct SubtitleSegment: Identifiable, Codable, Sendable {
 enum LibraryFolder: String, CaseIterable, Identifiable {
     case completed = "Video Đã Xong"
     case tiktok = "TikTok"
+    case facebook = "Facebook"
     case downloaded = "Đã Tải"
     case subtitles = "Phụ Đề SRT"
 
@@ -31,6 +32,7 @@ enum LibraryFolder: String, CaseIterable, Identifiable {
         switch self {
         case .completed: return "film.stack.fill"
         case .tiktok: return "music.note.tv.fill"
+        case .facebook: return "globe"
         case .downloaded: return "arrow.down.circle.fill"
         case .subtitles: return "captions.bubble.fill"
         }
@@ -85,6 +87,7 @@ enum ProcessingStage: String, Sendable {
     case merging = "Đang ghép video hoàn chỉnh..."
     case publishingYouTube = "Đang tạo Thumbnail & đăng YouTube..."
     case publishingTikTok = "Đang cắt ghép Outro & đăng TikTok..."
+    case publishingFacebook = "Đang cắt ghép Outro 5s & đăng Facebook..."
     case completed = "Hoàn tất!"
     case failed = "Có lỗi xảy ra"
     case cancelled = "Đã dừng"
@@ -284,6 +287,10 @@ final class AppSettings: ObservableObject {
     @AppStorage("tiktokClientSecret") var tiktokClientSecret: String = ""
     @AppStorage("tiktokRedirectURI") var tiktokRedirectURI: String = "https://crabking1707.github.io/vietsub/tiktok-callback.html"
     @AppStorage("tiktokPrivacyLevel") var tiktokPrivacyLevel: String = "PUBLIC_TO_EVERYONE"
+    @AppStorage("autoUploadFacebook_v1") var autoUploadFacebook: Bool = false
+    @AppStorage("facebookPageID_v1") var facebookPageID: String = ""
+    @AppStorage("facebookPageAccessToken_v1") var facebookPageAccessToken: String = ""
+    @AppStorage("facebookPageName_v1") var facebookPageName: String = ""
 
     // Custom Background Music Playlist (ordered + auto-loop across full video)
     @AppStorage("enableCustomMusic") var enableCustomMusic: Bool = false
