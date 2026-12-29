@@ -452,6 +452,17 @@ struct StudioView: View {
                                 .foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                            if engine.stage == .rendering {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sun.max.fill")
+                                        .foregroundColor(.yellow)
+                                    Text("Giữ app mở khi đang xuất để iOS không ngắt GPU")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundColor(.yellow.opacity(0.95))
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
                             Button {
                                 engine.cancel()
                             } label: {

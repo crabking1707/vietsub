@@ -9,11 +9,31 @@ import UIKit
 private final class AtomicCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var onCancelHandler: (@Sendable () -> Void)?
+
+    func setCancelHandler(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let already = cancelled
+        if !already {
+            onCancelHandler = handler
+        }
+        lock.unlock()
+        if already {
+            handler()
+        }
+    }
 
     func cancel() {
         lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
         cancelled = true
+        let handler = onCancelHandler
+        onCancelHandler = nil
         lock.unlock()
+        handler?()
     }
 
     var isCancelled: Bool {
@@ -59,7 +79,42 @@ final class VideoProcessingEngine: ObservableObject {
     @Published var isRetryingTikTokUpload: Bool = false
 
     private var currentTask: Task<Void, Never>?
+    private var activeRenderTask: Task<(mappedSegments: [SubtitleSegment], outputDuration: Double), Error>?
+    private var isInBackground: Bool = false
+    private var backgroundResumeContinuation: CheckedContinuation<Void, Never>?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+
+    func handleAppDidEnterBackground() {
+        isInBackground = true
+        if isProcessing && stage == .rendering {
+            statusDetail = "⏸ Tạm dừng do chuyển xuống nền (giữ nguyên các đoạn đã xong). Hãy mở lại app để xuất tiếp..."
+            activeRenderTask?.cancel()
+            activeRenderTask = nil
+        }
+    }
+
+    func handleAppDidBecomeActive() {
+        isInBackground = false
+        if let cont = backgroundResumeContinuation {
+            backgroundResumeContinuation = nil
+            cont.resume()
+        }
+    }
+
+    private func waitUntilForegroundIfNeeded() async throws {
+        while isInBackground {
+            try Task.checkCancellation()
+            statusDetail = "⏸ Đang chờ mở lại app để xuất tiếp đoạn hiện tại (giữ nguyên các đoạn đã xong)..."
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if !self.isInBackground || Task.isCancelled {
+                    cont.resume()
+                } else {
+                    self.backgroundResumeContinuation = cont
+                }
+            }
+            try Task.checkCancellation()
+        }
+    }
 
     private func beginBackgroundGuard() {
         endBackgroundGuard()
@@ -121,8 +176,14 @@ final class VideoProcessingEngine: ObservableObject {
     }
 
     func cancel() {
+        activeRenderTask?.cancel()
+        activeRenderTask = nil
         currentTask?.cancel()
         currentTask = nil
+        if let cont = backgroundResumeContinuation {
+            backgroundResumeContinuation = nil
+            cont.resume()
+        }
         isProcessing = false
         UIApplication.shared.isIdleTimerDisabled = false
         endBackgroundGuard()
@@ -456,72 +517,129 @@ final class VideoProcessingEngine: ObservableObject {
                         try Task.checkCancellation()
 
                         stage = .rendering
-                        statusDetail = turboRenderMode
-                            ? "⚡ Đang xuất siêu tốc Metal H.264 720p 24fps (\(translated.count) câu)..."
-                            : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
                         let chunkOutURL = jobTempDir.appendingPathComponent("rendered_\(chunkIdx).mp4")
-                        let renderAsset = AVURLAsset(url: videoURL)
-                        let renderResult: (mappedSegments: [SubtitleSegment], outputDuration: Double)
-                        do {
-                            renderResult = try await renderChunkTurbo(
-                                sourceAsset: renderAsset,
-                                chunkStart: chunkStart,
-                                chunkDuration: chunkDur,
-                                segments: translated,
-                                chunkDir: chunkDir,
-                                outputURL: chunkOutURL,
-                                watermarkText: showWatermark ? watermarkText : "",
-                                watermarkXRatio: watermarkXRatio,
-                                watermarkYRatio: watermarkYRatio,
-                                bgmVolume: bgmVolume,
-                                blurTopRatio: blurTopRatio,
-                                blurHeightRatio: blurHeightRatio,
-                                useFullHD: useFullHD,
-                                slowDownVideoToMatchVoice: false,
-                                uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
-                                customMusicURLs: customMusicURLs,
-                                customMusicVolume: customMusicVolume,
-                                musicGlobalOffset: globalOutputCursor,
-                                turboFastRender: turboRenderMode
-                            ) { frac in
-                                Task { @MainActor in
-                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
-                                }
-                            }
-                        } catch {
-                            let nsErr = error as NSError
-                            // Automatic safe retry if a VFR MP4 triggers AVErrorInvalidVideoComposition (-11841)
-                            if slowDownVideo && (nsErr.code == -11841 || nsErr.domain == AVFoundationErrorDomain) {
-                                let fallbackAsset = AVURLAsset(url: videoURL)
-                                renderResult = try await renderChunkTurbo(
-                                    sourceAsset: fallbackAsset,
-                                    chunkStart: chunkStart,
-                                    chunkDuration: chunkDur,
-                                    segments: translated,
-                                    chunkDir: chunkDir,
-                                    outputURL: chunkOutURL,
-                                    watermarkText: showWatermark ? watermarkText : "",
-                                    watermarkXRatio: watermarkXRatio,
-                                    watermarkYRatio: watermarkYRatio,
-                                    bgmVolume: bgmVolume,
-                                    blurTopRatio: blurTopRatio,
-                                    blurHeightRatio: blurHeightRatio,
-                                    useFullHD: useFullHD,
-                                    slowDownVideoToMatchVoice: false,
-                                    uniformSlowSpeed: 0.78,
-                                    customMusicURLs: customMusicURLs,
-                                    customMusicVolume: customMusicVolume,
-                                    musicGlobalOffset: globalOutputCursor,
-                                    turboFastRender: turboRenderMode
-                                ) { frac in
-                                    Task { @MainActor in
-                                        self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                        var renderResultOpt: (mappedSegments: [SubtitleSegment], outputDuration: Double)? = nil
+                        var bgRetries = 0
+                        while renderResultOpt == nil {
+                            try await waitUntilForegroundIfNeeded()
+                            try Task.checkCancellation()
+                            statusDetail = turboRenderMode
+                                ? "⚡ Đang chuẩn bị xuất Metal H.264 720p 24fps (\(translated.count) câu)..."
+                                : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
+
+                            let subTask = Task<(mappedSegments: [SubtitleSegment], outputDuration: Double), Error> {
+                                let renderAsset = AVURLAsset(url: videoURL)
+                                do {
+                                    return try await self.renderChunkTurbo(
+                                        sourceAsset: renderAsset,
+                                        chunkStart: chunkStart,
+                                        chunkDuration: chunkDur,
+                                        segments: translated,
+                                        chunkDir: chunkDir,
+                                        outputURL: chunkOutURL,
+                                        watermarkText: showWatermark ? watermarkText : "",
+                                        watermarkXRatio: watermarkXRatio,
+                                        watermarkYRatio: watermarkYRatio,
+                                        bgmVolume: bgmVolume,
+                                        blurTopRatio: blurTopRatio,
+                                        blurHeightRatio: blurHeightRatio,
+                                        useFullHD: useFullHD,
+                                        slowDownVideoToMatchVoice: false,
+                                        uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
+                                        customMusicURLs: customMusicURLs,
+                                        customMusicVolume: customMusicVolume,
+                                        musicGlobalOffset: globalOutputCursor,
+                                        turboFastRender: turboRenderMode
+                                    ) { frac in
+                                        Task { @MainActor in
+                                            self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                        }
+                                    }
+                                } catch {
+                                    if Task.isCancelled { throw CancellationError() }
+                                    let nsErr = error as NSError
+                                    // Nếu chế độ Turbo thất bại/kẹt cả 2 cách -> thử lại 1 lần với turboFastRender: false hoặc tốc độ an toàn
+                                    if turboRenderMode {
+                                        let safeAsset = AVURLAsset(url: videoURL)
+                                        return try await self.renderChunkTurbo(
+                                            sourceAsset: safeAsset,
+                                            chunkStart: chunkStart,
+                                            chunkDuration: chunkDur,
+                                            segments: translated,
+                                            chunkDir: chunkDir,
+                                            outputURL: chunkOutURL,
+                                            watermarkText: showWatermark ? watermarkText : "",
+                                            watermarkXRatio: watermarkXRatio,
+                                            watermarkYRatio: watermarkYRatio,
+                                            bgmVolume: bgmVolume,
+                                            blurTopRatio: blurTopRatio,
+                                            blurHeightRatio: blurHeightRatio,
+                                            useFullHD: useFullHD,
+                                            slowDownVideoToMatchVoice: false,
+                                            uniformSlowSpeed: (slowDownVideo && nsErr.code == -11841) ? 0.78 : (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
+                                            customMusicURLs: customMusicURLs,
+                                            customMusicVolume: customMusicVolume,
+                                            musicGlobalOffset: globalOutputCursor,
+                                            turboFastRender: false
+                                        ) { frac in
+                                            Task { @MainActor in
+                                                self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                            }
+                                        }
+                                    } else if slowDownVideo && (nsErr.code == -11841 || nsErr.domain == AVFoundationErrorDomain) {
+                                        let fallbackAsset = AVURLAsset(url: videoURL)
+                                        return try await self.renderChunkTurbo(
+                                            sourceAsset: fallbackAsset,
+                                            chunkStart: chunkStart,
+                                            chunkDuration: chunkDur,
+                                            segments: translated,
+                                            chunkDir: chunkDir,
+                                            outputURL: chunkOutURL,
+                                            watermarkText: showWatermark ? watermarkText : "",
+                                            watermarkXRatio: watermarkXRatio,
+                                            watermarkYRatio: watermarkYRatio,
+                                            bgmVolume: bgmVolume,
+                                            blurTopRatio: blurTopRatio,
+                                            blurHeightRatio: blurHeightRatio,
+                                            useFullHD: useFullHD,
+                                            slowDownVideoToMatchVoice: false,
+                                            uniformSlowSpeed: 0.78,
+                                            customMusicURLs: customMusicURLs,
+                                            customMusicVolume: customMusicVolume,
+                                            musicGlobalOffset: globalOutputCursor,
+                                            turboFastRender: false
+                                        ) { frac in
+                                            Task { @MainActor in
+                                                self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                            }
+                                        }
+                                    } else {
+                                        throw error
                                     }
                                 }
-                            } else {
+                            }
+                            self.activeRenderTask = subTask
+                            do {
+                                let res = try await subTask.value
+                                self.activeRenderTask = nil
+                                renderResultOpt = res
+                            } catch is CancellationError {
+                                self.activeRenderTask = nil
+                                try Task.checkCancellation() // Nếu user bấm Dừng -> ném luôn CancellationError!
+                                // Nếu chỉ bị hủy do xuống nền -> chờ mở lại app rồi xuất lại đúng đoạn này
+                                bgRetries += 1
+                                if bgRetries > 8 { throw CancellationError() }
+                                continue
+                            } catch {
+                                self.activeRenderTask = nil
+                                if self.isInBackground && !Task.isCancelled {
+                                    bgRetries += 1
+                                    if bgRetries <= 8 { continue }
+                                }
                                 throw error
                             }
                         }
+                        guard let renderResult = renderResultOpt else { throw CancellationError() }
 
                         for seg in renderResult.mappedSegments {
                             allGlobalSegments.append(SubtitleSegment(
@@ -1206,51 +1324,6 @@ final class VideoProcessingEngine: ObservableObject {
         } onCancel: {
             cancelFlag.cancel()
         }
-    }
-
-    /// Chế độ xuất ổn định dùng AVAssetExportSession gốc của Apple (tự động kích hoạt nếu Metal writer bị treo/lỗi)
-    private static func exportWithAppleSessionFallback(
-        composition: AVComposition,
-        videoComposition: AVVideoComposition,
-        audioMix: AVAudioMix,
-        useFullHD: Bool,
-        outputURL: URL,
-        onProgress: @escaping @Sendable (Double) -> Void
-    ) async throws {
-        let preset = useFullHD ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: preset)
-                ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw NSError(domain: "CuaVietsub", code: 29, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất dự phòng."])
-        }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
-        exporter.videoComposition = videoComposition
-        exporter.audioMix = audioMix
-        exporter.shouldOptimizeForNetworkUse = false
-
-        let progTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        progTimer.schedule(deadline: .now() + 0.3, repeating: 0.35)
-        progTimer.setEventHandler {
-            onProgress(min(0.99, max(0.0, Double(exporter.progress))))
-        }
-        progTimer.resume()
-        defer { progTimer.cancel() }
-
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                exporter.exportAsynchronously {
-                    cont.resume()
-                }
-            }
-        } onCancel: {
-            exporter.cancelExport()
-        }
-
-        if Task.isCancelled { throw CancellationError() }
-        guard exporter.status == .completed else {
-            throw exporter.error ?? NSError(domain: "CuaVietsub", code: 30, userInfo: [NSLocalizedDescriptionKey: "Lỗi xuất video ở chế độ dự phòng."])
-        }
-        onProgress(1.0)
     }
 
     nonisolated private static func exifOrientation(for t: CGAffineTransform) -> Int32 {
@@ -3521,7 +3594,7 @@ final class VideoProcessingEngine: ObservableObject {
         customMusicVolume: Float = 0.0,
         musicGlobalOffset: Double = 0.0,
         turboFastRender: Bool = true,
-        onProgress: @escaping (Double) -> Void
+        onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> (mappedSegments: [SubtitleSegment], outputDuration: Double) {
         let composition = AVMutableComposition()
         guard let srcVideoTrack = try await sourceAsset.loadTracks(withMediaType: .video).first,
@@ -3739,15 +3812,26 @@ final class VideoProcessingEngine: ObservableObject {
                 }
                 : segments
             if let dt = dubTrack, !effectiveSegments.isEmpty {
-                // TRUE PARALLEL 8-WORKER AUDIO SYNC -> 1 SINGLE 24kHz MONO PCM WAV (dub_master.wav):
-                // Thay thế hoàn toàn vòng lặp tuần tự 464 file + 464 file handle trong AVAssetReaderAudioMixOutput!
+                let tDubStart = Date()
+                let totalClips = effectiveSegments.count
+                await MainActor.run {
+                    self.statusDetail = "🔊 Đang trộn giọng lồng tiếng (0/\(totalClips) câu)..."
+                }
+                print("[CuaVietsub][Render] Start buildMasterDubWAV (\(totalClips) clips)")
                 let masterDubURL = chunkDir.appendingPathComponent("dub_master.wav")
                 let builtMaster = await Self.buildMasterDubWAV(
                     segments: effectiveSegments,
                     chunkDir: chunkDir,
                     totalDuration: scaledChunkDur,
-                    outputURL: masterDubURL
+                    outputURL: masterDubURL,
+                    onClipProgress: { done, total in
+                        Task { @MainActor in
+                            self.statusDetail = "🔊 Đang trộn giọng lồng tiếng (\(done)/\(total) câu)..."
+                        }
+                    }
                 )
+                try Task.checkCancellation()
+                print(String(format: "[CuaVietsub][Render] Done buildMasterDubWAV in %.2fs (ok=%@)", Date().timeIntervalSince(tDubStart), builtMaster ? "true" : "false"))
                 if builtMaster {
                     let dubAsset = AVURLAsset(url: masterDubURL)
                     if let dubFileTrack = try? await dubAsset.loadTracks(withMediaType: .audio).first,
@@ -3778,6 +3862,9 @@ final class VideoProcessingEngine: ObservableObject {
         // Custom Background Music Playlist: pre-decode looping playlist slice to clean 44.1kHz Stereo PCM WAV
         // so AVAssetReaderAudioMixOutput ALWAYS mixes it audibly with zero M4A/AAC silent-track bugs!
         if !customMusicURLs.isEmpty && customMusicVolume > 0.005 && finalChunkDuration > 0.1 {
+            let tMusStart = Date()
+            await MainActor.run { self.statusDetail = "🎵 Đang trộn nhạc nền..." }
+            print("[CuaVietsub][Render] Start renderLoopingMusicWAV")
             let musicWavURL = chunkDir.appendingPathComponent("custom_bgm_mix.wav")
             let decodedOK = await Self.renderLoopingMusicWAV(
                 urls: customMusicURLs,
@@ -3785,6 +3872,8 @@ final class VideoProcessingEngine: ObservableObject {
                 targetDuration: finalChunkDuration,
                 outputURL: musicWavURL
             )
+            try Task.checkCancellation()
+            print(String(format: "[CuaVietsub][Render] Done renderLoopingMusicWAV in %.2fs (ok=%@)", Date().timeIntervalSince(tMusStart), decodedOK ? "true" : "false"))
             if decodedOK {
                 let wavAsset = AVURLAsset(url: musicWavURL)
                 if let wavTrack = try? await wavAsset.loadTracks(withMediaType: .audio).first,
@@ -3828,7 +3917,7 @@ final class VideoProcessingEngine: ObservableObject {
             alpha: turboFastRender ? 0.93 : 0.28
         ).cropped(to: stripRect)
         let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText, xRatio: watermarkXRatio, yRatio: watermarkYRatio)
-        let renderCIContext: CIContext = {
+        func makeFreshCIContext() -> CIContext {
             let opts: [CIContextOption: Any] = [
                 .cacheIntermediates: false,
                 .useSoftwareRenderer: false,
@@ -3838,32 +3927,30 @@ final class VideoProcessingEngine: ObservableObject {
                 return CIContext(mtlDevice: mtlDev, options: opts)
             }
             return CIContext(options: opts)
-        }()
+        }
 
-        // Pre-rasterize tĩnh 1 lần duy nhất thành CGImage (0 graph evaluation mỗi frame!)
+        let tOverlayStart = Date()
+        await MainActor.run { self.statusDetail = "🎨 Đang tạo lớp phủ phụ đề & logo..." }
+        print("[CuaVietsub][Render] Start createCGImage static overlay")
+        let initCIContext = makeFreshCIContext()
         let prebakedStaticOverlayCI: CIImage = {
             let combined = watermarkCI?.composited(over: pillTintCI) ?? pillTintCI
-            if let bakedCG = renderCIContext.createCGImage(combined, from: targetRect) {
+            if let bakedCG = initCIContext.createCGImage(combined, from: targetRect) {
                 return CIImage(cgImage: bakedCG)
             }
             return combined
         }()
+        initCIContext.clearCaches()
+        print(String(format: "[CuaVietsub][Render] Done createCGImage overlay in %.2fs", Date().timeIntervalSince(tOverlayStart)))
 
         let starts = mappedSegments.map(\.start)
         let ends = mappedSegments.map(\.end)
         let texts = mappedSegments.map { $0.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let subCache = LazySubtitleFrameCache()
         let srcBitrate = Double((try? await srcVideoTrack.load(.estimatedDataRate)) ?? 0)
 
-        var lastExportError: Error?
-
-        for attempt in 1...2 {
-            try Task.checkCancellation()
-            if FileManager.default.fileExists(atPath: outputURL.path) {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
-
-            let videoComp = AVMutableVideoComposition(asset: composition) { request in
+        func makeFreshVideoComp(context: CIContext) -> AVMutableVideoComposition {
+            let subCache = LazySubtitleFrameCache()
+            let vc = AVMutableVideoComposition(asset: composition) { request in
                 autoreleasepool {
                     var fullImg = request.sourceImage
                     if preScale < 0.999 {
@@ -3877,7 +3964,6 @@ final class VideoProcessingEngine: ObservableObject {
                     var output: CIImage
 
                     if turboFastRender {
-                        // ULTRA-TURBO: Single pre-baked static overlay (frosted pill + watermark in 1 Metal pass!)
                         output = prebakedStaticOverlayCI.composited(over: fullImg)
                     } else if let mask = pillMaskCI {
                         let stripSrc = fullImg.cropped(to: stripRect).clampedToExtent()
@@ -3911,12 +3997,39 @@ final class VideoProcessingEngine: ObservableObject {
                         output = subImg.composited(over: output)
                     }
 
-                    request.finish(with: output.cropped(to: targetRect), context: renderCIContext)
+                    request.finish(with: output.cropped(to: targetRect), context: context)
                 }
             }
-            videoComp.renderSize = renderSize
-            // Turbo mode dùng chuẩn 24fps của anime (giảm 25% số frame phải render & encode, mượt như gốc!)
-            videoComp.frameDuration = CMTime(value: 1, timescale: turboFastRender ? 24 : 30)
+            vc.renderSize = renderSize
+            vc.frameDuration = CMTime(value: 1, timescale: turboFastRender ? 24 : 30)
+            return vc
+        }
+
+        func promoteTempOutput(_ tempURL: URL) throws {
+            if FileManager.default.fileExists(atPath: outputURL.path) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+            try FileManager.default.moveItem(at: tempURL, to: outputURL)
+        }
+
+        var lastExportError: Error?
+
+        for attempt in 1...2 {
+            try Task.checkCancellation()
+            let attemptCI = makeFreshCIContext()
+            let videoComp = makeFreshVideoComp(context: attemptCI)
+            let tryURL = chunkDir.appendingPathComponent("export_try\(attempt)_\(UUID().uuidString.prefix(6)).mp4")
+            if FileManager.default.fileExists(atPath: tryURL.path) {
+                try? FileManager.default.removeItem(at: tryURL)
+            }
+
+            let tExpStart = Date()
+            await MainActor.run {
+                self.statusDetail = turboFastRender
+                    ? "⚡ Đang xuất Metal H.264 720p 24fps (lần \(attempt), \(mappedSegments.count) câu)..."
+                    : "⚡ Đang xuất GPU ổn định (lần \(attempt), \(mappedSegments.count) câu)..."
+            }
+            print("[CuaVietsub][Render] Start exportWithHardwareHEVC attempt=\(attempt)")
 
             do {
                 try await Self.exportWithHardwareHEVC(
@@ -3928,35 +4041,61 @@ final class VideoProcessingEngine: ObservableObject {
                     sourceBitrate: srcBitrate,
                     useFullHD: useFullHD,
                     turboFastH264: turboFastRender,
-                    outputURL: outputURL,
+                    outputURL: tryURL,
+                    onFirstFrame: {
+                        print(String(format: "[CuaVietsub][Render] First video frame written in %.2fs", Date().timeIntervalSince(tExpStart)))
+                        Task { @MainActor in
+                            self.statusDetail = "⚡ Đang ghi khung hình GPU (\(mappedSegments.count) câu)..."
+                        }
+                    },
                     onProgress: onProgress
                 )
-                renderCIContext.clearCaches()
+                attemptCI.clearCaches()
+                try promoteTempOutput(tryURL)
+                print(String(format: "[CuaVietsub][Render] Done exportWithHardwareHEVC in %.2fs", Date().timeIntervalSince(tExpStart)))
                 lastExportError = nil
                 break
             } catch {
-                renderCIContext.clearCaches()
+                attemptCI.clearCaches()
+                try? FileManager.default.removeItem(at: tryURL)
+                if Task.isCancelled { throw CancellationError() }
                 lastExportError = error
+                print("[CuaVietsub][Render] exportWithHardwareHEVC attempt=\(attempt) failed: \(error.localizedDescription)")
+
                 if attempt == 1 {
-                    try? await Task.sleep(nanoseconds: 800_000_000)
-                    // Fallback trực tiếp sang AVAssetExportSession gốc của Apple nếu Metal writer bị kẹt/lỗi
-                    if FileManager.default.fileExists(atPath: outputURL.path) {
-                        try? FileManager.default.removeItem(at: outputURL)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    try Task.checkCancellation()
+                    let fbCI = makeFreshCIContext()
+                    let fbComp = makeFreshVideoComp(context: fbCI)
+                    let fbURL = chunkDir.appendingPathComponent("export_applefb_\(UUID().uuidString.prefix(6)).mp4")
+                    if FileManager.default.fileExists(atPath: fbURL.path) {
+                        try? FileManager.default.removeItem(at: fbURL)
                     }
+                    let tFbStart = Date()
+                    await MainActor.run {
+                        self.statusDetail = "🔄 Đang xuất dự phòng Apple AVAssetExportSession..."
+                    }
+                    print("[CuaVietsub][Render] Start exportWithAppleSessionFallback")
                     do {
                         try await Self.exportWithAppleSessionFallback(
                             composition: composition,
-                            videoComposition: videoComp,
+                            videoComposition: fbComp,
                             audioMix: audioMix,
                             useFullHD: useFullHD,
-                            outputURL: outputURL,
+                            outputURL: fbURL,
                             onProgress: onProgress
                         )
-                        renderCIContext.clearCaches()
+                        fbCI.clearCaches()
+                        try promoteTempOutput(fbURL)
+                        print(String(format: "[CuaVietsub][Render] Done exportWithAppleSessionFallback in %.2fs", Date().timeIntervalSince(tFbStart)))
                         lastExportError = nil
                         break
                     } catch {
+                        fbCI.clearCaches()
+                        try? FileManager.default.removeItem(at: fbURL)
+                        if Task.isCancelled { throw CancellationError() }
                         lastExportError = error
+                        print("[CuaVietsub][Render] exportWithAppleSessionFallback failed: \(error.localizedDescription)")
                     }
                 }
             }
@@ -4097,7 +4236,8 @@ final class VideoProcessingEngine: ObservableObject {
         useFullHD: Bool,
         turboFastH264: Bool = true,
         outputURL: URL,
-        onProgress: @escaping (Double) -> Void
+        onFirstFrame: (@Sendable () -> Void)? = nil,
+        onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let maxHeight: CGFloat = useFullHD ? 1080 : 720
         let scale = renderSize.height > maxHeight ? (maxHeight / renderSize.height) : 1.0
@@ -4254,11 +4394,14 @@ final class VideoProcessingEngine: ObservableObject {
                 let audioQueue = DispatchQueue(label: "com.cuavietsub.hevc.audio", qos: .userInitiated)
                 let stateLock = NSLock()
                 var resumed = false
-                var lastActivity = Date()
+                var lastVideoActivity = Date()
+                var videoFinished = false
+                var audioFinished = false
+                var reportedFirstFrame = false
 
-                func markActivity() {
+                func markVideoActivity() {
                     stateLock.lock()
-                    lastActivity = Date()
+                    lastVideoActivity = Date()
                     stateLock.unlock()
                 }
 
@@ -4276,32 +4419,51 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
 
-                // Watchdog 45 giây: nếu bộ mã hóa phần cứng bị treo (không ghi thêm frame nào) -> tự hủy & chuyển sang AVAssetExportSession!
+                func cleanupAsync() {
+                    DispatchQueue.global(qos: .utility).async {
+                        videoReader.cancelReading()
+                        audioReader?.cancelReading()
+                        writer.cancelWriting()
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
+                }
+
+                // Watchdog 45s CHỈ theo dõi tiến độ khung hình VIDEO (audio không thể che việc video bị treo)
                 let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                 watchdog.schedule(deadline: .now() + 10, repeating: 5)
                 watchdog.setEventHandler {
                     stateLock.lock()
-                    let idle = Date().timeIntervalSince(lastActivity)
+                    let idle = Date().timeIntervalSince(lastVideoActivity)
                     let alreadyDone = resumed
+                    let vDone = videoFinished
                     stateLock.unlock()
-                    if alreadyDone {
+                    if alreadyDone || vDone {
                         watchdog.cancel()
                         return
                     }
                     if idle >= 45.0 {
                         watchdog.cancel()
                         stallFlag.cancel()
-                        videoReader.cancelReading()
-                        audioReader?.cancelReading()
-                        writer.cancelWriting()
-                        try? FileManager.default.removeItem(at: outputURL)
-                        resumeOnce(.failure(NSError(domain: "CuaVietsub", code: 28, userInfo: [NSLocalizedDescriptionKey: "GPU tạm treo quá 45s — tự chuyển sang chế độ xuất ổn định."])))
+                        let stallErr = NSError(
+                            domain: "CuaVietsub",
+                            code: 28,
+                            userInfo: [NSLocalizedDescriptionKey: "Bước xuất Metal H.264 đứng quá 45s không ghi thêm frame — tự chuyển dự phòng."]
+                        )
+                        // Resume TRƯỚC để không bao giờ bị chặn bởi cancelReading()/cancelWriting()
+                        resumeOnce(.failure(stallErr))
+                        cleanupAsync()
                     }
                 }
                 watchdog.resume()
 
+                // Khi người dùng bấm "Dừng xử lý" hoặc app xuống nền -> resume NGAY lập tức, dọn ở nền!
+                cancelFlag.setCancelHandler {
+                    watchdog.cancel()
+                    resumeOnce(.failure(CancellationError()))
+                    cleanupAsync()
+                }
+
                 var lastProgReport = Date.distantPast
-                var videoFinished = false
 
                 group.enter()
                 videoIn.requestMediaDataWhenReady(on: videoQueue) {
@@ -4309,15 +4471,17 @@ final class VideoProcessingEngine: ObservableObject {
                         var shouldStop = false
                         autoreleasepool {
                             if cancelFlag.isCancelled || stallFlag.isCancelled || videoReader.status != .reading || writer.status != .writing {
-                                if cancelFlag.isCancelled || stallFlag.isCancelled { videoReader.cancelReading() }
                                 shouldStop = true
                                 return
                             }
                             if let sample = videoOut.copyNextSampleBuffer() {
-                                markActivity()
+                                markVideoActivity()
+                                if !reportedFirstFrame {
+                                    reportedFirstFrame = true
+                                    onFirstFrame?()
+                                }
                                 let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
                                 if !videoIn.append(sample) {
-                                    videoReader.cancelReading()
                                     shouldStop = true
                                     return
                                 }
@@ -4331,8 +4495,11 @@ final class VideoProcessingEngine: ObservableObject {
                             }
                         }
                         if shouldStop {
-                            if !videoFinished {
-                                videoFinished = true
+                            stateLock.lock()
+                            let needFinish = !videoFinished
+                            videoFinished = true
+                            stateLock.unlock()
+                            if needFinish {
                                 videoIn.markAsFinished()
                                 group.leave()
                             }
@@ -4342,21 +4509,17 @@ final class VideoProcessingEngine: ObservableObject {
                 }
 
                 if let aReader = audioReader, let aOut = audioOut, let aIn = audioIn {
-                    var audioFinished = false
                     group.enter()
                     aIn.requestMediaDataWhenReady(on: audioQueue) {
                         while aIn.isReadyForMoreMediaData {
                             var shouldStop = false
                             autoreleasepool {
                                 if cancelFlag.isCancelled || stallFlag.isCancelled || aReader.status != .reading || writer.status != .writing {
-                                    if cancelFlag.isCancelled || stallFlag.isCancelled { aReader.cancelReading() }
                                     shouldStop = true
                                     return
                                 }
                                 if let sample = aOut.copyNextSampleBuffer() {
-                                    markActivity()
                                     if !aIn.append(sample) {
-                                        aReader.cancelReading()
                                         shouldStop = true
                                         return
                                     }
@@ -4365,8 +4528,11 @@ final class VideoProcessingEngine: ObservableObject {
                                 }
                             }
                             if shouldStop {
-                                if !audioFinished {
-                                    audioFinished = true
+                                stateLock.lock()
+                                let needFinish = !audioFinished
+                                audioFinished = true
+                                stateLock.unlock()
+                                if needFinish {
                                     aIn.markAsFinished()
                                     group.leave()
                                 }
@@ -4382,15 +4548,14 @@ final class VideoProcessingEngine: ObservableObject {
                         return
                     }
                     if cancelFlag.isCancelled {
-                        writer.cancelWriting()
-                        try? FileManager.default.removeItem(at: outputURL)
                         resumeOnce(.failure(CancellationError()))
+                        cleanupAsync()
                         return
                     }
                     if videoReader.status == .failed || audioReader?.status == .failed {
-                        writer.cancelWriting()
                         let err = videoReader.error ?? audioReader?.error ?? NSError(domain: "CuaVietsub", code: 26, userInfo: [NSLocalizedDescriptionKey: "Lỗi đọc khung hình video."])
                         resumeOnce(.failure(err))
+                        cleanupAsync()
                         return
                     }
                     writer.finishWriting {
@@ -4400,6 +4565,108 @@ final class VideoProcessingEngine: ObservableObject {
                         } else {
                             resumeOnce(.failure(writer.error ?? NSError(domain: "CuaVietsub", code: 27, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghi file video nén GPU."])))
                         }
+                    }
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
+        }
+    }
+
+    /// Chế độ xuất ổn định dùng AVAssetExportSession gốc của Apple kèm watchdog 60s chống treo
+    nonisolated private static func exportWithAppleSessionFallback(
+        composition: AVComposition,
+        videoComposition: AVVideoComposition,
+        audioMix: AVAudioMix,
+        useFullHD: Bool,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let preset = useFullHD ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: preset)
+                ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw NSError(domain: "CuaVietsub", code: 29, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất dự phòng."])
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mp4
+        exporter.videoComposition = videoComposition
+        exporter.audioMix = audioMix
+        exporter.shouldOptimizeForNetworkUse = false
+
+        let cancelFlag = AtomicCancelFlag()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let lock = NSLock()
+                var resumed = false
+                var lastProg: Float = -1
+                var lastChange = Date()
+
+                func resumeOnce(_ result: Result<Void, Error>) {
+                    lock.lock()
+                    if resumed {
+                        lock.unlock()
+                        return
+                    }
+                    resumed = true
+                    lock.unlock()
+                    switch result {
+                    case .success: cont.resume()
+                    case .failure(let err): cont.resume(throwing: err)
+                    }
+                }
+
+                let progTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                progTimer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+                progTimer.setEventHandler {
+                    let cur = exporter.progress
+                    onProgress(min(0.99, max(0.0, Double(cur))))
+                    lock.lock()
+                    let done = resumed
+                    if cur > lastProg + 0.0005 {
+                        lastProg = cur
+                        lastChange = Date()
+                    }
+                    let idle = Date().timeIntervalSince(lastChange)
+                    lock.unlock()
+                    if done {
+                        progTimer.cancel()
+                        return
+                    }
+                    if idle >= 60.0 {
+                        progTimer.cancel()
+                        let err = NSError(
+                            domain: "CuaVietsub",
+                            code: 31,
+                            userInfo: [NSLocalizedDescriptionKey: "Bước AVAssetExportSession đứng quá 60s không tiến triển."]
+                        )
+                        resumeOnce(.failure(err))
+                        DispatchQueue.global(qos: .utility).async {
+                            exporter.cancelExport()
+                        }
+                    }
+                }
+                progTimer.resume()
+
+                cancelFlag.setCancelHandler {
+                    progTimer.cancel()
+                    resumeOnce(.failure(CancellationError()))
+                    DispatchQueue.global(qos: .utility).async {
+                        exporter.cancelExport()
+                    }
+                }
+
+                exporter.exportAsynchronously {
+                    progTimer.cancel()
+                    if cancelFlag.isCancelled {
+                        resumeOnce(.failure(CancellationError()))
+                        return
+                    }
+                    if exporter.status == .completed {
+                        onProgress(1.0)
+                        resumeOnce(.success(()))
+                    } else {
+                        let err = exporter.error ?? NSError(domain: "CuaVietsub", code: 30, userInfo: [NSLocalizedDescriptionKey: "Lỗi xuất video ở chế độ dự phòng."])
+                        resumeOnce(.failure(err))
                     }
                 }
             }
@@ -4502,11 +4769,42 @@ final class VideoProcessingEngine: ObservableObject {
 
     /// Mixes up to hundreds of TTS clips in parallel (8 workers) into ONE clean 24kHz Mono 16-bit PCM WAV.
     /// Eliminates sequential AVAudioEngine loops & AVAssetReaderAudioMixOutput multi-handle stalls (5-10x faster!).
+    private nonisolated static let timeStretchSerialQueue = DispatchQueue(label: "com.cuavietsub.timestretch.serial", qos: .userInitiated)
+
+    nonisolated private static func renderTimeStretchedWAVAsync(
+        inputURL: URL,
+        trimStart: Double,
+        trimDuration: Double,
+        rate: Float,
+        outputURL: URL
+    ) async -> Bool {
+        if Task.isCancelled { return false }
+        return await withCheckedContinuation { cont in
+            timeStretchSerialQueue.async {
+                if Task.isCancelled {
+                    cont.resume(returning: false)
+                    return
+                }
+                let ok = autoreleasepool {
+                    Self.renderTimeStretchedWAV(
+                        inputURL: inputURL,
+                        trimStart: trimStart,
+                        trimDuration: trimDuration,
+                        rate: rate,
+                        outputURL: outputURL
+                    )
+                }
+                cont.resume(returning: ok)
+            }
+        }
+    }
+
     nonisolated private static func buildMasterDubWAV(
         segments: [SubtitleSegment],
         chunkDir: URL,
         totalDuration: Double,
-        outputURL: URL
+        outputURL: URL,
+        onClipProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> Bool {
         let targetSR: Double = 24000.0
         let totalSamples = Int(ceil(max(0.5, totalDuration) * targetSR))
@@ -4517,12 +4815,15 @@ final class VideoProcessingEngine: ObservableObject {
             let samples: [Int16]
         }
 
-        // Prepare each clip (trim + optional time-stretch + decode to 24kHz mono Int16) in 8 parallel workers
+        // Giảm còn 2 worker nhẹ nhàng + đẩy AVAudioEngine time-stretch sang hàng đợi serial riêng (không khóa luồng Swift Concurrency!)
+        let totalClips = segments.count
         let preparedClips: [PreparedClip] = await withTaskGroup(of: PreparedClip?.self) { group in
-            let maxWorkers = 8
+            let maxWorkers = 2
             var nextIdx = 0
+            var completedClips = 0
 
             func enqueue(_ idx: Int) {
+                if Task.isCancelled { return }
                 let seg = segments[idx]
                 guard let fname = seg.audioFileName else { return }
                 let clipURL = chunkDir.appendingPathComponent(fname)
@@ -4533,6 +4834,7 @@ final class VideoProcessingEngine: ObservableObject {
                 guard maxAllowedDur >= 0.16 else { return }
 
                 group.addTask {
+                    if Task.isCancelled { return nil }
                     guard FileManager.default.fileExists(atPath: clipURL.path),
                           let inFile = try? AVAudioFile(forReading: clipURL) else { return nil }
                     let rawSR = inFile.processingFormat.sampleRate
@@ -4551,7 +4853,7 @@ final class VideoProcessingEngine: ObservableObject {
                     if activeDur > maxAllowedDur * 1.02 {
                         let neededRate = Float(min(2.45, max(1.04, (activeDur / maxAllowedDur) * 1.04)))
                         let stretchedURL = chunkDir.appendingPathComponent("tts_sync_\(idx).wav")
-                        if Self.renderTimeStretchedWAV(
+                        if await Self.renderTimeStretchedWAVAsync(
                             inputURL: clipURL,
                             trimStart: activeStart,
                             trimDuration: activeDur,
@@ -4571,6 +4873,7 @@ final class VideoProcessingEngine: ObservableObject {
                         }
                     }
 
+                    if Task.isCancelled { return nil }
                     guard let samples = Self.decodeAudioSliceTo24kMonoInt16(
                         url: readURL,
                         startSec: readStart,
@@ -4591,7 +4894,15 @@ final class VideoProcessingEngine: ObservableObject {
             var out: [PreparedClip] = []
             out.reserveCapacity(segments.count)
             for await item in group {
+                completedClips += 1
+                if completedClips % 10 == 0 || completedClips == totalClips {
+                    onClipProgress?(completedClips, totalClips)
+                }
                 if let item { out.append(item) }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 if nextIdx < segments.count {
                     enqueue(nextIdx)
                     nextIdx += 1
@@ -4599,6 +4910,8 @@ final class VideoProcessingEngine: ObservableObject {
             }
             return out
         }
+
+        if Task.isCancelled { return false }
 
         // Mix all prepared clips into a single contiguous Int16 buffer (34.5 MB for 12 min @ 24kHz mono)
         var mixBuf = [Int16](repeating: 0, count: totalSamples)
@@ -4804,35 +5117,49 @@ final class VideoProcessingEngine: ObservableObject {
         // Expected stretched length + 100ms tail for AVAudioUnitTimePitch internal flush
         let targetOutFrames = AVAudioFramePosition(Double(frameCount) / Double(rate)) + AVAudioFramePosition(sr * 0.10)
         var writtenFrames: AVAudioFramePosition = 0
+        var stalls = 0
 
-        while writtenFrames < targetOutFrames {
+        renderLoop: while writtenFrames < targetOutFrames {
+            if Task.isCancelled || stalls > 200 { break renderLoop }
             let framesToRender = AVAudioFrameCount(min(AVAudioFramePosition(maxFrames), targetOutFrames - writtenFrames))
-            guard framesToRender > 0 else { break }
+            guard framesToRender > 0 else { break renderLoop }
             do {
                 let status = try engine.renderOffline(framesToRender, to: renderBuf)
                 switch status {
                 case .success:
+                    if renderBuf.frameLength == 0 {
+                        stalls += 1
+                        usleep(1000)
+                        continue renderLoop
+                    }
+                    stalls = 0
                     try outFile.write(from: renderBuf)
                     writtenFrames += AVAudioFramePosition(renderBuf.frameLength)
                 case .insufficientDataFromInputNode:
-                    break
+                    break renderLoop
                 case .cannotDoInCurrentContext:
-                    continue
+                    stalls += 1
+                    usleep(1000)
+                    continue renderLoop
                 case .error:
-                    engine.stop()
-                    return writtenFrames > 128
+                    break renderLoop
                 @unknown default:
-                    break
+                    break renderLoop
                 }
-                if status == .insufficientDataFromInputNode { break }
             } catch {
-                break
+                break renderLoop
             }
         }
 
         player.stop()
         engine.stop()
-        return writtenFrames > 128 && FileManager.default.fileExists(atPath: outputURL.path)
+        let minRequiredFrames = AVAudioFramePosition(Double(targetOutFrames) * 0.90)
+        guard writtenFrames >= max(128, minRequiredFrames),
+              FileManager.default.fileExists(atPath: outputURL.path) else {
+            try? FileManager.default.removeItem(at: outputURL)
+            return false
+        }
+        return true
     }
 
     nonisolated private static func findSubtitleIndex(at t: Double, starts: [Double], ends: [Double]) -> Int? {
