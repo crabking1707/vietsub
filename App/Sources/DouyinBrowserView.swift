@@ -2418,6 +2418,84 @@ struct DouyinBrowserView: View {
     }
 
     // MARK: - Faithful Video Title & Episode Range Translator (Auto-fills Studio Title & Episode!)
+    nonisolated static func containsChineseChars(_ text: String) -> Bool {
+        return text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+    }
+
+    nonisolated static func freeTranslateZhToVi(_ text: String) async -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+        // Fallback 1: Google Translate gtx (proper URLComponents encoding!)
+        if var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single") {
+            comps.queryItems = [
+                URLQueryItem(name: "client", value: "gtx"),
+                URLQueryItem(name: "sl", value: "auto"),
+                URLQueryItem(name: "tl", value: "vi"),
+                URLQueryItem(name: "dt", value: "t"),
+                URLQueryItem(name: "q", value: trimmed)
+            ]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                   let first = arr.first as? [Any] {
+                    let vi = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !vi.isEmpty && !containsChineseChars(vi) {
+                        return vi
+                    }
+                }
+            }
+        }
+
+        // Fallback 2: Google Translate clients5 endpoint
+        if var comps = URLComponents(string: "https://clients5.google.com/translate_a/t") {
+            comps.queryItems = [
+                URLQueryItem(name: "client", value: "dict-chrome-ex"),
+                URLQueryItem(name: "sl", value: "zh-CN"),
+                URLQueryItem(name: "tl", value: "vi"),
+                URLQueryItem(name: "q", value: trimmed)
+            ]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let obj = try? JSONSerialization.jsonObject(with: data) {
+                    if let arr = obj as? [String], let first = arr.first, !first.isEmpty, !containsChineseChars(first) {
+                        return first.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if let nested = obj as? [[Any]], let first = nested.first?.first as? String, !first.isEmpty, !containsChineseChars(first) {
+                        return first.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        }
+
+        // Fallback 3: MyMemory Free Translation API
+        if var comps = URLComponents(string: "https://api.mymemory.translated.net/get") {
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: String(trimmed.prefix(300))),
+                URLQueryItem(name: "langpair", value: "zh-CN|vi")
+            ]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let respData = json["responseData"] as? [String: Any],
+                   let vi = respData["translatedText"] as? String {
+                    let cleanVi = vi.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanVi.isEmpty && !containsChineseChars(cleanVi) {
+                        return cleanVi
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
     nonisolated static func translateVideoTitleForStudio(rawTitle: String, geminiAPIKey: String) async -> (title: String, episode: String) {
         let cleaned = rawTitle
             .replacingOccurrences(of: "_哔哩哔哩_bilibili", with: "")
@@ -2452,18 +2530,24 @@ struct DouyinBrowserView: View {
                 }
             }
         }
+        if detectedEp.isEmpty && (cleaned.contains("完结") || cleaned.contains("全集") || cleaned.contains("合集") || cleaned.contains("一口气")) {
+            detectedEp = "Full"
+        }
 
-        // 2. If Gemini API Key is available, translate faithfully with Gemini (exact style: "效神之徒1-22集 原创合集作品" -> "Kẻ Bắt Chước Thần: Tuyển Tập Tác Phẩm Gốc", episode: "1-22")
-        if !geminiAPIKey.isEmpty {
+        // 2. If Gemini API Key is available, translate faithfully & naturally into Vietnamese
+        let trimmedKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
             let prompt = """
-            Dịch sát nghĩa, tự nhiên và chuẩn văn phong tiêu đề phim/truyện tiếng Việt cho tiêu đề video Trung Quốc sau.
+            Dịch sát nghĩa, tự nhiên và chuẩn văn phong tiêu đề phim/truyện hoạt hình tiếng Việt cuốn hút trên YouTube/TikTok cho tiêu đề video Trung Quốc sau.
             Ví dụ mẫu:
             - Đầu vào: "效神之徒1-22集 原创合集作品"
             - Đầu ra JSON: {"episode": "1-22", "title": "Kẻ Bắt Chước Thần: Tuyển Tập Tác Phẩm Gốc"}
+            - Đầu vào: "【甜文完结】十个馒头换来鸡排饭，一场意外改变人生"
+            - Đầu ra JSON: {"episode": "Full", "title": "Mười Chiếc Bánh Bao Đổi Lấy Cơm Gà Rán, Một Sự Cố Thay Đổi Cả Cuộc Đời"}
 
             Quy tắc:
-            - "episode": chỉ ghi số tập hoặc khoảng tập (VD: "1-22", "1-96", "5"). Nếu tiêu đề không có số tập thì để "".
-            - "title": dịch SÁT NGHĨA, đầy đủ ý của tiêu đề gốc sang tiếng Việt cuốn hút (KHÔNG lặp lại chữ "Tập 1-22" trong "title" vì app đã có ô số tập riêng). Tên nhân vật/truyện phiên âm Hán-Việt chuẩn (VD: 汉北塔 -> Hàn Bối Tháp, 方源 -> Phương Nguyên, 白凝冰 -> Bạch Ngưng Băng).
+            - "episode": chỉ ghi số tập, khoảng tập (VD: "1-22", "5") hoặc "Full" nếu là bản hoàn kết/hợp tập. Nếu không có để "".
+            - "title": dịch 100% sang tiếng Việt (TUYỆT ĐỐI KHÔNG còn chữ Trung Quốc hay ngoặc 【】), bỏ chữ "Tập 1-22" vì app đã có ô số tập riêng. Tên nhân vật/truyện phiên âm Hán-Việt chuẩn.
             - Trả về DUY NHẤT JSON: {"episode": "...", "title": "..."}
 
             Tiêu đề gốc: "\(cleaned)"
@@ -2472,11 +2556,11 @@ struct DouyinBrowserView: View {
                 "contents": [["parts": [["text": prompt]]]],
                 "generationConfig": [
                     "responseMimeType": "application/json",
-                    "temperature": 0.15
+                    "temperature": 0.2
                 ]
             ]
             for model in ["gemini-2.5-flash", "gemini-2.0-flash"] {
-                guard let url = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: geminiAPIKey).first else { continue }
+                guard let url = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: trimmedKey).first else { continue }
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
                 req.timeoutInterval = 15
@@ -2497,7 +2581,7 @@ struct DouyinBrowserView: View {
                        let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                         let t = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let ep = (obj["episode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        if !t.isEmpty {
+                        if !t.isEmpty && !containsChineseChars(t) {
                             return (t, ep.isEmpty ? detectedEp : ep)
                         }
                     }
@@ -2505,25 +2589,20 @@ struct DouyinBrowserView: View {
             }
         }
 
-        // 3. Free Fallback: strip episode tag, translate via Google Translate zh-CN -> vi
+        // 3. Free Triple-Fallback Translator: strip decorative Chinese tags & episode tags, translate zh-CN -> vi
         var stripped = cleaned
+        stripped = stripped.replacingOccurrences(of: #"【[^】]*】"#, with: " ", options: .regularExpression)
+        stripped = stripped.replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
         for pat in rangePatterns {
             stripped = stripped.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
         }
-        stripped = stripped.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        stripped = stripped.replacingOccurrences(of: "\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let toTranslate = stripped.isEmpty ? cleaned : stripped
 
-        if let enc = toTranslate.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t&q=\(enc)") {
-            if let (data, _) = try? await URLSession.shared.data(from: url),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
-               let first = arr.first as? [Any] {
-                let vi = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !vi.isEmpty {
-                    return (vi, detectedEp)
-                }
-            }
+        let vi = await freeTranslateZhToVi(toTranslate)
+        if !vi.isEmpty {
+            return (vi, detectedEp)
         }
         return (cleaned, detectedEp)
     }

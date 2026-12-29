@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AVKit
+import Vision
 
 struct StudioView: View {
     @EnvironmentObject var settings: AppSettings
@@ -18,6 +19,8 @@ struct StudioView: View {
     @State private var showThumbPreview = false
     @State private var previewThumbImage: UIImage?
     @State private var isGeneratingPreviewThumb = false
+    @State private var isAnalyzingVideoTitle = false
+    @State private var titleAnalysisStatus: String = ""
     @State private var thumbAIStatusText: String = ""
     @State private var thumbUsedRealAI: Bool = false
     @State private var thumbFrameSeed: Int = 0
@@ -225,13 +228,39 @@ struct StudioView: View {
                             let epPreview = settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines)
                             let namePreview = settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tự tạo theo nội dung video" : settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                             let brandPreview = settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cua vietsub" : settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            HStack(spacing: 8) {
-                                Text("Mẫu: Tập \(epPreview) | \(namePreview) | \(brandPreview)")
-                                    .font(.caption2)
-                                    .foregroundColor(.cyan)
-                                    .lineLimit(1)
-                                Spacer()
-                                if selectedVideoURL != nil {
+                            Text("Mẫu: Tập \(epPreview) | \(namePreview) | \(brandPreview)")
+                                .font(.caption2)
+                                .foregroundColor(.cyan)
+                                .lineLimit(1)
+
+                            if selectedVideoURL != nil {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if let u = selectedVideoURL {
+                                            analyzeVideoAndGenerateTitle(for: u, userTriggered: true)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if isAnalyzingVideoTitle {
+                                                ProgressView().scaleEffect(0.7).tint(.white)
+                                            } else {
+                                                Image(systemName: "sparkles")
+                                            }
+                                            Text(isAnalyzingVideoTitle ? "Đang phân tích..." : "AI Đặt tiêu đề")
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            LinearGradient(colors: [.purple, .pink], startPoint: .leading, endPoint: .trailing)
+                                        )
+                                        .foregroundColor(.white)
+                                        .clipShape(Capsule())
+                                    }
+                                    .disabled(isAnalyzingVideoTitle)
+
+                                    Spacer()
+
                                     Button {
                                         generateLiveThumbnailPreview()
                                     } label: {
@@ -244,14 +273,21 @@ struct StudioView: View {
                                             Text(customThumbPhoto != nil || thumbFrameSeed > 0 ? "Đổi bìa" : "Xem / Đổi bìa")
                                         }
                                         .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
                                         .background(Color.cyan.opacity(0.18))
                                         .foregroundColor(.cyan)
                                         .clipShape(Capsule())
                                     }
                                     .disabled(isGeneratingPreviewThumb)
                                 }
+                            }
+
+                            if !titleAnalysisStatus.isEmpty {
+                                Text(titleAnalysisStatus)
+                                    .font(.caption2)
+                                    .foregroundColor(.green)
+                                    .lineLimit(2)
                             }
                         }
                         .padding(12)
@@ -899,6 +935,8 @@ struct StudioView: View {
                 storage.pendingStudioVideoURL = nil
                 storage.pendingStudioTitle = nil
                 storage.pendingStudioEpisode = nil
+            } else if DouyinBrowserView.containsChineseChars(settings.youtubeSeriesTitle) {
+                autoTranslateCurrentChineseTitleIfNeeded()
             }
         }
     }
@@ -1015,6 +1053,205 @@ struct StudioView: View {
                 self.videoThumbnail = thumb
                 self.videoDurationText = durStr
                 self.videoSizeText = sizeStr
+                let curTitle = self.settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                if curTitle.isEmpty || DouyinBrowserView.containsChineseChars(curTitle) {
+                    self.analyzeVideoAndGenerateTitle(for: url, userTriggered: false)
+                }
+            }
+        }
+    }
+
+    // MARK: - Auto-Translate Chinese Title & AI Video Analysis Title Generator
+    private func autoTranslateCurrentChineseTitleIfNeeded() {
+        let raw = settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard DouyinBrowserView.containsChineseChars(raw), !isAnalyzingVideoTitle else { return }
+        isAnalyzingVideoTitle = true
+        titleAnalysisStatus = "Đang tự động dịch tiêu đề sang tiếng Việt..."
+        let key = settings.geminiAPIKey
+        Task {
+            let res = await DouyinBrowserView.translateVideoTitleForStudio(rawTitle: raw, geminiAPIKey: key)
+            await MainActor.run {
+                self.isAnalyzingVideoTitle = false
+                if !res.title.isEmpty && !DouyinBrowserView.containsChineseChars(res.title) {
+                    self.settings.youtubeSeriesTitle = res.title
+                    if !res.episode.isEmpty && (self.settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || self.settings.youtubeEpisode == "1") {
+                        self.settings.youtubeEpisode = res.episode
+                    }
+                    self.titleAnalysisStatus = "✨ Đã tự dịch tiêu đề sang tiếng Việt"
+                    if let u = self.selectedVideoURL {
+                        self.storage.saveDownloadedMeta(fileName: u.lastPathComponent, title: res.title, episode: self.settings.youtubeEpisode)
+                    }
+                } else {
+                    self.titleAnalysisStatus = ""
+                }
+            }
+        }
+    }
+
+    private func analyzeVideoAndGenerateTitle(for url: URL, userTriggered: Bool) {
+        guard !isAnalyzingVideoTitle else { return }
+        isAnalyzingVideoTitle = true
+        titleAnalysisStatus = userTriggered ? "✨ AI đang xem khung hình & phân tích nội dung video..." : "✨ Đang tự dịch & phân tích đặt tiêu đề tiếng Việt..."
+
+        let currentTitle = settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let srtExcerpt = importedSRTSegments.prefix(25).map { seg in
+            let v = seg.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? seg.sourceText : v
+        }.joined(separator: " | ")
+
+        Task {
+            // 1. Extract 4 evenly spaced key frames from the video
+            let asset = AVURLAsset(url: url)
+            let duration = (try? await asset.load(.duration).seconds) ?? 0
+            let fractions: [Double] = [0.12, 0.35, 0.62, 0.85]
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 512, height: 288)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 1.0, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 1.0, preferredTimescale: 600)
+
+            var frameImages: [UIImage] = []
+            for frac in fractions {
+                let t = CMTime(seconds: max(0.5, duration * frac), preferredTimescale: 600)
+                if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+                    frameImages.append(UIImage(cgImage: cg))
+                }
+            }
+
+            // 2. If Gemini API Key is set, send frames + title + SRT to Gemini Vision to analyze & generate viral Vietnamese title!
+            if !apiKey.isEmpty && (!frameImages.isEmpty || !currentTitle.isEmpty || !srtExcerpt.isEmpty) {
+                var parts: [[String: Any]] = []
+                let prompt = """
+                Bạn là chuyên gia đặt tiêu đề YouTube & TikTok chuyên kênh hoạt hình/truyện tranh 2D/3D Trung Quốc vietsub.
+                Hãy PHÂN TÍCH các khung hình video (nhân vật, bối cảnh, chữ phụ đề trên màn hình) cùng thông tin dưới đây để ĐẶT TIÊU ĐỀ TIẾNG VIỆT cực kỳ cuốn hút, tự nhiên, đúng nội dung phim:
+                - Thời lượng video: \(Int(duration / 60)) phút \(Int(duration) % 60) giây
+                - Tiêu đề gốc (nếu có): "\(currentTitle)"
+                - Trích phụ đề SRT (nếu có): "\(String(srtExcerpt.prefix(700)))"
+
+                Quy tắc BẮT BUỘC:
+                - "title": 100% tiếng Việt tự nhiên, tóm đúng cốt truyện/tình huống gay cấn hoặc ngọt ngào trong video (khoảng 10-20 từ, KHÔNG chứa chữ Trung Quốc, KHÔNG có ngoặc 【】, KHÔNG ghi chữ "Tập 1-..." vì app đã có ô số tập riêng).
+                - "episode": số tập hoặc khoảng tập nếu nhận ra (VD: "1-10", "Full"), không rõ thì để "".
+                - Trả về DUY NHẤT JSON: {"episode": "...", "title": "..."}
+                """
+                parts.append(["text": prompt])
+                for img in frameImages.prefix(4) {
+                    if let jpg = img.jpegData(compressionQuality: 0.65) {
+                        parts.append([
+                            "inline_data": [
+                                "mime_type": "image/jpeg",
+                                "data": jpg.base64EncodedString()
+                            ]
+                        ])
+                    }
+                }
+
+                let body: [String: Any] = [
+                    "contents": [["parts": parts]],
+                    "generationConfig": [
+                        "responseMimeType": "application/json",
+                        "temperature": 0.35
+                    ]
+                ]
+
+                for model in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+                    guard let endpoint = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey).first else { continue }
+                    var req = URLRequest(url: endpoint)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 25
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+                    if let (data, resp) = try? await URLSession.shared.data(for: req),
+                       let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let cands = json["candidates"] as? [[String: Any]],
+                       let content = cands.first?["content"] as? [String: Any],
+                       let respParts = content["parts"] as? [[String: Any]],
+                       let text = respParts.first?["text"] as? String {
+                        let cleanJSON = text
+                            .replacingOccurrences(of: "```json", with: "")
+                            .replacingOccurrences(of: "```", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let d = cleanJSON.data(using: .utf8),
+                           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                            let newTitle = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let newEp = (obj["episode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            if !newTitle.isEmpty && !DouyinBrowserView.containsChineseChars(newTitle) {
+                                await MainActor.run {
+                                    self.settings.youtubeSeriesTitle = newTitle
+                                    if !newEp.isEmpty && (self.settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || self.settings.youtubeEpisode == "1") {
+                                        self.settings.youtubeEpisode = newEp
+                                    }
+                                    self.storage.saveDownloadedMeta(fileName: url.lastPathComponent, title: newTitle, episode: self.settings.youtubeEpisode)
+                                    self.isAnalyzingVideoTitle = false
+                                    self.titleAnalysisStatus = "✨ AI đã phân tích video & đặt tiêu đề tiếng Việt"
+                                }
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback without Gemini key (or if Gemini failed):
+            //    (a) Translate current Chinese title via 3-tier free translator, OR
+            //    (b) Run on-device Apple Vision OCR on extracted frames to read on-screen Chinese text & translate to Vietnamese!
+            var fallbackTitle = ""
+            var fallbackEp = ""
+
+            if !currentTitle.isEmpty && DouyinBrowserView.containsChineseChars(currentTitle) {
+                let translated = await DouyinBrowserView.translateVideoTitleForStudio(rawTitle: currentTitle, geminiAPIKey: "")
+                fallbackTitle = translated.title
+                fallbackEp = translated.episode
+            } else if !srtExcerpt.isEmpty {
+                let firstLines = importedSRTSegments.prefix(3).map { $0.vietnameseText.isEmpty ? $0.sourceText : $0.vietnameseText }.joined(separator: ", ")
+                if DouyinBrowserView.containsChineseChars(firstLines) {
+                    fallbackTitle = await DouyinBrowserView.freeTranslateZhToVi(firstLines)
+                } else {
+                    fallbackTitle = String(firstLines.prefix(90))
+                }
+            } else if !frameImages.isEmpty {
+                var ocrSnippets: [String] = []
+                for img in frameImages.prefix(3) {
+                    if let cg = img.cgImage {
+                        let req = VNRecognizeTextRequest()
+                        req.recognitionLevel = .accurate
+                        req.recognitionLanguages = ["zh-Hans", "zh-Hant", "vi", "en"]
+                        req.usesLanguageCorrection = true
+                        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+                        try? handler.perform([req])
+                        if let obs = req.results {
+                            let lines = obs.compactMap { $0.topCandidates(1).first?.string }
+                                .filter { $0.count >= 4 }
+                            if let best = lines.max(by: { $0.count < $1.count }) {
+                                ocrSnippets.append(best)
+                            }
+                        }
+                    }
+                }
+                let combinedOCR = ocrSnippets.joined(separator: "，")
+                if !combinedOCR.isEmpty {
+                    let translated = await DouyinBrowserView.freeTranslateZhToVi(combinedOCR)
+                    if !translated.isEmpty {
+                        fallbackTitle = String(translated.prefix(95))
+                    }
+                }
+            }
+
+            await MainActor.run {
+                self.isAnalyzingVideoTitle = false
+                if !fallbackTitle.isEmpty && !DouyinBrowserView.containsChineseChars(fallbackTitle) {
+                    self.settings.youtubeSeriesTitle = fallbackTitle
+                    if !fallbackEp.isEmpty && (self.settings.youtubeEpisode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || self.settings.youtubeEpisode == "1") {
+                        self.settings.youtubeEpisode = fallbackEp
+                    }
+                    self.storage.saveDownloadedMeta(fileName: url.lastPathComponent, title: fallbackTitle, episode: self.settings.youtubeEpisode)
+                    self.titleAnalysisStatus = "✨ Đã dịch & tự đặt tiêu đề tiếng Việt"
+                } else if userTriggered {
+                    self.titleAnalysisStatus = "Chưa đặt được tiêu đề mới — thêm Gemini API Key trong Cài Đặt để AI phân tích hình ảnh chuẩn hơn."
+                } else {
+                    self.titleAnalysisStatus = ""
+                }
             }
         }
     }
