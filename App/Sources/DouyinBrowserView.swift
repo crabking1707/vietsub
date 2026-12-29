@@ -484,13 +484,39 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                 } catch (e) {}
                 return origAppend.apply(this, arguments);
             };
-            // On Bilibili mobile: hide "Mở App / Tải ứng dụng" banners & keep recommended video taps inside web
+            // On Bilibili mobile: hide "Mở App / APP内打开 / 请至哔哩哔哩APP内体验" banners & track SPA URL changes
             if (location.hostname.indexOf('bilibili.com') !== -1) {
                 var style = document.createElement('style');
                 style.textContent = [
-                    '.m-nav-openapp, .m-float-openapp, .open-app-btn, .launch-app-btn, .bili-open-app, .download-app-bar, .open-app-dialog { display: none !important; pointer-events: none !important; }'
+                    '.m-nav-openapp, .m-float-openapp, .open-app-btn, .launch-app-btn, .bili-open-app, .download-app-bar, .open-app-dialog, .m-video-main-launchapp, .m-toast, [class*="openapp"], [class*="open-app"], [class*="launch-app"], [class*="call-app"] { display: none !important; pointer-events: none !important; opacity: 0 !important; }'
                 ].join(' ');
                 (document.head || document.documentElement).appendChild(style);
+
+                var __cuaLastBiliHref = '';
+                function __cuaCleanBiliNags() {
+                    try {
+                        if (location.href !== __cuaLastBiliHref) {
+                            __cuaLastBiliHref = location.href;
+                            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
+                                window.webkit.messageHandlers.videoSniffer.postMessage({ pageUrl: location.href });
+                            }
+                        }
+                        var nodes = document.querySelectorAll('div, span, a, button');
+                        for (var i = 0; i < nodes.length; i++) {
+                            var n = nodes[i];
+                            if (!n || n.id === 'cua-bili-native-wrap' || n.id === 'cua-bili-native-video') continue;
+                            var t = (n.innerText || '').trim();
+                            if (t.length > 0 && t.length <= 28 && (t.indexOf('请至哔哩哔哩APP内体验') !== -1 || t.indexOf('APP内打开') !== -1 || t.indexOf('App内打开') !== -1 || t === '打开App')) {
+                                var cs = window.getComputedStyle(n);
+                                if (cs && (cs.position === 'fixed' || cs.position === 'absolute' || t.indexOf('请至哔哩哔哩APP内体验') !== -1)) {
+                                    n.style.setProperty('display', 'none', 'important');
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                }
+                setInterval(__cuaCleanBiliNags, 600);
+                setTimeout(__cuaCleanBiliNags, 150);
 
                 document.addEventListener('click', function(e) {
                     var el = e.target;
@@ -579,6 +605,7 @@ struct DouyinBrowserView: View {
     @State private var pastedDouyinLink: String = ""
     @State private var isMerging: Bool = false
     @State private var mergeProgressText: String = ""
+    @State private var lastInjectedBiliKey: String = ""
 
     private let topics: [DouyinTopicChip] = [
         DouyinTopicChip(label: "Hàn Bối Tháp / Chibi", zhQuery: "沙雕动画 合集"),
@@ -848,6 +875,9 @@ struct DouyinBrowserView: View {
                 .background(Color(UIColor.secondarySystemBackground))
             }
             .navigationBarHidden(true)
+            .onChange(of: biliWeb.currentPageURL) { newURL in
+                autoInjectBilibiliPlayerIfNeeded(for: newURL)
+            }
             .sheet(isPresented: $showQueueSheet) {
                 queueSheetView
             }
@@ -1098,6 +1128,100 @@ struct DouyinBrowserView: View {
             douyinWeb.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
         case .bilibili:
             biliWeb.loadURL("https://m.bilibili.com/search?keyword=\(encoded)")
+        }
+    }
+
+    // MARK: - Auto-Inject Real HTML5 Player Inside Bilibili Mobile Pages (Bypasses "请至哔哩哔哩APP内体验")
+    private func autoInjectBilibiliPlayerIfNeeded(for pageURL: String) {
+        let trimmed = pageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("bilibili.com/video/") || trimmed.contains("b23.tv") else {
+            return
+        }
+        Task {
+            guard let biliID = await resolveBilibiliVideoID(from: trimmed) else { return }
+            let key = "\(biliID.display)_p\(biliID.pageIndex)"
+            let alreadyInjected = await MainActor.run { self.lastInjectedBiliKey == key }
+            if alreadyInjected { return }
+            await MainActor.run { self.lastInjectedBiliKey = key }
+
+            let cookieHeader = await biliWeb.fetchCookieHeader(for: "https://www.bilibili.com/")
+            guard let (mp4List, title) = try? await fetchBilibiliHTML5MP4(
+                bvid: biliID.bvid,
+                aid: biliID.aid,
+                pageIndex: biliID.pageIndex,
+                cookieHeader: cookieHeader
+            ), !mp4List.isEmpty else {
+                await MainActor.run { self.lastInjectedBiliKey = "" }
+                return
+            }
+
+            let sourcesJSON: String = {
+                if let d = try? JSONSerialization.data(withJSONObject: mp4List),
+                   let s = String(data: d, encoding: .utf8) {
+                    return s
+                }
+                return "[]"
+            }()
+
+            await MainActor.run {
+                self.biliWeb.detectedVideoURL = mp4List[0]
+                if !title.isEmpty {
+                    self.biliWeb.detectedTitle = title
+                }
+                let injectJS = #"""
+                (function() {
+                    var urls = __CUA_URLS__;
+                    if (!urls || !urls.length) return;
+                    var existing = document.getElementById('cua-bili-native-video');
+                    if (existing && existing.getAttribute('data-key') === '__CUA_KEY__') return;
+
+                    var wrap = document.getElementById('cua-bili-native-wrap');
+                    if (!wrap) {
+                        wrap = document.createElement('div');
+                        wrap.id = 'cua-bili-native-wrap';
+                        wrap.style.cssText = 'position:relative;width:100%;aspect-ratio:16/9;background:#000;z-index:9999;overflow:hidden;';
+                    }
+                    wrap.innerHTML = '';
+
+                    var v = document.createElement('video');
+                    v.id = 'cua-bili-native-video';
+                    v.setAttribute('data-key', '__CUA_KEY__');
+                    v.setAttribute('controls', '');
+                    v.setAttribute('playsinline', '');
+                    v.setAttribute('webkit-playsinline', '');
+                    v.setAttribute('preload', 'auto');
+                    v.style.cssText = 'width:100%;height:100%;background:#000;object-fit:contain;display:block;';
+                    for (var i = 0; i < urls.length; i++) {
+                        var s = document.createElement('source');
+                        s.src = urls[i];
+                        s.type = 'video/mp4';
+                        v.appendChild(s);
+                    }
+                    v.src = urls[0];
+                    wrap.appendChild(v);
+
+                    var host = document.querySelector('.m-video-player, .player-container, .mplayer, .m-video-player-wrap, .video-player');
+                    if (host) {
+                        host.innerHTML = '';
+                        host.style.setProperty('background', '#000', 'important');
+                        host.style.setProperty('padding', '0', 'important');
+                        host.appendChild(wrap);
+                    } else if (document.body) {
+                        var nav = document.querySelector('.m-navbar, header, nav');
+                        if (nav && nav.parentNode) {
+                            nav.parentNode.insertBefore(wrap, nav.nextSibling);
+                        } else {
+                            document.body.insertBefore(wrap, document.body.firstChild);
+                        }
+                    }
+                    try { v.load(); } catch (e) {}
+                })();
+                """#
+                .replacingOccurrences(of: "__CUA_URLS__", with: sourcesJSON)
+                .replacingOccurrences(of: "__CUA_KEY__", with: key)
+
+                self.biliWeb.webView?.evaluateJavaScript(injectJS, completionHandler: nil)
+            }
         }
     }
 
@@ -1545,17 +1669,19 @@ struct DouyinBrowserView: View {
         let referer = !resolvedBvid.isEmpty ? "https://www.bilibili.com/video/\(resolvedBvid)/" : "https://www.bilibili.com/"
 
         // Cascade across 720p HTML5 -> 480p HTML5 -> PC MP4 so Bilibili China videos ALWAYS resolve cleanly!
-        let endpoints = [
-            "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1",
-            "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5",
-            "https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1"
+        let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+        let endpoints: [(url: String, ua: String)] = [
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5", ua),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", desktopUA),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1", desktopUA)
         ]
 
         for ep in endpoints {
-            guard let playAPI = URL(string: ep) else { continue }
+            guard let playAPI = URL(string: ep.url) else { continue }
             var playReq = URLRequest(url: playAPI)
             playReq.timeoutInterval = 18
-            playReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+            playReq.setValue(ep.ua, forHTTPHeaderField: "User-Agent")
             playReq.setValue(referer, forHTTPHeaderField: "Referer")
             playReq.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
             if !cookieHeader.isEmpty { playReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
