@@ -59,6 +59,7 @@ enum DouyinSearchStyle: String, CaseIterable, Identifiable {
 
 final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     @Published var currentPageURL: String
+    var isNativeOverrideActive: Bool = false
     @Published var detectedVideoURL: String = ""
     @Published var detectedTitle: String = ""
     @Published var canGoBack: Bool = false
@@ -175,6 +176,9 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
 
     @MainActor
     func scanActiveVideoAsync() async -> (videoUrl: String, title: String, pageUrl: String) {
+        if isNativeOverrideActive {
+            return (detectedVideoURL, detectedTitle, currentPageURL)
+        }
         guard let wv = webView else {
             return (detectedVideoURL, detectedTitle, currentPageURL)
         }
@@ -203,6 +207,7 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
         guard message.name == "videoSniffer",
               let dict = message.body as? [String: Any] else { return }
         DispatchQueue.main.async {
+            if self.isNativeOverrideActive { return }
             if let vUrl = dict["videoUrl"] as? String, vUrl.hasPrefix("http") {
                 self.detectedVideoURL = vUrl
             }
@@ -313,7 +318,9 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
             self.isLoading = false
             self.canGoBack = webView.canGoBack
             if let u = webView.url?.absoluteString {
-                self.currentPageURL = u
+                if !self.isNativeOverrideActive {
+                    self.currentPageURL = u
+                }
                 if u.contains("so.douyin.com") && !u.contains("tab=video") {
                     let clickVideoTabJS = """
                     (function() {
@@ -1428,6 +1435,7 @@ struct DouyinBrowserView: View {
     }
 
     private func closeInlineBiliPlayer(navigateBackIfVideo: Bool) {
+        biliWeb.isNativeOverrideActive = false
         inlineBiliPlayer?.pause()
         inlineBiliPlayer = nil
         showInlineBiliPlayer = false
@@ -1449,10 +1457,12 @@ struct DouyinBrowserView: View {
             inlineBiliHistory.append((bvid: cleanBV, title: title))
             if inlineBiliHistory.count > 20 { inlineBiliHistory.removeFirst() }
         }
+        biliWeb.isNativeOverrideActive = true
         inlineBiliTitle = title
         biliWeb.detectedTitle = title
-        biliWeb.currentPageURL = targetURL
+        biliWeb.detectedVideoURL = ""
         lastInjectedBiliKey = ""
+        biliWeb.currentPageURL = targetURL
         autoInjectBilibiliPlayerIfNeeded(for: targetURL)
     }
 
@@ -1541,6 +1551,8 @@ struct DouyinBrowserView: View {
             if alreadyLoaded { return }
 
             await MainActor.run {
+                self.biliWeb.isNativeOverrideActive = true
+                self.biliWeb.detectedVideoURL = ""
                 self.lastInjectedBiliKey = key
                 self.showInlineBiliPlayer = true
                 self.inlineBiliLoading = true
@@ -1586,6 +1598,7 @@ struct DouyinBrowserView: View {
                 }
 
                 await MainActor.run {
+                    guard self.lastInjectedBiliKey == key, self.showInlineBiliPlayer else { return }
                     self.biliWeb.detectedVideoURL = firstURLStr
                     if !title.isEmpty {
                         self.biliWeb.detectedTitle = title
@@ -1612,6 +1625,7 @@ struct DouyinBrowserView: View {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.lastInjectedBiliKey == key else { return }
                     self.inlineBiliLoading = false
                     self.inlineBiliError = "Không mở được video Bilibili: \(error.localizedDescription)"
                     self.lastInjectedBiliKey = ""
