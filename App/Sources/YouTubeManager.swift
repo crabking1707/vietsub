@@ -326,14 +326,90 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         return newAccess
     }
 
-    // MARK: - Auto Title, Description & Tags Generator (Format: Tập X | Tên Truyện | Cua vietsub)
+    // MARK: - Auto Title, Description & Tags Generator (Phân tích Video + Kịch bản toàn tập chuẩn Đề Xuất YouTube)
+    private nonisolated static func formatChapterTimestamp(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    /// Trích xuất 3 khung hình đại diện (15%, 50%, 82%) dạng JPEG nhẹ (~25KB/ảnh) để Gemini nhìn trực tiếp thể loại & nhân vật video
+    private nonisolated static func sampleVideoKeyframesBase64(videoURL: URL, durationHint: Double) -> [String] {
+        let asset = AVURLAsset(url: videoURL)
+        let durSec = durationHint > 1.0 ? durationHint : CMTimeGetSeconds(asset.duration)
+        guard durSec.isFinite && durSec > 3.0 else { return [] }
+
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 512, height: 512)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
+
+        let fractions: [Double] = [0.15, 0.50, 0.82]
+        var result: [String] = []
+        for frac in fractions {
+            let t = CMTime(seconds: max(1.0, min(durSec - 1.0, durSec * frac)), preferredTimescale: 600)
+            if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+                let ui = UIImage(cgImage: cg)
+                if let jpeg = ui.jpegData(compressionQuality: 0.62) {
+                    result.append(jpeg.base64EncodedString())
+                }
+            }
+        }
+        return result
+    }
+
+    /// Lấy mẫu kịch bản trải đều từ đầu → giữa → cao trào → cuối kèm mốc thời gian để AI hiểu trọn nội dung & chia Chương YouTube
+    private nonisolated static func buildTimelineScriptSample(segments: [SubtitleSegment], maxChars: Int = 3800) -> String {
+        guard !segments.isEmpty else { return "" }
+        let total = segments.count
+        var pickedIndices: [Int] = []
+        if total <= 60 {
+            pickedIndices = Array(0..<total)
+        } else {
+            // 5 vùng thời gian trải đều toàn bộ video: 0%, 22%, 45%, 68%, 88%
+            let anchors = [0.0, 0.22, 0.45, 0.68, 0.88]
+            let perAnchor = 12
+            var seen = Set<Int>()
+            for a in anchors {
+                let startIdx = min(total - 1, max(0, Int(Double(total) * a)))
+                let endIdx = min(total, startIdx + perAnchor)
+                for idx in startIdx..<endIdx where !seen.contains(idx) {
+                    seen.insert(idx)
+                    pickedIndices.append(idx)
+                }
+            }
+            pickedIndices.sort()
+        }
+
+        var lines: [String] = []
+        var usedChars = 0
+        for idx in pickedIndices {
+            let seg = segments[idx]
+            let clean = seg.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            let line = "[\(formatChapterTimestamp(seg.start))] \(clean)"
+            if usedChars + line.count + 1 > maxChars { break }
+            lines.append(line)
+            usedChars += line.count + 1
+        }
+        return lines.joined(separator: "\n")
+    }
+
     nonisolated static func generateMetadata(
         segments: [SubtitleSegment],
         watermarkText: String,
         episodeInput: String,
         seriesTitleInput: String,
         fallbackBaseName: String,
-        geminiAPIKey: String
+        geminiAPIKey: String,
+        videoURL: URL? = nil,
+        videoDuration: Double = 0
     ) async -> YouTubeMetadata {
         let brand = watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Cua vietsub"
@@ -342,34 +418,77 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         // Extract episode number from user input or filename (e.g. "1-21", "402-588", "152")
         let epClean = Self.resolveEpisodeString(episodeInput: episodeInput, fallbackName: fallbackBaseName)
         let manualTitle = seriesTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sampleScript = segments.prefix(35).map(\.vietnameseText).joined(separator: " ")
+        let effectiveDuration: Double = {
+            if videoDuration > 1.0 { return videoDuration }
+            return segments.last?.end ?? 0
+        }()
+        let timelineScript = Self.buildTimelineScriptSample(segments: segments, maxChars: 3800)
 
         var coreTitle = manualTitle
+        var hookLine = ""
         var descSummary = ""
+        var chapters: [(time: String, title: String)] = []
+        var ctaQuestion = ""
+        var dynamicHashtags: [String] = []
         var tags = [
             "hoạt hình trung quốc", "hoạt hình 2d", "hoạt hình thuyết minh",
             "phim hoạt hình vietsub", "review truyện tranh", "hoạt hình hài hước",
             "truyện tranh thuyết minh", "vietsub", "lồng tiếng", "crabking vietsub"
         ]
 
-        if !geminiAPIKey.isEmpty && !sampleScript.isEmpty,
+        if !geminiAPIKey.isEmpty && (!timelineScript.isEmpty || videoURL != nil),
            let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(geminiAPIKey)") {
             let titleRule = manualTitle.isEmpty
                 ? "Tạo 1 tên truyện/tiêu đề chính thật cuốn hút (6 đến 10 từ, viết hoa chữ cái đầu, KHÔNG ghi chữ Tập hay tên kênh, ví dụ: 'Sinh Tồn Ký Túc Xá Cùng Hàn Beta')."
                 : "Giữ nguyên tên truyện chính là: '\(manualTitle)'."
+            let includeChaptersRule = effectiveDuration >= 180.0
+                ? "Tạo 4 đến 5 mốc thời gian (chapters) dựa đúng trên các mốc [MM:SS] có thật trong kịch bản, bắt buộc mốc đầu tiên là '00:00' (mỗi tiêu đề chương ngắn gọn 4-8 từ, hấp dẫn)."
+                : "Để mảng chapters rỗng []."
+
             let prompt = """
-            Dựa vào kịch bản phim hoạt hình / truyện tranh Trung Quốc lồng tiếng tiếng Việt sau:
-            \(titleRule)
-            1. Viết mô tả tóm tắt nội dung tập phim dài 2-3 câu tiếng Việt hấp dẫn, có chứa tự nhiên từ khóa tìm kiếm (hoạt hình 2D, thuyết minh, tên truyện).
-            2. Tạo 12 từ khóa (tags) tiếng Việt sát nội dung phim mà người xem YouTube hay tìm (KHÔNG spam hashtag, KHÔNG dùng từ khóa không liên quan).
-            Trả về đúng JSON hợp lệ: {"seriesTitle":"...","summary":"...","tags":["...","..."]}
-            Kịch bản:
-            \(String(sampleScript.prefix(1800)))
+            Bạn là chuyên gia SEO & thuật toán đề xuất YouTube Việt Nam chuyên về phim hoạt hình, anime, manhua/truyện tranh thuyết minh.
+            Hãy phân tích ĐỒNG THỜI các khung hình trích từ video (để nhận diện chính xác phong cách 2D/3D/anime/chibi, bối cảnh, nhân vật) VÀ kịch bản toàn tập có mốc thời gian bên dưới.
+
+            Yêu cầu:
+            - \(titleRule)
+            - hook: 1 câu mở đầu cực cuốn (15-28 từ) xuất hiện ngay 2 dòng đầu mô tả YouTube, chứa tự nhiên tên truyện + thể loại thật của video + tình tiết tò mò nhất để giữ chân người xem.
+            - summary: 3-4 câu tóm tắt mạch truyện hấp dẫn (KHÔNG spoil cái kết), mô tả đúng nhân vật, xung đột và thể loại thật (VD: xuyên không, học đường, hệ thống, tu tiên, đô thị, hài hước, dị năng...).
+            - chapters: \(includeChaptersRule)
+            - ctaQuestion: 1 câu hỏi ngắn kích thích người xem bình luận về tình tiết trong tập phim này (tăng tương tác đẩy đề xuất).
+            - hashtags: Đúng 5 hashtag viết liền không dấu, bắt đầu bằng #, khớp 100% với thể loại thật của video (VD: ["#hoathinh2d", "#xuyenkhong", "#hoathinhtrungquoc", "#thuyetminh", "#vietsub"]). TUYỆT ĐỐI KHÔNG dùng hashtag spam/không liên quan (như #fyp, #xyzbca, #xhtiktok, #hoathinh3d nếu video là 2D).
+            - tags: 12-15 từ khóa tìm kiếm tiếng Việt (không dấu #) sát nội dung video mà khán giả YouTube Việt Nam hay gõ tìm.
+
+            Trả về DUY NHẤT JSON hợp lệ theo cấu trúc:
+            {"seriesTitle":"...","hook":"...","summary":"...","chapters":[{"time":"00:00","title":"..."}],"ctaQuestion":"...","hashtags":["#..."],"tags":["..."]}
+
+            Thời lượng video: \(Self.formatChapterTimestamp(effectiveDuration))
+            Kịch bản trích đều toàn tập:
+            \(timelineScript)
             """
-            let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
+
+            var reqParts: [[String: Any]] = [["text": prompt]]
+            if let vURL = videoURL {
+                let frameB64s = Self.sampleVideoKeyframesBase64(videoURL: vURL, durationHint: effectiveDuration)
+                for b64 in frameB64s {
+                    reqParts.append([
+                        "inlineData": [
+                            "mimeType": "image/jpeg",
+                            "data": b64
+                        ]
+                    ])
+                }
+            }
+
+            let body: [String: Any] = [
+                "contents": [["parts": reqParts]],
+                "generationConfig": [
+                    "temperature": 0.55,
+                    "responseMimeType": "application/json"
+                ]
+            ]
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
-            req.timeoutInterval = 20
+            req.timeoutInterval = 35
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -388,8 +507,43 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     if coreTitle.isEmpty, let st = obj["seriesTitle"] as? String, !st.isEmpty {
                         coreTitle = st.trimmingCharacters(in: .whitespacesAndNewlines)
                     }
+                    if let hk = obj["hook"] as? String, !hk.isEmpty {
+                        hookLine = hk.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                     if let sm = obj["summary"] as? String, !sm.isEmpty {
                         descSummary = sm.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if let cq = obj["ctaQuestion"] as? String, !cq.isEmpty {
+                        ctaQuestion = cq.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if let chArr = obj["chapters"] as? [[String: Any]] {
+                        var parsedCh: [(time: String, title: String)] = []
+                        for item in chArr {
+                            let tm = (item["time"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let tt = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !tm.isEmpty && !tt.isEmpty {
+                                parsedCh.append((time: tm, title: tt))
+                            }
+                        }
+                        if parsedCh.count >= 3 && (parsedCh.first?.time == "00:00" || parsedCh.first?.time == "0:00") {
+                            chapters = Array(parsedCh.prefix(6))
+                        }
+                    }
+                    if let ht = obj["hashtags"] as? [String], !ht.isEmpty {
+                        var validHT: [String] = []
+                        var seenHT = Set<String>()
+                        for rawH in ht {
+                            let cleanH = rawH.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .replacingOccurrences(of: " ", with: "")
+                            let withHash = cleanH.hasPrefix("#") ? cleanH : "#\(cleanH)"
+                            let key = withHash.lowercased()
+                            if withHash.count >= 3 && !seenHT.contains(key) {
+                                seenHT.insert(key)
+                                validHT.append(withHash)
+                            }
+                            if validHT.count >= 5 { break }
+                        }
+                        dynamicHashtags = validHT
                     }
                     if let t = obj["tags"] as? [String], !t.isEmpty {
                         tags = t
@@ -418,7 +572,6 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             "hoạt hình thuyết minh",
             "phim hoạt hình vietsub",
             "truyện tranh thuyết minh",
-            "hoạt hình hài hước",
             brand
         ]
         var mergedTags: [String] = []
@@ -438,19 +591,40 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         // Exact requested YouTube format: Tập <Số tập> | <Tên Truyện> | <Brand>
         let finalTitle = String("Tập \(epClean) | \(coreTitle) | \(brand)".prefix(98))
         let cleanSummary = descSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let desc = """
-        Tập \(epClean) | \(coreTitle) | \(brand)
+        let hashtagLine = dynamicHashtags.isEmpty
+            ? "#hoathinh2d #hoathinhtrungquoc #hoathinhthuyetminh #vietsub #phimhoathinh"
+            : dynamicHashtags.joined(separator: " ")
 
-        \(cleanSummary)
+        var sections: [String] = []
+        if !hookLine.isEmpty {
+            sections.append("🔥 \(hookLine)\n🎬 Tập \(epClean) | \(coreTitle) | \(brand)")
+        } else {
+            sections.append("🎬 Tập \(epClean) | \(coreTitle) | \(brand)")
+        }
 
-        Mình là \(brand) đây, chúc mọi người xem phim hoạt hình thuyết minh vui vẻ! Nhớ bấm Đăng Ký kênh và bật chuông thông báo để xem các tập mới nhất nhé.
+        if !cleanSummary.isEmpty {
+            sections.append("📖 Nội dung tập \(epClean):\n\(cleanSummary)")
+        }
 
-        #hoathinh2d #hoathinhtrungquoc #hoathinhthuyetminh #vietsub #phimhoathinh
+        if !chapters.isEmpty {
+            let chLines = chapters.map { "\($0.time) \($0.title)" }.joined(separator: "\n")
+            sections.append("⏱️ Mốc thời gian nổi bật:\n\(chLines)")
+        }
 
+        if !ctaQuestion.isEmpty {
+            sections.append("💬 \(ctaQuestion)\n👉 Mình là \(brand) đây! Nhớ bấm Đăng Ký kênh và bật chuông thông báo để không bỏ lỡ các tập mới nhất nhé.")
+        } else {
+            sections.append("👉 Mình là \(brand) đây, chúc mọi người xem phim hoạt hình thuyết minh vui vẻ! Nhớ bấm Đăng Ký kênh và bật chuông thông báo để xem các tập mới nhất nhé.")
+        }
+
+        sections.append(hashtagLine)
+        sections.append("""
         © Copyright by \(brand) - Do not reup!
         © All Music, Pictures, Videos and Sounds That Appear In This Video Are Owned By Their Respective Owners.
         © Copyright Disclaimer Under Section 107 of the Copyright Act 1976, allowance is made for 'fair use' for purposes such as criticism, comment, news reporting, teaching, scholarship, and research.
-        """
+        """)
+
+        let desc = sections.joined(separator: "\n\n")
         return YouTubeMetadata(title: finalTitle, description: desc, tags: mergedTags)
     }
 

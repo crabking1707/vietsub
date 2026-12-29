@@ -562,14 +562,16 @@ final class VideoProcessingEngine: ObservableObject {
 
                 if autoYT || autoTikTok || autoFacebook {
                     stage = .publishingYouTube
-                    statusDetail = "Đang tạo Tiêu đề & Thumbnail 1280x720 dùng chung YouTube + TikTok..."
+                    statusDetail = "Đang phân tích video & tạo Mô tả chuẩn đề xuất YouTube + Thumbnail 1280x720..."
                     let meta = await YouTubeManager.generateMetadata(
                         segments: allGlobalSegments,
                         watermarkText: watermarkText,
                         episodeInput: ytEpisode,
                         seriesTitleInput: ytSeriesTitle,
                         fallbackBaseName: baseName,
-                        geminiAPIKey: geminiKey
+                        geminiAPIKey: geminiKey,
+                        videoURL: finalVideoURL,
+                        videoDuration: max(globalOutputCursor, totalDuration)
                     )
                     let thumbPath = FileStorageManager.shared.thumbnailsFolderURL.appendingPathComponent("\(baseName)_thumb.jpg")
                     let thumbURL = await YouTubeManager.generateThumbnail(
