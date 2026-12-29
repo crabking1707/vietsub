@@ -2509,6 +2509,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             "status": [
                 "privacyStatus": privacyStatus,
                 "selfDeclaredMadeForKids": false,
+                "containsSyntheticMedia": true,
                 "embeddable": true,
                 "publicStatsViewable": true
             ]
