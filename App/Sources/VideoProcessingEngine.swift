@@ -193,6 +193,9 @@ final class VideoProcessingEngine: ObservableObject {
         let ttClientKey = rawTTKey.isEmpty ? "sbawf1vzm820rmrpqp" : rawTTKey
         let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let ttPrivacy = settings.tiktokPrivacyLevel
+        let autoFacebook = settings.autoUploadFacebook
+        let fbPageID = settings.facebookPageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fbPageToken = settings.facebookPageAccessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let customMusicURLs = settings.resolvedCustomMusicURLs()
         let customMusicVolume = Float(settings.customMusicVolume)
         let turboRenderMode = settings.turboRenderMode
