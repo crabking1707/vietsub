@@ -229,6 +229,10 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
             "app.bilibili.com",
             "dl.hdslb.com",
             "ulink.bilibili.com",
+            "bilibili.tv",
+            "www.bilibili.tv",
+            "intl.bilibili.com",
+            "global.bilibili.com",
             "z.douyin.com",
             "d.douyin.com",
             "apps.douyin.com"
@@ -548,7 +552,11 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                     if (bvFound) {
                         e.preventDefault();
                         e.stopImmediatePropagation();
-                        window.location.href = 'https://m.bilibili.com/video/' + bvFound;
+                        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
+                            window.webkit.messageHandlers.videoSniffer.postMessage({
+                                pageUrl: 'https://m.bilibili.com/video/' + bvFound
+                            });
+                        }
                         return false;
                     }
                 }, true);
@@ -606,6 +614,11 @@ struct DouyinBrowserView: View {
     @State private var isMerging: Bool = false
     @State private var mergeProgressText: String = ""
     @State private var lastInjectedBiliKey: String = ""
+    @State private var showInlineBiliPlayer: Bool = false
+    @State private var inlineBiliPlayer: AVPlayer? = nil
+    @State private var inlineBiliTitle: String = ""
+    @State private var inlineBiliLoading: Bool = false
+    @State private var inlineBiliError: String = ""
 
     private let topics: [DouyinTopicChip] = [
         DouyinTopicChip(label: "Hàn Bối Tháp / Chibi", zhQuery: "沙雕动画 合集"),
@@ -766,6 +779,65 @@ struct DouyinBrowserView: View {
                 .padding(.vertical, 8)
                 .background(Color(UIColor.secondarySystemBackground))
 
+                // Native 16:9 Inline Bilibili Player (bypasses m.bilibili.com grey TV box & bilibili.tv "Phát ngay" stub!)
+                if platform == .bilibili && showInlineBiliPlayer {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.tv.fill")
+                                .font(.caption)
+                                .foregroundColor(.pink)
+                            Text(inlineBiliTitle.isEmpty ? "Đang tải video Bili Trung..." : inlineBiliTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Spacer()
+                            if !inlineBiliError.isEmpty {
+                                Button("Thử lại") {
+                                    lastInjectedBiliKey = ""
+                                    autoInjectBilibiliPlayerIfNeeded(for: biliWeb.currentPageURL)
+                                }
+                                .font(.caption2.weight(.bold))
+                                .foregroundColor(.cyan)
+                            }
+                            Button {
+                                inlineBiliPlayer?.pause()
+                                inlineBiliPlayer = nil
+                                showInlineBiliPlayer = false
+                                lastInjectedBiliKey = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.92))
+
+                        ZStack {
+                            Color.black
+                            if let p = inlineBiliPlayer {
+                                VideoPlayer(player: p)
+                            } else if inlineBiliLoading {
+                                VStack(spacing: 8) {
+                                    ProgressView().tint(.pink)
+                                    Text("Đang mở luồng MP4 Bili Trung...")
+                                        .font(.caption)
+                                        .foregroundColor(.white.opacity(0.85))
+                                }
+                            } else if !inlineBiliError.isEmpty {
+                                Text(inlineBiliError)
+                                    .font(.caption)
+                                    .foregroundColor(.orange)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 16)
+                            }
+                        }
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    }
+                    .background(Color.black)
+                }
+
                 // Two Independent Persistent Web Browsers (Douyin & Bili Trung stay alive when switching!)
                 ZStack(alignment: .top) {
                     DouyinWebViewRepresentable(controller: douyinWeb)
@@ -877,6 +949,14 @@ struct DouyinBrowserView: View {
             .navigationBarHidden(true)
             .onChange(of: biliWeb.currentPageURL) { newURL in
                 autoInjectBilibiliPlayerIfNeeded(for: newURL)
+            }
+            .onChange(of: platform) { newPlatform in
+                if newPlatform != .bilibili {
+                    inlineBiliPlayer?.pause()
+                }
+            }
+            .onDisappear {
+                inlineBiliPlayer?.pause()
             }
             .sheet(isPresented: $showQueueSheet) {
                 queueSheetView
@@ -1131,7 +1211,7 @@ struct DouyinBrowserView: View {
         }
     }
 
-    // MARK: - Auto-Inject Real HTML5 Player Inside Bilibili Mobile Pages (Bypasses "请至哔哩哔哩APP内体验")
+    // MARK: - Native Inline 16:9 Bilibili Player (Bypasses m.bilibili.com grey TV box & bilibili.tv stub!)
     private func autoInjectBilibiliPlayerIfNeeded(for pageURL: String) {
         let trimmed = pageURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("bilibili.com/video/") || trimmed.contains("b23.tv") else {
@@ -1140,87 +1220,63 @@ struct DouyinBrowserView: View {
         Task {
             guard let biliID = await resolveBilibiliVideoID(from: trimmed) else { return }
             let key = "\(biliID.display)_p\(biliID.pageIndex)"
-            let alreadyInjected = await MainActor.run { self.lastInjectedBiliKey == key }
-            if alreadyInjected { return }
-            await MainActor.run { self.lastInjectedBiliKey = key }
-
-            let cookieHeader = await biliWeb.fetchCookieHeader(for: "https://www.bilibili.com/")
-            guard let (mp4List, title) = try? await fetchBilibiliHTML5MP4(
-                bvid: biliID.bvid,
-                aid: biliID.aid,
-                pageIndex: biliID.pageIndex,
-                cookieHeader: cookieHeader
-            ), !mp4List.isEmpty else {
-                await MainActor.run { self.lastInjectedBiliKey = "" }
-                return
+            let alreadyLoaded = await MainActor.run {
+                self.lastInjectedBiliKey == key && self.showInlineBiliPlayer && self.inlineBiliPlayer != nil
             }
-
-            let sourcesJSON: String = {
-                if let d = try? JSONSerialization.data(withJSONObject: mp4List),
-                   let s = String(data: d, encoding: .utf8) {
-                    return s
-                }
-                return "[]"
-            }()
+            if alreadyLoaded { return }
 
             await MainActor.run {
-                self.biliWeb.detectedVideoURL = mp4List[0]
-                if !title.isEmpty {
-                    self.biliWeb.detectedTitle = title
+                self.lastInjectedBiliKey = key
+                self.showInlineBiliPlayer = true
+                self.inlineBiliLoading = true
+                self.inlineBiliError = ""
+                self.inlineBiliPlayer?.pause()
+                self.inlineBiliPlayer = nil
+            }
+
+            let cookieHeader = await biliWeb.fetchCookieHeader(for: "https://www.bilibili.com/")
+            do {
+                let (mp4List, title) = try await fetchBilibiliHTML5MP4(
+                    bvid: biliID.bvid,
+                    aid: biliID.aid,
+                    pageIndex: biliID.pageIndex,
+                    cookieHeader: cookieHeader
+                )
+                guard let firstURLStr = mp4List.first, let streamURL = URL(string: firstURLStr) else {
+                    throw NSError(domain: "Bilibili", code: 404, userInfo: [NSLocalizedDescriptionKey: "Không lấy được luồng MP4 từ Bilibili."])
                 }
-                let injectJS = #"""
-                (function() {
-                    var urls = __CUA_URLS__;
-                    if (!urls || !urls.length) return;
-                    var existing = document.getElementById('cua-bili-native-video');
-                    if (existing && existing.getAttribute('data-key') === '__CUA_KEY__') return;
 
-                    var wrap = document.getElementById('cua-bili-native-wrap');
-                    if (!wrap) {
-                        wrap = document.createElement('div');
-                        wrap.id = 'cua-bili-native-wrap';
-                        wrap.style.cssText = 'position:relative;width:100%;aspect-ratio:16/9;background:#000;z-index:9999;overflow:hidden;';
+                await MainActor.run {
+                    self.biliWeb.detectedVideoURL = firstURLStr
+                    if !title.isEmpty {
+                        self.biliWeb.detectedTitle = title
+                        self.inlineBiliTitle = title
                     }
-                    wrap.innerHTML = '';
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                    try? AVAudioSession.sharedInstance().setActive(true)
 
-                    var v = document.createElement('video');
-                    v.id = 'cua-bili-native-video';
-                    v.setAttribute('data-key', '__CUA_KEY__');
-                    v.setAttribute('controls', '');
-                    v.setAttribute('playsinline', '');
-                    v.setAttribute('webkit-playsinline', '');
-                    v.setAttribute('preload', 'auto');
-                    v.style.cssText = 'width:100%;height:100%;background:#000;object-fit:contain;display:block;';
-                    for (var i = 0; i < urls.length; i++) {
-                        var s = document.createElement('source');
-                        s.src = urls[i];
-                        s.type = 'video/mp4';
-                        v.appendChild(s);
+                    var headers: [String: String] = [
+                        "Referer": "https://www.bilibili.com/",
+                        "Origin": "https://www.bilibili.com",
+                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+                    ]
+                    if !cookieHeader.isEmpty {
+                        headers["Cookie"] = cookieHeader
                     }
-                    v.src = urls[0];
-                    wrap.appendChild(v);
-
-                    var host = document.querySelector('.m-video-player, .player-container, .mplayer, .m-video-player-wrap, .video-player');
-                    if (host) {
-                        host.innerHTML = '';
-                        host.style.setProperty('background', '#000', 'important');
-                        host.style.setProperty('padding', '0', 'important');
-                        host.appendChild(wrap);
-                    } else if (document.body) {
-                        var nav = document.querySelector('.m-navbar, header, nav');
-                        if (nav && nav.parentNode) {
-                            nav.parentNode.insertBefore(wrap, nav.nextSibling);
-                        } else {
-                            document.body.insertBefore(wrap, document.body.firstChild);
-                        }
-                    }
-                    try { v.load(); } catch (e) {}
-                })();
-                """#
-                .replacingOccurrences(of: "__CUA_URLS__", with: sourcesJSON)
-                .replacingOccurrences(of: "__CUA_KEY__", with: key)
-
-                self.biliWeb.webView?.evaluateJavaScript(injectJS, completionHandler: nil)
+                    let asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                    let item = AVPlayerItem(asset: asset)
+                    let player = AVPlayer(playerItem: item)
+                    self.inlineBiliPlayer = player
+                    self.inlineBiliLoading = false
+                    self.inlineBiliError = ""
+                    player.play()
+                }
+            } catch {
+                await MainActor.run {
+                    self.inlineBiliLoading = false
+                    self.inlineBiliError = "Không mở được video Bilibili: \(error.localizedDescription)"
+                    self.lastInjectedBiliKey = ""
+                }
             }
         }
     }

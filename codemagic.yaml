@@ -15,14 +15,29 @@ workflows:
       - name: Build & Package ESign-Ready IPA
         script: |
           rm -rf build Payload CuaVietsub.ipa CuaVietsub_IPA.zip
-          xcodebuild             -project CuaVietsub.xcodeproj             -scheme CuaVietsub             -configuration Release             -sdk iphoneos             -derivedDataPath build             ARCHS=arm64             ONLY_ACTIVE_ARCH=NO             CODE_SIGN_IDENTITY=""             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             build
+          xcodebuild \
+            -project CuaVietsub.xcodeproj \
+            -scheme CuaVietsub \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+          APP_PATH="build/Build/Products/Release-iphoneos/CuaVietsub.app"
           mkdir -p Payload
-          ditto "build/Build/Products/Release-iphoneos/CuaVietsub.app" "Payload/CuaVietsub.app"
-          chmod +x "Payload/CuaVietsub.app/CuaVietsub"
-          codesign --force --deep --sign - "Payload/CuaVietsub.app" || true
-          zip -ry CuaVietsub.ipa Payload
-          zip -q CuaVietsub_IPA.zip CuaVietsub.ipa
+          cp -r "$APP_PATH" Payload/
+          rm -rf Payload/CuaVietsub.app/_CodeSignature Payload/CuaVietsub.app/embedded.mobileprovision
+          xattr -cr Payload/CuaVietsub.app || true
+          chmod +x Payload/CuaVietsub.app/CuaVietsub
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/CuaVietsub.app/Info.plist
+          zip -qr -X CuaVietsub.ipa Payload
+          zip -q -X CuaVietsub_IPA.zip CuaVietsub.ipa
+          unzip -t CuaVietsub.ipa | tail -n 5
           ls -lh CuaVietsub.ipa CuaVietsub_IPA.zip
     artifacts:
       - CuaVietsub_IPA.zip
-      - CuaVietsub.ipa
