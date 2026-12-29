@@ -100,7 +100,7 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
         }
     }
 
-    private static let activeVideoScanJS = """
+    private static let activeVideoScanJS = #"""
     (function() {
         function isMediaUrl(u) {
             if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return false;
@@ -167,7 +167,7 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
         }
         return payload;
     })();
-    """
+    """#
 
     func scanActiveVideoNow() {
         webView?.evaluateJavaScript(Self.activeVideoScanJS, completionHandler: nil)
@@ -341,7 +341,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
-        let snifferJS = """
+        let snifferJS = #"""
         (function() {
             if (window.__cuaSnifferInstalled) return;
             window.__cuaSnifferInstalled = true;
@@ -452,7 +452,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                 }
             }, 1000);
         })();
-        """
+        """#
         let antiJumpJS = """
         (function() {
             var badPatterns = ['bilibili://', 'snssdk', 'itms-apps', 'apps.apple.com', 'itunes.apple.com', 'd.bilibili.com', 'app.bilibili.com', 'dl.hdslb.com', 'ulink.bilibili.com', '/download', 'callapp', 'openapp'];
