@@ -2596,7 +2596,7 @@ struct DouyinBrowserView: View {
         for pat in rangePatterns {
             stripped = stripped.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
         }
-        stripped = stripped.replacingOccurrences(of: "\s+", with: " ", options: .regularExpression)
+        stripped = stripped.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let toTranslate = stripped.isEmpty ? cleaned : stripped
 
