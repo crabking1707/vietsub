@@ -103,67 +103,36 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
 
     private static let activeVideoScanJS = #"""
     (function() {
-        function isMediaUrl(u) {
-            if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return false;
-            var l = u.toLowerCase();
-            if (l.indexOf('.jpg') !== -1 || l.indexOf('.png') !== -1 || l.indexOf('.webp') !== -1 || l.indexOf('.js') !== -1 || l.indexOf('.css') !== -1) return false;
-            return l.indexOf('douyinvod') !== -1 || l.indexOf('zjcdn') !== -1 || l.indexOf('amemv') !== -1 ||
-                   l.indexOf('bytecdn') !== -1 || l.indexOf('toutiaovod') !== -1 || l.indexOf('snssdk') !== -1 ||
-                   l.indexOf('bytevcloud') !== -1 || l.indexOf('volccdn') !== -1 || l.indexOf('bilivideo') !== -1 ||
-                   l.indexOf('akamaized') !== -1 || l.indexOf('upos-') !== -1 || l.indexOf('.mp4') !== -1 ||
-                   l.indexOf('video_id=') !== -1 || l.indexOf('mime_type=video') !== -1 || l.indexOf('/video/tos/') !== -1;
+        if (typeof window.__cuaFindActiveVideo === 'function') {
+            return window.__cuaFindActiveVideo(true);
         }
-        var best = '';
-        var bestTitle = document.title || '';
-        // 1. Ưu tiên <video> đang phát hoặc nằm giữa màn hình có link HTTP trực tiếp
+        var payload = { videoUrl: '', title: document.title || '', pageUrl: window.location.href || '' };
         var vids = Array.from(document.querySelectorAll('video'));
-        var centerY = window.innerHeight / 2;
-        var bestDist = 999999;
+        var vw = window.innerWidth || 390, vh = window.innerHeight || 844;
+        var bestVid = null, bestScore = -1e9;
         for (var i = 0; i < vids.length; i++) {
             var v = vids[i];
-            var s = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
-            var rect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
-            var dist = rect ? Math.abs((rect.top + rect.bottom) / 2 - centerY) : 9999;
-            if (s && s.indexOf('http') === 0) {
-                if (!v.paused && dist < bestDist) { best = s; bestDist = dist; }
-                else if (!best) { best = s; }
-            }
+            var r = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+            if (!r || r.width < 60 || r.height < 60) continue;
+            var visW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+            var visH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+            if (visW < 40 || visH < 40) continue;
+            var sc = (visW * visH) / 100
+                + ((!v.paused && !v.ended) ? 50000 : 0)
+                + ((v.currentTime && v.currentTime > 0.1) ? 15000 : 0)
+                + ((v.duration && isFinite(v.duration) && v.duration > 1) ? 5000 : 0)
+                - Math.abs((r.top + r.bottom) / 2 - vh / 2) * 2;
+            if (sc > bestScore) { bestScore = sc; bestVid = v; }
         }
-        // 2. Nếu video dùng blob: (MSE trên Douyin mới), lấy link MP4 thật đã bắt từ fetch/XHR
-        if (!best && window.__cuaLastMediaUrl && isMediaUrl(window.__cuaLastMediaUrl)) {
-            best = window.__cuaLastMediaUrl;
-            if (window.__cuaLastTitle) bestTitle = window.__cuaLastTitle;
+        if (bestVid) {
+            var s = bestVid.currentSrc || bestVid.src || (bestVid.querySelector('source') ? bestVid.querySelector('source').src : '');
+            if (s && s.indexOf('http') === 0) payload.videoUrl = s;
         }
-        // 3. Quét performance resource entries (mới nhất trước)
-        if (!best && window.performance && performance.getEntriesByType) {
-            var entries = performance.getEntriesByType('resource') || [];
-            for (var j = entries.length - 1; j >= 0; j--) {
-                var n = entries[j] && entries[j].name ? entries[j].name : '';
-                if (isMediaUrl(n)) { best = n; break; }
-            }
+        if (!payload.videoUrl) {
+            var m = (window.location.href || '').match(/(?:video|note|modal_id=)\/?(\d{15,22})/);
+            if (m && m[1]) payload.videoUrl = 'https://www.douyin.com/video/' + m[1];
         }
-        // 4. Trích xuất aweme_id từ URL hiện tại hoặc DOM gần video đang phát để tách MP4 qua iesdouyin
-        if (!best) {
-            var href = window.location.href || '';
-            var m = href.match(/(?:video|note|modal_id=)\/?(\d{15,22})/);
-            if (m && m[1]) {
-                best = 'https://www.douyin.com/video/' + m[1];
-            } else if (window.__cuaLastAwemeId) {
-                best = 'https://www.douyin.com/video/' + window.__cuaLastAwemeId;
-            } else {
-                var links = document.querySelectorAll('a[href*="/video/"], [data-aweme-id], [data-e2e-vid]');
-                for (var k = 0; k < links.length; k++) {
-                    var el = links[k];
-                    var attrId = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid') || '';
-                    if (/^\d{15,22}$/.test(attrId)) { best = 'https://www.douyin.com/video/' + attrId; break; }
-                    var lh = el.getAttribute('href') || '';
-                    var lm = lh.match(/\/video\/(\d{15,22})/);
-                    if (lm && lm[1]) { best = 'https://www.douyin.com/video/' + lm[1]; break; }
-                }
-            }
-        }
-        var payload = { videoUrl: best || '', title: bestTitle, pageUrl: window.location.href || '' };
-        if (best && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
+        if (payload.videoUrl && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
             window.webkit.messageHandlers.videoSniffer.postMessage(payload);
         }
         return payload;
@@ -356,56 +325,352 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
         (function() {
             if (window.__cuaSnifferInstalled) return;
             window.__cuaSnifferInstalled = true;
+            window.__cuaAwemeMap = window.__cuaAwemeMap || {};
+            window.__cuaUrlToAweme = window.__cuaUrlToAweme || {};
+
             function isMediaUrl(u) {
                 if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return false;
                 var l = u.toLowerCase();
-                if (l.indexOf('.jpg') !== -1 || l.indexOf('.png') !== -1 || l.indexOf('.webp') !== -1 || l.indexOf('.js') !== -1 || l.indexOf('.css') !== -1) return false;
+                if (l.indexOf('.jpg') !== -1 || l.indexOf('.jpeg') !== -1 || l.indexOf('.png') !== -1 ||
+                    l.indexOf('.webp') !== -1 || l.indexOf('.gif') !== -1 || l.indexOf('.js') !== -1 ||
+                    l.indexOf('.css') !== -1 || l.indexOf('.woff') !== -1) return false;
                 return l.indexOf('douyinvod') !== -1 || l.indexOf('zjcdn') !== -1 || l.indexOf('amemv') !== -1 ||
                        l.indexOf('bytecdn') !== -1 || l.indexOf('toutiaovod') !== -1 || l.indexOf('snssdk') !== -1 ||
                        l.indexOf('bytevcloud') !== -1 || l.indexOf('volccdn') !== -1 || l.indexOf('bilivideo') !== -1 ||
                        l.indexOf('akamaized') !== -1 || l.indexOf('upos-') !== -1 || l.indexOf('.mp4') !== -1 ||
                        l.indexOf('video_id=') !== -1 || l.indexOf('mime_type=video') !== -1 || l.indexOf('/video/tos/') !== -1;
             }
-            function report(url, customTitle) {
-                if (!url || typeof url !== 'string' || url.indexOf('http') !== 0) return;
-                if (isMediaUrl(url) || url.indexOf('douyin.com/video/') !== -1) {
-                    if (isMediaUrl(url)) window.__cuaLastMediaUrl = url;
-                    if (customTitle) window.__cuaLastTitle = customTitle;
-                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
-                        window.webkit.messageHandlers.videoSniffer.postMessage({
-                            videoUrl: url,
-                            title: customTitle || window.__cuaLastTitle || document.title || '',
-                            pageUrl: window.location.href || ''
-                        });
+
+            function cleanTitle(t) {
+                if (!t || typeof t !== 'string') return '';
+                return t.replace(/\s+/g, ' ').trim().slice(0, 120);
+            }
+
+            function isGenericSearchTitle(t) {
+                if (!t) return true;
+                var l = t.toLowerCase();
+                return l.indexOf('抖音搜索') !== -1 || l.indexOf('抖音-记录美好生活') !== -1 ||
+                       l === '抖音' || l.indexOf('douyin') === 0 || l.indexOf('搜索') === 0;
+            }
+
+            function indexAwemeItem(item) {
+                if (!item || typeof item !== 'object') return;
+                var id = item.aweme_id || item.awemeId || item.item_id;
+                if (!id) return;
+                id = String(id);
+                if (!/^\d{15,22}$/.test(id)) return;
+                var desc = cleanTitle(item.desc || item.title || '');
+                var rawDur = (item.video && item.video.duration) || item.duration || 0;
+                var durSec = (typeof rawDur === 'number' && rawDur > 0) ? (rawDur >= 1000 ? rawDur / 1000.0 : rawDur) : 0;
+                var urls = [];
+                if (item.video) {
+                    if (item.video.play_addr && Array.isArray(item.video.play_addr.url_list)) {
+                        urls = urls.concat(item.video.play_addr.url_list);
+                    }
+                    if (Array.isArray(item.video.bit_rate) && item.video.bit_rate.length > 0) {
+                        for (var b = 0; b < item.video.bit_rate.length; b++) {
+                            var br = item.video.bit_rate[b];
+                            if (br && br.play_addr && Array.isArray(br.play_addr.url_list)) {
+                                urls = urls.concat(br.play_addr.url_list);
+                            }
+                        }
+                    }
+                    if (item.video.download_addr && Array.isArray(item.video.download_addr.url_list)) {
+                        urls = urls.concat(item.video.download_addr.url_list);
                     }
                 }
+                var bestUrl = '';
+                for (var u = 0; u < urls.length; u++) {
+                    if (urls[u] && typeof urls[u] === 'string' && urls[u].indexOf('http') === 0) {
+                        if (!bestUrl) bestUrl = urls[u];
+                        window.__cuaUrlToAweme[urls[u]] = id;
+                    }
+                }
+                var prev = window.__cuaAwemeMap[id] || {};
+                window.__cuaAwemeMap[id] = {
+                    id: id,
+                    url: bestUrl || prev.url || '',
+                    title: desc || prev.title || '',
+                    durationSec: durSec || prev.durationSec || 0,
+                    updatedAt: Date.now()
+                };
             }
+
+            // Lập chỉ mục TẤT CẢ video trong phản hồi API Douyin (KHÔNG báo cáo mù list[0] hay preload)
             function extractFromDouyinText(txt) {
                 if (!txt || txt.length < 40) return;
                 try {
                     var j = JSON.parse(txt);
-                    var list = j.aweme_list || (j.aweme_detail ? [j.aweme_detail] : (j.data && j.data.aweme_list ? j.data.aweme_list : []));
-                    if (list && list.length > 0) {
-                        var item = list[0];
-                        if (item && item.aweme_id) window.__cuaLastAwemeId = String(item.aweme_id);
-                        if (item && item.desc) window.__cuaLastTitle = String(item.desc).slice(0, 80);
-                        var urls = item && item.video && item.video.play_addr && item.video.play_addr.url_list;
-                        if (urls && urls.length > 0 && urls[0]) {
-                            report(urls[0], item.desc || '');
+                    if (!j || typeof j !== 'object') return;
+                    if (j.aweme_detail) indexAwemeItem(j.aweme_detail);
+                    if (j.aweme_info) indexAwemeItem(j.aweme_info);
+                    if (Array.isArray(j.aweme_list)) {
+                        for (var i = 0; i < j.aweme_list.length; i++) indexAwemeItem(j.aweme_list[i]);
+                    }
+                    if (j.data && Array.isArray(j.data.aweme_list)) {
+                        for (var k = 0; k < j.data.aweme_list.length; k++) indexAwemeItem(j.data.aweme_list[k]);
+                    }
+                    if (Array.isArray(j.data)) {
+                        for (var d = 0; d < j.data.length; d++) {
+                            var entry = j.data[d];
+                            if (!entry || typeof entry !== 'object') continue;
+                            if (entry.aweme_info) indexAwemeItem(entry.aweme_info);
+                            if (entry.aweme_id) indexAwemeItem(entry);
+                            if (Array.isArray(entry.aweme_list)) {
+                                for (var m = 0; m < entry.aweme_list.length; m++) indexAwemeItem(entry.aweme_list[m]);
+                            }
+                            if (entry.aweme_mix_info && Array.isArray(entry.aweme_mix_info.aweme_list)) {
+                                for (var x = 0; x < entry.aweme_mix_info.aweme_list.length; x++) indexAwemeItem(entry.aweme_mix_info.aweme_list[x]);
+                            }
+                        }
+                    }
+                    if (j.cards && Array.isArray(j.cards)) {
+                        for (var c = 0; c < j.cards.length; c++) {
+                            if (j.cards[c] && j.cards[c].aweme) {
+                                try { indexAwemeItem(typeof j.cards[c].aweme === 'string' ? JSON.parse(j.cards[c].aweme) : j.cards[c].aweme); } catch (e2) {}
+                            }
                         }
                     }
                 } catch (e) {}
             }
-            // Hook fetch để bắt link MP4 thật khi Douyin dùng blob: MSE
+
+            function getVisibleActiveVideo() {
+                var vids = Array.from(document.querySelectorAll('video'));
+                var vw = window.innerWidth || 390;
+                var vh = window.innerHeight || 844;
+                var bestVid = null;
+                var bestScore = -1e9;
+                for (var i = 0; i < vids.length; i++) {
+                    var v = vids[i];
+                    var r = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+                    if (!r || r.width < 60 || r.height < 60) continue;
+                    var visW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+                    var visH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+                    if (visW < 40 || visH < 40) continue;
+                    try {
+                        var cs = window.getComputedStyle(v);
+                        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+                    } catch (e) {}
+                    var s = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
+                    var distY = Math.abs((r.top + r.bottom) / 2 - vh / 2);
+                    var score = (visW * visH) / 100
+                        + ((!v.paused && !v.ended) ? 50000 : 0)
+                        + ((v.currentTime && v.currentTime > 0.1) ? 15000 : 0)
+                        + ((v.duration && isFinite(v.duration) && v.duration > 1) ? 5000 : 0)
+                        + ((s && s.indexOf('http') === 0) ? 2000 : 0)
+                        - distY * 2;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestVid = v;
+                    }
+                }
+                return bestVid;
+            }
+
+            function extractAwemeIdFromAncestors(el) {
+                var cur = el;
+                for (var depth = 0; depth < 12 && cur && cur !== document.body; depth++) {
+                    if (cur.getAttribute) {
+                        var attrs = ['data-aweme-id', 'data-e2e-vid', 'data-vid', 'data-item-id', 'aweme-id'];
+                        for (var a = 0; a < attrs.length; a++) {
+                            var val = cur.getAttribute(attrs[a]) || '';
+                            if (/^\d{15,22}$/.test(val)) return val;
+                        }
+                        var idAttr = cur.getAttribute('id') || '';
+                        var im = idAttr.match(/(\d{15,22})/);
+                        if (im && im[1]) return im[1];
+                    }
+                    // Chỉ quét link /video/ bên trong thẻ card chứa đúng 1 video này
+                    if (depth <= 6 && cur.querySelectorAll) {
+                        var vCount = cur.querySelectorAll('video').length;
+                        if (vCount === 1) {
+                            var link = cur.querySelector('a[href*="/video/"]');
+                            if (link) {
+                                var lh = link.getAttribute('href') || '';
+                                var lm = lh.match(/\/video\/(\d{15,22})/);
+                                if (lm && lm[1]) return lm[1];
+                            }
+                        }
+                    }
+                    // Thử đọc awemeId từ React props/fiber nếu Douyin ẩn trên DOM
+                    try {
+                        var keys = Object.keys(cur);
+                        for (var k = 0; k < keys.length; k++) {
+                            var kn = keys[k];
+                            if (kn.indexOf('__reactProps$') === 0 || kn.indexOf('__reactFiber$') === 0) {
+                                var obj = cur[kn];
+                                var cand = obj && (obj.awemeId || obj.aweme_id ||
+                                    (obj.awemeInfo && (obj.awemeInfo.awemeId || obj.awemeInfo.aweme_id)) ||
+                                    (obj.memoizedProps && (obj.memoizedProps.awemeId || obj.memoizedProps.aweme_id ||
+                                        (obj.memoizedProps.awemeInfo && (obj.memoizedProps.awemeInfo.awemeId || obj.memoizedProps.awemeInfo.aweme_id)) ||
+                                        (obj.memoizedProps.data && (obj.memoizedProps.data.awemeId || obj.memoizedProps.data.aweme_id)))));
+                                if (cand && /^\d{15,22}$/.test(String(cand))) return String(cand);
+                            }
+                        }
+                    } catch (e) {}
+                    cur = cur.parentElement;
+                }
+                return '';
+            }
+
+            function extractCardTitle(el) {
+                var cur = el;
+                for (var depth = 0; depth < 8 && cur && cur !== document.body; depth++) {
+                    if (cur.querySelectorAll && cur.querySelectorAll('video').length === 1) {
+                        var sels = ['[data-e2e="video-desc"]', '[data-e2e="detail-video-info"] h1', '[class*="video-info-detail"]', '[class*="desc"]', 'h1'];
+                        for (var s = 0; s < sels.length; s++) {
+                            var node = cur.querySelector(sels[s]);
+                            if (node && node.innerText) {
+                                var txt = cleanTitle(node.innerText);
+                                if (txt.length >= 4 && !isGenericSearchTitle(txt)) return txt;
+                            }
+                        }
+                    }
+                    cur = cur.parentElement;
+                }
+                return '';
+            }
+
+            function matchByDuration(targetDurSec) {
+                if (!targetDurSec || !isFinite(targetDurSec) || targetDurSec < 2) return null;
+                var map = window.__cuaAwemeMap || {};
+                var ids = Object.keys(map);
+                var best = null;
+                var bestDiff = 3.5; // sai số tối đa 3.5 giây để không bao giờ nhầm video khác
+                for (var i = 0; i < ids.length; i++) {
+                    var item = map[ids[i]];
+                    if (!item || !item.durationSec) continue;
+                    var diff = Math.abs(item.durationSec - targetDurSec);
+                    if (diff < bestDiff - 0.25 || (Math.abs(diff - bestDiff) <= 0.25 && best && item.updatedAt > best.updatedAt)) {
+                        bestDiff = diff;
+                        best = item;
+                    }
+                }
+                return best;
+            }
+
+            function findNearestVisibleDomAwemeId() {
+                var vw = window.innerWidth || 390, vh = window.innerHeight || 844;
+                var els = document.querySelectorAll('[data-aweme-id], [data-e2e-vid], a[href*="/video/"]');
+                var bestId = '', bestDist = 1e9;
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                    if (!r || r.width < 20 || r.height < 20) continue;
+                    if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
+                    var id = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid') || '';
+                    if (!/^\d{15,22}$/.test(id)) {
+                        var lh = el.getAttribute('href') || '';
+                        var lm = lh.match(/\/video\/(\d{15,22})/);
+                        id = (lm && lm[1]) ? lm[1] : '';
+                    }
+                    if (!id) continue;
+                    var dist = Math.abs((r.top + r.bottom) / 2 - vh / 2);
+                    if (dist < bestDist) { bestDist = dist; bestId = id; }
+                }
+                return bestId;
+            }
+
+            window.__cuaFindActiveVideo = function(forcePost) {
+                var pageUrl = window.location.href || '';
+                var activeVid = getVisibleActiveVideo();
+                var bestUrl = '';
+                var bestTitle = '';
+                var cardTitle = activeVid ? extractCardTitle(activeVid) : '';
+
+                // 1. Ưu tiên tuyệt đối: src HTTP trực tiếp trên chính thẻ <video> đang hiển thị
+                if (activeVid) {
+                    var directSrc = activeVid.currentSrc || activeVid.src || (activeVid.querySelector('source') ? activeVid.querySelector('source').src : '');
+                    if (directSrc && directSrc.indexOf('http') === 0 && isMediaUrl(directSrc)) {
+                        bestUrl = directSrc;
+                        var mappedId = window.__cuaUrlToAweme[directSrc] || '';
+                        if (mappedId && window.__cuaAwemeMap[mappedId] && window.__cuaAwemeMap[mappedId].title) {
+                            bestTitle = window.__cuaAwemeMap[mappedId].title;
+                        }
+                    }
+                }
+
+                // 2. Xác định aweme_id từ URL trang (modal_id / /video/) hoặc tổ tiên của activeVid
+                var hrefMatch = pageUrl.match(/(?:video|note|modal_id=)\/?(\d{15,22})/);
+                var awemeId = (activeVid ? extractAwemeIdFromAncestors(activeVid) : '') || (hrefMatch && hrefMatch[1] ? hrefMatch[1] : '');
+                if (!bestUrl && awemeId) {
+                    var itemById = window.__cuaAwemeMap[awemeId];
+                    if (itemById && itemById.url) {
+                        bestUrl = itemById.url;
+                        bestTitle = itemById.title || bestTitle;
+                    } else {
+                        bestUrl = 'https://www.douyin.com/video/' + awemeId;
+                        if (itemById && itemById.title) bestTitle = itemById.title;
+                    }
+                }
+
+                // 3. Nếu activeVid dùng blob: (MSE) và chưa có aweme_id, khớp CHÍNH XÁC theo thời lượng (duration) trong __cuaAwemeMap
+                if (!bestUrl && activeVid && activeVid.duration && isFinite(activeVid.duration) && activeVid.duration > 2) {
+                    var durMatch = matchByDuration(activeVid.duration);
+                    if (durMatch) {
+                        bestUrl = durMatch.url || ('https://www.douyin.com/video/' + durMatch.id);
+                        bestTitle = durMatch.title || bestTitle;
+                    }
+                }
+
+                // 4. Nếu vẫn chưa có và tìm được tiêu đề card trên màn hình, thử khớp trong __cuaAwemeMap
+                if (!bestUrl && cardTitle) {
+                    var mapKeys = Object.keys(window.__cuaAwemeMap || {});
+                    for (var mk = 0; mk < mapKeys.length; mk++) {
+                        var it = window.__cuaAwemeMap[mapKeys[mk]];
+                        if (it && it.title && (it.title.indexOf(cardTitle.slice(0, 18)) !== -1 || cardTitle.indexOf(it.title.slice(0, 18)) !== -1)) {
+                            bestUrl = it.url || ('https://www.douyin.com/video/' + it.id);
+                            bestTitle = it.title;
+                            break;
+                        }
+                    }
+                }
+
+                // 5. Fallback: phần tử aweme_id đang hiện gần tâm màn hình nhất (KHÔNG bao giờ lấy links[0])
+                if (!bestUrl) {
+                    var nearId = findNearestVisibleDomAwemeId();
+                    if (nearId) {
+                        var nearItem = window.__cuaAwemeMap[nearId];
+                        bestUrl = (nearItem && nearItem.url) ? nearItem.url : ('https://www.douyin.com/video/' + nearId);
+                        if (nearItem && nearItem.title) bestTitle = nearItem.title;
+                    }
+                }
+
+                // 6. Chỉ dùng performance entries khi KHÔNG có thẻ <video> nào trên màn hình (trang không phải feed Douyin)
+                if (!bestUrl && !activeVid && window.performance && performance.getEntriesByType) {
+                    var entries = performance.getEntriesByType('resource') || [];
+                    for (var j = entries.length - 1; j >= 0; j--) {
+                        var n = entries[j] && entries[j].name ? entries[j].name : '';
+                        if (isMediaUrl(n)) { bestUrl = n; break; }
+                    }
+                }
+
+                if (!bestTitle) bestTitle = cardTitle;
+                if (!bestTitle && awemeId && window.__cuaAwemeMap[awemeId] && window.__cuaAwemeMap[awemeId].title) {
+                    bestTitle = window.__cuaAwemeMap[awemeId].title;
+                }
+                if (!bestTitle && activeVid && activeVid.duration && isFinite(activeVid.duration)) {
+                    var dmTitle = matchByDuration(activeVid.duration);
+                    if (dmTitle && dmTitle.title) bestTitle = dmTitle.title;
+                }
+                if (!bestTitle) bestTitle = cleanTitle(document.title || '');
+
+                var payload = { videoUrl: bestUrl || '', title: bestTitle, pageUrl: pageUrl };
+                if ((forcePost || bestUrl) && bestUrl && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
+                    window.webkit.messageHandlers.videoSniffer.postMessage(payload);
+                }
+                return payload;
+            };
+
+            // Hook fetch CHỈ để lập chỉ mục JSON API Douyin (không báo cáo mù link preload nền)
             if (window.fetch) {
                 var origFetch = window.fetch;
                 window.fetch = function() {
                     var arg0 = arguments[0];
                     var reqUrl = (typeof arg0 === 'string') ? arg0 : (arg0 && arg0.url ? arg0.url : '');
-                    if (isMediaUrl(reqUrl)) report(reqUrl);
                     return origFetch.apply(this, arguments).then(function(resp) {
                         try {
-                            if (reqUrl && (reqUrl.indexOf('/aweme/v1/') !== -1 || reqUrl.indexOf('/aweme/detail') !== -1 || reqUrl.indexOf('feed') !== -1)) {
+                            if (reqUrl && (reqUrl.indexOf('/aweme/') !== -1 || reqUrl.indexOf('search') !== -1 || reqUrl.indexOf('feed') !== -1 || reqUrl.indexOf('mix') !== -1)) {
                                 resp.clone().text().then(extractFromDouyinText).catch(function(){});
                             }
                         } catch (e) {}
@@ -413,12 +678,12 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                     });
                 };
             }
-            // Hook XMLHttpRequest
+
+            // Hook XMLHttpRequest CHỈ để lập chỉ mục JSON API Douyin
             if (window.XMLHttpRequest) {
                 var origOpen = XMLHttpRequest.prototype.open;
                 XMLHttpRequest.prototype.open = function(m, u) {
                     this.__cuaUrl = u || '';
-                    if (isMediaUrl(u)) report(u);
                     return origOpen.apply(this, arguments);
                 };
                 var origSend = XMLHttpRequest.prototype.send;
@@ -426,7 +691,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                     this.addEventListener('load', function() {
                         try {
                             var u = this.__cuaUrl || '';
-                            if (u.indexOf('/aweme/') !== -1 || u.indexOf('feed') !== -1) {
+                            if (u.indexOf('/aweme/') !== -1 || u.indexOf('search') !== -1 || u.indexOf('feed') !== -1 || u.indexOf('mix') !== -1) {
                                 extractFromDouyinText(this.responseText || '');
                             }
                         } catch (e) {}
@@ -434,33 +699,10 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                     return origSend.apply(this, arguments);
                 };
             }
-            // Quét định kỳ <video> + performance entries + aweme_id
+
+            // Quét định kỳ 1 giây CHỈ báo cáo đúng video đang hiển thị trên màn hình
             setInterval(function() {
-                var vids = document.querySelectorAll('video');
-                for (var i = 0; i < vids.length; i++) {
-                    var v = vids[i];
-                    var s = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
-                    if (s && s.indexOf('http') === 0) {
-                        if (!v.paused || vids.length === 1) {
-                            report(s);
-                            return;
-                        }
-                    }
-                }
-                if (window.performance && performance.getEntriesByType) {
-                    var entries = performance.getEntriesByType('resource') || [];
-                    for (var j = entries.length - 1; j >= 0; j--) {
-                        var n = entries[j] && entries[j].name ? entries[j].name : '';
-                        if (isMediaUrl(n)) { report(n); return; }
-                    }
-                }
-                var href = window.location.href || '';
-                var m = href.match(/(?:video|note|modal_id=)\/?(\d{15,22})/);
-                if (m && m[1]) {
-                    report('https://www.douyin.com/video/' + m[1]);
-                } else if (window.__cuaLastAwemeId) {
-                    report('https://www.douyin.com/video/' + window.__cuaLastAwemeId);
-                }
+                try { window.__cuaFindActiveVideo(false); } catch (e) {}
             }, 1000);
         })();
         """#
