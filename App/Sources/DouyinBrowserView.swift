@@ -2044,34 +2044,61 @@ struct DouyinBrowserView: View {
     }
 
     nonisolated private static func mergeVideosSequentially(urls: [URL]) async throws -> URL {
-        let comp = AVMutableComposition()
-        guard let vTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              let aTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-            throw NSError(domain: "DouyinMerge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không tạo được track ghép video."])
+        struct ClipInfo {
+            let asset: AVURLAsset
+            let duration: CMTime
+            let videoTrack: AVAssetTrack
+            let audioTrack: AVAssetTrack?
+            let naturalSize: CGSize
+            let preferredTransform: CGAffineTransform
+            let displaySize: CGSize
+            let displayRect: CGRect
         }
 
-        var cursor = CMTime.zero
-        var firstTransform: CGAffineTransform = .identity
-        var setTransform = false
-
+        var clips: [ClipInfo] = []
         for url in urls {
             let asset = AVURLAsset(url: url)
             let dur = try await asset.load(.duration)
             guard dur.isNumeric && dur.seconds > 0.1 else { continue }
-            let range = CMTimeRange(start: .zero, duration: dur)
-            if let sv = try? await asset.loadTracks(withMediaType: .video).first {
-                try vTrack.insertTimeRange(range, of: sv, at: cursor)
-                if !setTransform {
-                    firstTransform = (try? await sv.load(.preferredTransform)) ?? .identity
-                    setTransform = true
-                }
-            }
-            if let sa = try? await asset.loadTracks(withMediaType: .audio).first {
-                try? aTrack.insertTimeRange(range, of: sa, at: cursor)
-            }
-            cursor = CMTimeAdd(cursor, dur)
+            guard let sv = try? await asset.loadTracks(withMediaType: .video).first else { continue }
+            let sa = try? await asset.loadTracks(withMediaType: .audio).first
+            let nat = (try? await sv.load(.naturalSize)) ?? CGSize(width: 1280, height: 720)
+            let prefT = (try? await sv.load(.preferredTransform)) ?? .identity
+            let dRect = CGRect(origin: .zero, size: nat).applying(prefT)
+            let dSize = CGSize(width: max(1, abs(dRect.width)), height: max(1, abs(dRect.height)))
+            clips.append(ClipInfo(
+                asset: asset,
+                duration: dur,
+                videoTrack: sv,
+                audioTrack: sa,
+                naturalSize: nat,
+                preferredTransform: prefT,
+                displaySize: dSize,
+                displayRect: dRect
+            ))
         }
-        vTrack.preferredTransform = firstTransform
+
+        guard !clips.isEmpty else {
+            throw NSError(domain: "DouyinMerge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không có video hợp lệ để ghép."])
+        }
+
+        let targetSize = CGSize(width: 1280, height: 720)
+        let targetAspect = targetSize.width / targetSize.height
+
+        // Only allow instant Passthrough if ALL clips already share the exact same 16:9 landscape dimensions & transform
+        let refSize = clips[0].displaySize
+        let refTransform = clips[0].preferredTransform
+        let allSame16x9 = clips.allSatisfy { clip in
+            let aspect = clip.displaySize.width / max(1, clip.displaySize.height)
+            let is16x9 = clip.displaySize.width > clip.displaySize.height && abs(aspect - targetAspect) < 0.08
+            let sameW = abs(clip.displaySize.width - refSize.width) < 2.0
+            let sameH = abs(clip.displaySize.height - refSize.height) < 2.0
+            let sameT = abs(clip.preferredTransform.a - refTransform.a) < 0.01 &&
+                        abs(clip.preferredTransform.b - refTransform.b) < 0.01 &&
+                        abs(clip.preferredTransform.c - refTransform.c) < 0.01 &&
+                        abs(clip.preferredTransform.d - refTransform.d) < 0.01
+            return is16x9 && sameW && sameH && sameT
+        }
 
         let outURL = await MainActor.run {
             FileStorageManager.shared.douyinFolderURL
@@ -2081,18 +2108,101 @@ struct DouyinBrowserView: View {
             try? FileManager.default.removeItem(at: outURL)
         }
 
-        // Try instant zero-reencode Passthrough merge first (0.5s, 0% size bloat, 0% quality loss!),
-        // then fall back to compact HEVC / 720p only if clips have incompatible codecs/resolutions.
-        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHEVCHighestQuality, AVAssetExportPreset1280x720]
+        // Fast Path: identical 16:9 landscape clips -> instant zero-reencode Passthrough
+        if allSame16x9 {
+            let fastComp = AVMutableComposition()
+            if let vTrack = fastComp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+               let aTrack = fastComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                var cursor = CMTime.zero
+                for clip in clips {
+                    let range = CMTimeRange(start: .zero, duration: clip.duration)
+                    try? vTrack.insertTimeRange(range, of: clip.videoTrack, at: cursor)
+                    if let sa = clip.audioTrack {
+                        try? aTrack.insertTimeRange(range, of: sa, at: cursor)
+                    }
+                    cursor = CMTimeAdd(cursor, clip.duration)
+                }
+                vTrack.preferredTransform = refTransform
+                if let exporter = AVAssetExportSession(asset: fastComp, presetName: AVAssetExportPresetPassthrough) {
+                    exporter.outputURL = outURL
+                    exporter.outputFileType = .mp4
+                    exporter.shouldOptimizeForNetworkUse = false
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        exporter.exportAsynchronously { cont.resume() }
+                    }
+                    if exporter.status == .completed,
+                       let size = (try? outURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                       size > 4096 {
+                        return outURL
+                    }
+                }
+            }
+        }
+
+        // Normalized 16:9 Path: handles mixed portrait/landscape/resolutions cleanly with centered aspect-fit & black bars
+        let normComp = AVMutableComposition()
+        guard let aTrack = normComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let laneA = normComp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let laneB = normComp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw NSError(domain: "DouyinMerge", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không tạo được track chuẩn hoá 16:9."])
+        }
+
+        var cursor = CMTime.zero
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        let blackBG = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        for (idx, clip) in clips.enumerated() {
+            let vLane = (idx % 2 == 0) ? laneA : laneB
+            let range = CMTimeRange(start: .zero, duration: clip.duration)
+            let segRange = CMTimeRange(start: cursor, duration: clip.duration)
+            let segEnd = CMTimeAdd(cursor, clip.duration)
+
+            try vLane.insertTimeRange(range, of: clip.videoTrack, at: cursor)
+            if let sa = clip.audioTrack {
+                try? aTrack.insertTimeRange(range, of: sa, at: cursor)
+            }
+
+            let dispW = max(1, clip.displaySize.width)
+            let dispH = max(1, clip.displaySize.height)
+            let fitScale = min(targetSize.width / dispW, targetSize.height / dispH)
+            let offsetX = (targetSize.width - dispW * fitScale) / 2.0
+            let offsetY = (targetSize.height - dispH * fitScale) / 2.0
+
+            let normTransform = clip.preferredTransform
+                .concatenating(CGAffineTransform(translationX: -clip.displayRect.minX, y: -clip.displayRect.minY))
+                .concatenating(CGAffineTransform(scaleX: fitScale, y: fitScale))
+                .concatenating(CGAffineTransform(translationX: offsetX, y: offsetY))
+
+            let instr = AVMutableVideoCompositionInstruction()
+            instr.timeRange = segRange
+            instr.backgroundColor = blackBG
+
+            let layerInstr = AVMutableVideoCompositionLayerInstruction(assetTrack: vLane)
+            layerInstr.setTransform(normTransform, at: cursor)
+            layerInstr.setOpacity(1.0, at: cursor)
+            layerInstr.setOpacity(0.0, at: segEnd)
+            instr.layerInstructions = [layerInstr]
+            instructions.append(instr)
+
+            cursor = segEnd
+        }
+
+        let videoComp = AVMutableVideoComposition()
+        videoComp.renderSize = targetSize
+        videoComp.frameDuration = CMTime(value: 1, timescale: 30)
+        videoComp.instructions = instructions
+
+        let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetHighestQuality]
         var lastError: Error? = nil
 
         for preset in presets {
             if FileManager.default.fileExists(atPath: outURL.path) {
                 try? FileManager.default.removeItem(at: outURL)
             }
-            guard let exporter = AVAssetExportSession(asset: comp, presetName: preset) else { continue }
+            guard let exporter = AVAssetExportSession(asset: normComp, presetName: preset) else { continue }
             exporter.outputURL = outURL
             exporter.outputFileType = .mp4
+            exporter.videoComposition = videoComp
             exporter.shouldOptimizeForNetworkUse = false
 
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -2106,6 +2216,6 @@ struct DouyinBrowserView: View {
             lastError = exporter.error
         }
 
-        throw lastError ?? NSError(domain: "DouyinMerge", code: 3, userInfo: [NSLocalizedDescriptionKey: "Xuất video ghép thất bại."])
+        throw lastError ?? NSError(domain: "DouyinMerge", code: 3, userInfo: [NSLocalizedDescriptionKey: "Xuất video ghép 16:9 thất bại."])
     }
 }

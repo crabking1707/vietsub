@@ -255,8 +255,6 @@ final class VideoProcessingEngine: ObservableObject {
         let ttClientSecret = settings.tiktokClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let ttPrivacy = settings.tiktokPrivacyLevel
         let autoFacebook = settings.autoUploadFacebook
-        let fbPageID = settings.facebookPageID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fbPageToken = settings.facebookPageAccessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let customMusicURLs = settings.resolvedCustomMusicURLs()
         let customMusicVolume = Float(settings.customMusicVolume)
         let turboRenderMode = settings.turboRenderMode
@@ -749,6 +747,8 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
 
+                var sharedHighlightCut: (cutDuration: Double, isFullVideo: Bool)? = nil
+
                 if autoTikTok {
                     stage = .publishingTikTok
                     let finalDur = max(globalOutputCursor, totalDuration)
@@ -761,6 +761,7 @@ final class VideoProcessingEngine: ObservableObject {
                         segments: allGlobalSegments,
                         geminiAPIKey: geminiKey
                     )
+                    sharedHighlightCut = cutInfo
                     let ttBaseName = cutInfo.isFullVideo ? "\(baseName)_TikTok_Full" : "\(baseName)_TikTok_Cut"
                     let ttOutURL = FileStorageManager.shared.uniqueOutputURL(baseName: ttBaseName, ext: "mp4", in: .tiktok)
                     do {
@@ -820,13 +821,18 @@ final class VideoProcessingEngine: ObservableObject {
                     let finalDur = max(globalOutputCursor, totalDuration)
                     statusDetail = finalDur <= 600.0
                         ? "Đang ghép Outro 5 giây (YouTube CTA) cho Facebook..."
-                        : "Đang cắt đoạn cao trào & ghép Outro 5 giây cho Facebook..."
+                        : "Đang lấy đoạn highlight giống TikTok & ghép Outro 5 giây cho Facebook..."
 
-                    let fbCutInfo = await TikTokManager.computeSmartCutDuration(
-                        totalDuration: finalDur,
-                        segments: allGlobalSegments,
-                        geminiAPIKey: geminiKey
-                    )
+                    let fbCutInfo: (cutDuration: Double, isFullVideo: Bool)
+                    if let reused = sharedHighlightCut {
+                        fbCutInfo = reused
+                    } else {
+                        fbCutInfo = await TikTokManager.computeSmartCutDuration(
+                            totalDuration: finalDur,
+                            segments: allGlobalSegments,
+                            geminiAPIKey: geminiKey
+                        )
+                    }
                     let enabledYT = YouTubeManager.shared.enabledAccounts
                     let fbBaseName = fbCutInfo.isFullVideo ? "\(baseName)_FB_Full" : "\(baseName)_FB_Cut"
                     let fbOutURL = FileStorageManager.shared.uniqueOutputURL(baseName: fbBaseName, ext: "mp4", in: .facebook)
@@ -837,7 +843,7 @@ final class VideoProcessingEngine: ObservableObject {
                     )
 
                     do {
-                        let builtFBURL = try await FacebookManager.buildFacebookVideo(
+                        _ = try await FacebookManager.buildFacebookVideo(
                             sourceVideoURL: finalVideoURL,
                             cutDuration: fbCutInfo.cutDuration,
                             thumbnailURL: sharedThumbURL,
@@ -846,47 +852,7 @@ final class VideoProcessingEngine: ObservableObject {
                         )
                         let fbCutLabel = fbCutInfo.isFullVideo ? "FULL" : "cắt \(Self.formatClock(fbCutInfo.cutDuration))"
                         UIPasteboard.general.string = fbDesc
-
-                        let enabledFB = FacebookManager.shared.enabledAccounts
-                        if !enabledFB.isEmpty {
-                            statusDetail = "Đang tự động đăng Facebook lên \(enabledFB.count) Page đang bật (\(fbCutLabel) + Outro 5s)..."
-                            let fbResults = await FacebookManager.shared.uploadVideoToEnabledPages(
-                                videoURL: builtFBURL,
-                                title: fbTitle,
-                                description: fbDesc,
-                                onPageStatus: { liveMsg in
-                                    Task { @MainActor in
-                                        self.statusDetail = liveMsg
-                                    }
-                                }
-                            )
-                            let okFB = fbResults.filter { $0.url != nil }
-                            let errFB = fbResults.filter { $0.url == nil }
-                            if !okFB.isEmpty {
-                                let names = okFB.map(\.pageName).joined(separator: ", ")
-                                statusParts.append("Facebook (\(okFB.count)/\(fbResults.count) Page: \(names), \(fbCutLabel) + Outro 5s)")
-                            }
-                            if !errFB.isEmpty {
-                                let errs = errFB.map { "\($0.pageName): \($0.error ?? "lỗi")" }.joined(separator: "; ")
-                                statusParts.append("Lỗi Facebook: \(errs)")
-                            }
-                        } else if !fbPageID.isEmpty && !fbPageToken.isEmpty {
-                            statusDetail = "Đang tự động đăng video (\(fbCutLabel) + Outro 5s) lên Page Facebook..."
-                            do {
-                                let fbLink = try await FacebookManager.uploadVideoToFacebookPage(
-                                    videoURL: builtFBURL,
-                                    title: fbTitle,
-                                    description: fbDesc,
-                                    pageID: fbPageID,
-                                    pageAccessToken: fbPageToken
-                                )
-                                statusParts.append("Facebook (\(fbCutLabel) + Outro 5s): \(fbLink)")
-                            } catch {
-                                statusParts.append("FB đã xuất (\(fbCutLabel) + Outro 5s + copy mô tả), lỗi đăng Page: \(error.localizedDescription)")
-                            }
-                        } else {
-                            statusParts.append("FB đã xuất (\(fbCutLabel) + Outro 5s + copy mô tả có link YT) trong Thư Viện → Facebook")
-                        }
+                        statusParts.append("FB đã xuất (\(fbCutLabel) giống TikTok + Outro 5s + copy mô tả có link YT) trong Thư Viện → Facebook")
                     } catch {
                         UIPasteboard.general.string = fbDesc
                         statusParts.append("Lỗi ghép Outro 5s Facebook: \(error.localizedDescription)")
@@ -3893,17 +3859,12 @@ final class VideoProcessingEngine: ObservableObject {
         let audioMix = AVMutableAudioMix()
         audioMix.inputParameters = audioMixParams
 
-        let naturalSize = try await srcVideoTrack.load(.naturalSize)
-        let transformed = naturalSize.applying(preferredTransform)
-        let rawRenderSize = CGSize(width: max(320, abs(transformed.width)), height: max(240, abs(transformed.height)))
-
-        // Pre-scale to target output resolution (720p in Turbo -> 2.25x fewer pixels per frame in Metal CoreImage!)
-        let maxH: CGFloat = useFullHD ? 1080 : 720
-        let preScale: CGFloat = (turboFastRender && rawRenderSize.height > maxH) ? (maxH / rawRenderSize.height) : 1.0
-        let renderW = CGFloat(max(2, Int((rawRenderSize.width * preScale).rounded()) & ~1))
-        let renderH = CGFloat(max(2, Int((rawRenderSize.height * preScale).rounded()) & ~1))
+        // Always enforce clean 16:9 landscape output (1280x720 or 1920x1080) so mixed/portrait clips never break layout or watermark!
+        let renderW: CGFloat = useFullHD ? 1920 : 1280
+        let renderH: CGFloat = useFullHD ? 1080 : 720
         let renderSize = CGSize(width: renderW, height: renderH)
         let targetRect = CGRect(origin: .zero, size: renderSize)
+        let blackBGCI = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: targetRect)
 
         let stripBottomY = max(0, renderSize.height * (1.0 - blurTopRatio - blurHeightRatio) - 10)
         let stripH = min(renderSize.height - stripBottomY, renderSize.height * blurHeightRatio + 20)
@@ -3953,12 +3914,19 @@ final class VideoProcessingEngine: ObservableObject {
             let vc = AVMutableVideoComposition(asset: composition) { request in
                 autoreleasepool {
                     var fullImg = request.sourceImage
-                    if preScale < 0.999 {
-                        let sx = renderSize.width / max(1, fullImg.extent.width)
-                        let sy = renderSize.height / max(1, fullImg.extent.height)
-                        fullImg = fullImg
-                            .transformed(by: CGAffineTransform(translationX: -fullImg.extent.minX, y: -fullImg.extent.minY))
-                            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    let srcExtent = fullImg.extent
+                    let srcW = max(1, srcExtent.width)
+                    let srcH = max(1, srcExtent.height)
+                    let needsFit = abs(srcW - renderSize.width) > 1.0 || abs(srcH - renderSize.height) > 1.0 || abs(srcExtent.minX) > 0.5 || abs(srcExtent.minY) > 0.5
+                    if needsFit {
+                        let fitScale = min(renderSize.width / srcW, renderSize.height / srcH)
+                        let offsetX = (renderSize.width - srcW * fitScale) / 2.0
+                        let offsetY = (renderSize.height - srcH * fitScale) / 2.0
+                        let fitted = fullImg
+                            .transformed(by: CGAffineTransform(translationX: -srcExtent.minX, y: -srcExtent.minY))
+                            .transformed(by: CGAffineTransform(scaleX: fitScale, y: fitScale))
+                            .transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
+                        fullImg = fitted.composited(over: blackBGCI)
                     }
                     let t = request.compositionTime.seconds
                     var output: CIImage

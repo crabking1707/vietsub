@@ -489,21 +489,16 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         let fullDur = max(0.5, (try? await srcAsset.load(.duration).seconds) ?? cutDuration)
         let actualCut = min(fullDur, max(1.0, cutDuration))
 
-        guard let srcV = try await srcAsset.loadTracks(withMediaType: .video).first else {
+        guard (try await srcAsset.loadTracks(withMediaType: .video).first) != nil else {
             throw NSError(domain: "TikTok", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy track video gốc."])
         }
-        let srcTransform = (try? await srcV.load(.preferredTransform)) ?? .identity
-        let srcNatural = (try? await srcV.load(.naturalSize)) ?? CGSize(width: 1280, height: 720)
-        let transformed = srcNatural.applying(srcTransform)
-        let rawW = max(320.0, abs(transformed.width))
-        let rawH = max(240.0, abs(transformed.height))
 
-        // Cap at 720p max dimension while preserving aspect ratio (keeps bitrate ~1.65 Mbps -> ~12 MB/min!)
-        let maxSide: CGFloat = 1280.0
-        let scaleCap = min(1.0, maxSide / max(rawW, rawH))
-        let outW = max(320, Int((rawW * scaleCap).rounded()) & ~1)
-        let outH = max(240, Int((rawH * scaleCap).rounded()) & ~1)
+        // Always output clean 1280x720 16:9 at strict 30fps CFR so TikTok NEVER rejects with frame_rate_check_failed!
+        let outW = 1280
+        let outH = 720
         let renderSize = CGSize(width: outW, height: outH)
+        let targetFPS: Int32 = 30
+        let targetFPSDouble: Double = 30.0
 
         if FileManager.default.fileExists(atPath: outputURL.path) {
             try? FileManager.default.removeItem(at: outputURL)
@@ -512,7 +507,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = false
 
-        // Compact H.264 1.65 Mbps (7 min video ~ 85–95 MB instead of 331 MB!)
+        // Compact H.264 30fps CFR (passes TikTok Content Posting API 23-60fps check 100%)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: outW,
@@ -520,6 +515,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: targetBitrate,
                 AVVideoMaxKeyFrameIntervalKey: 60,
+                AVVideoExpectedSourceFrameRateKey: 30,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
             ]
         ]
@@ -639,13 +635,14 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
             asset: AVURLAsset,
             timeRange: CMTimeRange,
             ptsOffset: CMTime,
+            startFrameIndex: Int64,
             applyCoverFlash: Bool
-        ) async throws -> CMTime {
+        ) async throws -> (nextOffset: CMTime, nextFrameIndex: Int64) {
             let reader = try AVAssetReader(asset: asset)
             reader.timeRange = timeRange
 
             guard let vTrack = try await asset.loadTracks(withMediaType: .video).first else {
-                return ptsOffset
+                return (ptsOffset, startFrameIndex)
             }
             let vTransform = (try? await vTrack.load(.preferredTransform)) ?? .identity
             let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: [
@@ -676,36 +673,70 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                 throw reader.error ?? NSError(domain: "TikTok", code: 13, userInfo: [NSLocalizedDescriptionKey: "Không đọc được đoạn video TikTok."])
             }
 
-            // Interleave video + audio pumps on separate GCD queues so AVAssetWriter buffers never deadlock!
+            // Interleave video (strict 30fps CFR grid) + audio pumps on separate GCD queues so AVAssetWriter never deadlocks!
             return await withCheckedContinuation { cont in
                 let group = DispatchGroup()
-                var maxVideoPTS = ptsOffset
-                var maxAudioPTS = ptsOffset
+                var finalFrameIdx: Int64 = startFrameIndex
                 let ptsLock = NSLock()
+                let segStartSec = Double(startFrameIndex) / targetFPSDouble
+                let expectedSegFrames = Int64((max(0.1, timeRange.duration.seconds) * targetFPSDouble).rounded())
 
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { group.leave() }
-                    var lastPTS = CMTime(seconds: -1, preferredTimescale: 600)
+                    var frameIdx: Int64 = startFrameIndex
+                    var lastCI: CIImage? = nil
+
                     while writer.status == .writing, let sample = vOut.copyNextSampleBuffer() {
                         autoreleasepool {
                             let rawPTS = CMSampleBufferGetPresentationTimeStamp(sample)
-                            let relPTS = CMTimeSubtract(rawPTS, timeRange.start)
-                            guard relPTS.seconds >= -0.01 else { return }
-                            let finalPTS = CMTimeAdd(ptsOffset, max(.zero, relPTS))
-                            if finalPTS <= lastPTS { return }
-                            lastPTS = finalPTS
-                            if applyCoverFlash && relPTS.seconds < 0.12, let cover = coverCI {
-                                renderCI(cover, at: finalPTS)
-                            } else if let pb = CMSampleBufferGetImageBuffer(sample) {
-                                let ciImg = makeFittedCI(from: pb, transform: vTransform)
-                                renderCI(ciImg, at: finalPTS)
+                            let relSec = CMTimeSubtract(rawPTS, timeRange.start).seconds
+                            guard relSec.isFinite && relSec >= -0.02 else { return }
+                            let clampedRel = max(0.0, relSec)
+                            let targetIdx = Int64(((segStartSec + clampedRel) * targetFPSDouble).rounded(.down))
+
+                            // Drop excess frames when source FPS > 30
+                            if targetIdx < frameIdx { return }
+
+                            // Fill missing 30fps ticks when source FPS < 30 (e.g. slowed 0.6x/0.8x or 24fps)
+                            if let prev = lastCI {
+                                let fillLimit = min(targetIdx, frameIdx + 120)
+                                while frameIdx < fillLimit && writer.status == .writing {
+                                    renderCI(prev, at: CMTime(value: frameIdx, timescale: targetFPS))
+                                    frameIdx += 1
+                                }
                             }
-                            ptsLock.lock()
-                            if finalPTS > maxVideoPTS { maxVideoPTS = finalPTS }
-                            ptsLock.unlock()
+
+                            var currentCI: CIImage? = nil
+                            if applyCoverFlash && clampedRel < 0.12, let cover = coverCI {
+                                currentCI = cover
+                            } else if let pb = CMSampleBufferGetImageBuffer(sample) {
+                                currentCI = makeFittedCI(from: pb, transform: vTransform)
+                            }
+                            if let ci = currentCI {
+                                lastCI = ci
+                                let emitLimit = max(frameIdx, min(targetIdx, frameIdx + 120))
+                                while frameIdx <= emitLimit && writer.status == .writing {
+                                    renderCI(ci, at: CMTime(value: frameIdx, timescale: targetFPS))
+                                    frameIdx += 1
+                                }
+                            }
                         }
                     }
+
+                    // Pad trailing ticks cleanly so Stage 2 Outro connects with ZERO PTS gap!
+                    let expectedEndIdx = startFrameIndex + expectedSegFrames
+                    if let tail = lastCI, frameIdx < expectedEndIdx {
+                        let safeEnd = min(expectedEndIdx, frameIdx + 90)
+                        while frameIdx < safeEnd && writer.status == .writing {
+                            renderCI(tail, at: CMTime(value: frameIdx, timescale: targetFPS))
+                            frameIdx += 1
+                        }
+                    }
+
+                    ptsLock.lock()
+                    finalFrameIdx = frameIdx
+                    ptsLock.unlock()
                 }
 
                 if let ao = aOut {
@@ -720,14 +751,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                                 }
                                 guard writer.status == .writing else { return }
                                 if let shifted = offsetAudioBuffer(sample, by: delta) {
-                                    let endP = CMTimeAdd(
-                                        CMSampleBufferGetPresentationTimeStamp(shifted),
-                                        CMSampleBufferGetDuration(shifted)
-                                    )
                                     audioInput.append(shifted)
-                                    ptsLock.lock()
-                                    if endP.isValid && endP > maxAudioPTS { maxAudioPTS = endP }
-                                    ptsLock.unlock()
                                 }
                             }
                         }
@@ -735,32 +759,34 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                 }
 
                 group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                    let nextOffset = max(
-                        CMTimeAdd(maxVideoPTS, CMTime(value: 1, timescale: 30)),
-                        maxAudioPTS
-                    )
-                    cont.resume(returning: nextOffset)
+                    ptsLock.lock()
+                    let outIdx = finalFrameIdx
+                    ptsLock.unlock()
+                    let nextPTS = CMTime(value: outIdx, timescale: targetFPS)
+                    cont.resume(returning: (nextOffset: nextPTS, nextFrameIndex: outIdx))
                 }
             }
         }
 
-        // STAGE 1: Main video [0 .. actualCut] + Thumbnail Cover Flash
+        // STAGE 1: Main video [0 .. actualCut] + Thumbnail Cover Flash (strict 30fps CFR)
         let cutCM = CMTime(seconds: actualCut, preferredTimescale: 600)
-        let afterMainPTS = try await appendAssetSegment(
+        let afterMain = try await appendAssetSegment(
             asset: srcAsset,
             timeRange: CMTimeRange(start: .zero, duration: cutCM),
             ptsOffset: .zero,
+            startFrameIndex: 0,
             applyCoverFlash: true
         )
 
-        // STAGE 2: 100% Guaranteed Bundled @CRABKING-001 Outro appended cleanly after main video!
+        // STAGE 2: 100% Guaranteed Bundled @CRABKING-001 Outro appended seamlessly on the exact next 30fps tick!
         if let outroURL = bundledOutroURL() {
             let outroAsset = AVURLAsset(url: outroURL)
             if let outroDur = try? await outroAsset.load(.duration), outroDur.seconds > 0.2 {
                 _ = try? await appendAssetSegment(
                     asset: outroAsset,
                     timeRange: CMTimeRange(start: .zero, duration: outroDur),
-                    ptsOffset: afterMainPTS,
+                    ptsOffset: afterMain.nextOffset,
+                    startFrameIndex: afterMain.nextFrameIndex,
                     applyCoverFlash: false
                 )
             }

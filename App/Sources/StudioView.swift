@@ -1380,7 +1380,8 @@ private struct SubtitlePositionEditorSheet: View {
 
                         // Interactive Draggable Watermark (X + Y)
                         if settings.showWatermark && !settings.watermarkText.isEmpty {
-                            let wmX = max(4.0, min(max(4.0, fitW - 70.0), fitW * CGFloat(settings.watermarkXRatio)))
+                            let estWMWidth = min(fitW - 8.0, max(84.0, CGFloat(settings.watermarkText.count) * 7.8 + 18.0))
+                            let wmX = max(4.0, min(max(4.0, fitW - estWMWidth), fitW * CGFloat(settings.watermarkXRatio)))
                             let wmY = max(4.0, min(max(4.0, fitH - 26.0), fitH * CGFloat(settings.watermarkYRatio)))
                             ZStack(alignment: .topLeading) {
                                 Color.clear
@@ -1612,17 +1613,8 @@ private struct SubtitlePositionEditorSheet: View {
 
         Task {
             let dur = (try? await asset.load(.duration).seconds) ?? 1.0
-            var aspect: CGFloat = 16.0 / 9.0
-            if let vTrack = try? await asset.loadTracks(withMediaType: .video).first {
-                let nat = (try? await vTrack.load(.naturalSize)) ?? CGSize(width: 1280, height: 720)
-                let t = (try? await vTrack.load(.preferredTransform)) ?? .identity
-                let sz = nat.applying(t)
-                let w = abs(sz.width)
-                let h = abs(sz.height)
-                if w > 1 && h > 1 {
-                    aspect = w / h
-                }
-            }
+            // Always preview in 16:9 landscape to match the final exported video canvas
+            let aspect: CGFloat = 16.0 / 9.0
             await MainActor.run {
                 self.totalDuration = max(1.0, dur)
                 self.videoAspect = aspect

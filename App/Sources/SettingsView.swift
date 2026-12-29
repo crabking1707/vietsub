@@ -6,7 +6,6 @@ struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var storage: FileStorageManager
     @ObservedObject private var yt = YouTubeManager.shared
-    @ObservedObject private var fb = FacebookManager.shared
     @ObservedObject private var tt = TikTokManager.shared
 
     @State private var serverCheckStatus: String = ""
@@ -224,15 +223,15 @@ struct SettingsView: View {
                 }
                 Section(
                     header: Text("Đồng bộ Giọng nói & Video"),
-                    footer: Text("Mặc định TẮT: Giữ nguyên 100% tốc độ & thời lượng video gốc, tự tăng tốc nhẹ giọng đọc ở các câu dài để khớp thoại mượt mà.")
+                    footer: Text("Mặc định BẬT (0.8×): Làm chậm nhẹ video để giọng thuyết minh tiếng Việt tự nhiên, không bị dồn chữ. Tắt để giữ nguyên 100% tốc độ gốc.")
                 ) {
-                    Toggle("Giảm tốc độ video mặc định (mặc định 0.6x)", isOn: $settings.slowDownVideoToMatchVoice)
+                    Toggle("Giảm tốc độ video mặc định (mặc định 0.8×)", isOn: $settings.slowDownVideoToMatchVoice)
                         .tint(.cyan)
                     if settings.slowDownVideoToMatchVoice {
                         Picker("Tốc độ video", selection: $settings.defaultVideoSpeed) {
-                            Text("0.6× (Mặc định)").tag(0.6)
-                            Text("0.75×").tag(0.75)
-                            Text("0.85×").tag(0.85)
+                            Text("0.6×").tag(0.6)
+                            Text("0.8× (MĐ)").tag(0.8)
+                            Text("0.9×").tag(0.9)
                             Text("1.0× (Gốc)").tag(1.0)
                         }
                         .pickerStyle(.segmented)
@@ -457,109 +456,11 @@ struct SettingsView: View {
 
 
                 Section(
-                    header: Text("Tự động cắt ghép Outro 5s & Đăng Facebook"),
-                    footer: Text("Mô tả tự động giống YouTube + gắn sẵn link các kênh YouTube đang bật. Video ghép Outro dài 5 giây có dòng chữ \"Xem full trên kênh YouTube @kênh hoặc link ở phần mô tả\". Nhập Page ID & Page Access Token để tự đăng thẳng lên Fanpage (nếu để trống, app vẫn xuất video + Outro 5s vào Thư Viện và tự copy sẵn mô tả).")
+                    header: Text("Tự động cắt Highlight & Ghép Outro 5s Facebook"),
+                    footer: Text("Bật để tự động lấy đúng đoạn highlight giống TikTok rồi ghép Outro 5 giây (\"Xem full trên kênh YouTube @kênh hoặc link ở phần mô tả\"), lưu sẵn vào Thư Viện → Facebook và copy mô tả kèm link YouTube.")
                 ) {
-                    Toggle("Tự cắt highlight, ghép Outro 5s & đăng Facebook", isOn: $settings.autoUploadFacebook)
+                    Toggle("Tự cắt highlight & ghép Outro 5s cho Facebook", isOn: $settings.autoUploadFacebook)
                         .tint(.blue)
-
-                    let previewOutro = FacebookManager.buildOutroBannerText(enabledChannels: yt.enabledAccounts)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Mẫu chữ trên Outro 5 giây (tự cập nhật theo kênh YouTube đang bật):")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        Text("\"\(previewOutro.line1) \(previewOutro.handleLine) \(previewOutro.line2)\"")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.cyan)
-                    }
-                    .padding(.vertical, 2)
-
-                    if !fb.accounts.isEmpty {
-                        ForEach(fb.accounts) { page in
-                            HStack(spacing: 10) {
-                                Image(systemName: page.isEnabled ? "checkmark.seal.fill" : "circle.dashed")
-                                    .foregroundColor(page.isEnabled ? .green : .secondary)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(page.pageName)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
-                                    Text("Page ID: \(page.id)")
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                }
-
-                                Spacer()
-
-                                Toggle("", isOn: Binding(
-                                    get: { page.isEnabled },
-                                    set: { fb.setAccountEnabled(id: page.id, enabled: $0) }
-                                ))
-                                .labelsHidden()
-                                .tint(.blue)
-
-                                Button("Ngắt", role: .destructive) {
-                                    fb.removeAccount(id: page.id)
-                                }
-                                .font(.caption)
-                                .buttonStyle(.borderless)
-                            }
-                        }
-
-                        Text("Đang bật \(fb.enabledAccounts.count)/\(fb.accounts.count) trang Facebook tự động đăng khi xuất xong.")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Facebook Page ID (nhập để thêm trang mới)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        TextField("VD: 123456789012345", text: $settings.facebookPageID)
-                            .keyboardType(.numberPad)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Facebook Page Access Token")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        SecureField("EAABsbCS1iHgBA...", text: $settings.facebookPageAccessToken)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    Button {
-                        Task {
-                            let ok = await fb.addOrUpdatePageAccount(
-                                pageID: settings.facebookPageID,
-                                accessToken: settings.facebookPageAccessToken
-                            )
-                            if ok {
-                                settings.facebookPageID = ""
-                                settings.facebookPageAccessToken = ""
-                                settings.facebookPageName = fb.accounts.last?.pageName ?? ""
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: fb.accounts.isEmpty ? "checkmark.shield.fill" : "plus.circle.fill")
-                                .foregroundColor(.blue)
-                            Text(fb.isBusy ? "Đang kiểm tra Page..." : (fb.accounts.isEmpty ? "Kết nối Page Facebook" : "Thêm tài khoản / Page Facebook"))
-                                .font(.subheadline.weight(.semibold))
-                        }
-                    }
-                    .disabled(fb.isBusy || settings.facebookPageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || settings.facebookPageAccessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if !fb.statusText.isEmpty {
-                        Text(fb.statusText)
-                            .font(.caption)
-                            .foregroundColor(fb.statusText.hasPrefix("✅") ? .green : .orange)
-                    }
                 }
                 Section(header: Text("Chữ góc video (Watermark)")) {
                     Toggle("Hiện chữ góc trên bên trái", isOn: $settings.showWatermark)
