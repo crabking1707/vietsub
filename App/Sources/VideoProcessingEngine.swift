@@ -3868,15 +3868,10 @@ final class VideoProcessingEngine: ObservableObject {
 
         let stripBottomY = max(0, renderSize.height * (1.0 - blurTopRatio - blurHeightRatio) - 10)
         let stripH = min(renderSize.height - stripBottomY, renderSize.height * blurHeightRatio + 20)
-        let stripRect = CGRect(x: renderSize.width * 0.08, y: stripBottomY, width: renderSize.width * 0.84, height: stripH)
+        let stripRect = CGRect(x: 0, y: stripBottomY, width: renderSize.width, height: stripH)
 
-        let pillMaskCI = turboFastRender ? nil : Self.makePillMaskCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio).cropped(to: stripRect)
-        let pillTintCI = Self.makePillTintCIImage(
-            size: renderSize,
-            topRatio: blurTopRatio,
-            heightRatio: blurHeightRatio,
-            alpha: turboFastRender ? 0.93 : 0.28
-        ).cropped(to: stripRect)
+        // Pure full-width Gaussian blur mask (NO opaque black bar, even in Turbo mode!)
+        let pillMaskCI = Self.makePillMaskCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio).cropped(to: stripRect)
         let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText, xRatio: watermarkXRatio, yRatio: watermarkYRatio)
         func makeFreshCIContext() -> CIContext {
             let opts: [CIContextOption: Any] = [
@@ -3894,12 +3889,12 @@ final class VideoProcessingEngine: ObservableObject {
         await MainActor.run { self.statusDetail = "🎨 Đang tạo lớp phủ phụ đề & logo..." }
         print("[CuaVietsub][Render] Start createCGImage static overlay")
         let initCIContext = makeFreshCIContext()
-        let prebakedStaticOverlayCI: CIImage = {
-            let combined = watermarkCI?.composited(over: pillTintCI) ?? pillTintCI
-            if let bakedCG = initCIContext.createCGImage(combined, from: targetRect) {
+        let prebakedWatermarkCI: CIImage? = {
+            guard let wm = watermarkCI else { return nil }
+            if let bakedCG = initCIContext.createCGImage(wm, from: targetRect) {
                 return CIImage(cgImage: bakedCG)
             }
-            return combined
+            return wm
         }()
         initCIContext.clearCaches()
         print(String(format: "[CuaVietsub][Render] Done createCGImage overlay in %.2fs", Date().timeIntervalSince(tOverlayStart)))
@@ -3929,27 +3924,22 @@ final class VideoProcessingEngine: ObservableObject {
                         fullImg = fitted.composited(over: blackBGCI)
                     }
                     let t = request.compositionTime.seconds
-                    var output: CIImage
+                    let stripSrc = fullImg.cropped(to: stripRect).clampedToExtent()
+                    let blurScale: CGFloat = turboFastRender ? 0.25 : 0.5
+                    let blurInv: CGFloat = turboFastRender ? 4.0 : 2.0
+                    let blurRadius: Double = turboFastRender ? 6.5 : 8.5
+                    let blurredStrip = stripSrc
+                        .transformed(by: CGAffineTransform(scaleX: blurScale, y: blurScale))
+                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
+                        .transformed(by: CGAffineTransform(scaleX: blurInv, y: blurInv))
+                        .cropped(to: stripRect)
+                    let maskedBlur = blurredStrip.applyingFilter("CIBlendWithMask", parameters: [
+                        kCIInputBackgroundImageKey: fullImg.cropped(to: stripRect),
+                        kCIInputMaskImageKey: pillMaskCI
+                    ])
+                    var output = maskedBlur.composited(over: fullImg)
 
-                    if turboFastRender {
-                        output = prebakedStaticOverlayCI.composited(over: fullImg)
-                    } else if let mask = pillMaskCI {
-                        let stripSrc = fullImg.cropped(to: stripRect).clampedToExtent()
-                        let halfBlur = stripSrc
-                            .transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
-                            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 7.0])
-                            .transformed(by: CGAffineTransform(scaleX: 2.0, y: 2.0))
-                            .cropped(to: stripRect)
-                        let maskedBlur = halfBlur.applyingFilter("CIBlendWithMask", parameters: [
-                            kCIInputBackgroundImageKey: fullImg.cropped(to: stripRect),
-                            kCIInputMaskImageKey: mask
-                        ])
-                        output = pillTintCI.composited(over: maskedBlur).composited(over: fullImg)
-                    } else {
-                        output = pillTintCI.composited(over: fullImg)
-                    }
-
-                    if !turboFastRender, let wm = watermarkCI {
+                    if let wm = prebakedWatermarkCI {
                         output = wm.composited(over: output)
                     }
 
@@ -5192,13 +5182,12 @@ final class VideoProcessingEngine: ObservableObject {
         let img = renderer.image { ctx in
             UIColor.black.setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
-            let rect = CGRect(x: size.width * 0.10, y: size.height * topRatio, width: size.width * 0.80, height: size.height * heightRatio)
-            let path = UIBezierPath(roundedRect: rect, cornerRadius: rect.height * 0.45)
+            let rect = CGRect(x: 0, y: size.height * topRatio, width: size.width, height: size.height * heightRatio)
             UIColor.white.setFill()
-            path.fill()
+            ctx.fill(rect)
         }
         guard let ci = CIImage(image: img) else { return CIImage.empty() }
-        return ci.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 7.0]).cropped(to: CGRect(origin: .zero, size: size))
+        return ci.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 4.0]).cropped(to: CGRect(origin: .zero, size: size))
     }
 
     private static func makePillTintCIImage(size: CGSize, topRatio: Double, heightRatio: Double, alpha: CGFloat = 0.28) -> CIImage {
@@ -5218,26 +5207,37 @@ final class VideoProcessingEngine: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        let fontSize = max(20, size.height * 0.047)
+        let fontSize = max(18, size.height * 0.041)
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: .black)
+        let roundedDesc = baseFont.fontDescriptor.withDesign(.rounded)
+        let finalFont = roundedDesc.map { UIFont(descriptor: $0, size: fontSize) } ?? baseFont
+
         let img = renderer.image { _ in
-            let shadow = NSShadow()
-            shadow.shadowColor = UIColor.black.withAlphaComponent(0.85)
-            shadow.shadowOffset = CGSize(width: 2, height: 2)
-            shadow.shadowBlurRadius = 3
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
+            let whiteGlow = NSShadow()
+            whiteGlow.shadowColor = UIColor.white.withAlphaComponent(0.78)
+            whiteGlow.shadowOffset = .zero
+            whiteGlow.shadowBlurRadius = max(6.5, fontSize * 0.28)
+
+            let outlineAttrs: [NSAttributedString.Key: Any] = [
+                .font: finalFont,
                 .foregroundColor: UIColor.white,
-                .strokeColor: UIColor.black.withAlphaComponent(0.75),
-                .strokeWidth: -3.0,
-                .shadow: shadow
+                .strokeColor: UIColor.white,
+                .strokeWidth: 15.0,
+                .shadow: whiteGlow
+            ]
+            let fillAttrs: [NSAttributedString.Key: Any] = [
+                .font: finalFont,
+                .foregroundColor: UIColor.black
             ]
             let nsText = NSString(string: text)
-            let textSize = nsText.size(withAttributes: attrs)
-            let maxX = max(4.0, size.width - textSize.width - 4.0)
-            let maxY = max(4.0, size.height - textSize.height - 4.0)
-            let drawX = max(4.0, min(maxX, size.width * CGFloat(xRatio)))
-            let drawY = max(4.0, min(maxY, size.height * CGFloat(yRatio)))
-            nsText.draw(at: CGPoint(x: drawX, y: drawY), withAttributes: attrs)
+            let textSize = nsText.size(withAttributes: fillAttrs)
+            let maxX = max(6.0, size.width - textSize.width - 6.0)
+            let maxY = max(6.0, size.height - textSize.height - 6.0)
+            let drawX = max(6.0, min(maxX, size.width * CGFloat(xRatio)))
+            let drawY = max(6.0, min(maxY, size.height * CGFloat(yRatio)))
+            let pt = CGPoint(x: drawX, y: drawY)
+            nsText.draw(at: pt, withAttributes: outlineAttrs)
+            nsText.draw(at: pt, withAttributes: fillAttrs)
         }
         return CIImage(image: img) ?? CIImage.empty()
     }

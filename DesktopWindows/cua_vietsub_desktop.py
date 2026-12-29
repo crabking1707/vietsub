@@ -22,7 +22,7 @@ import requests
 from tkinter import filedialog, messagebox
 
 
-APP_VERSION = "3.0.39"
+APP_VERSION = "3.0.40"
 APP_TITLE = f"Cua Vietsub Desktop v{APP_VERSION} — Laptop Windows (x64)"
 
 
@@ -253,7 +253,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,Arial,{font_size},&H00000000,&H000000FF,&H00FFFFFF,&H80000000,-1,0,0,0,100,100,0,0,1,3.2,1.2,2,50,50,{margin_v},1
-Style: Watermark,Arial,{wm_size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2.0,1.0,7,28,28,22,1
+Style: Watermark,Arial,{wm_size},&H00000000,&H000000FF,&H00FFFFFF,&H80000000,-1,0,0,0,100,100,0,0,1,3.2,1.2,7,28,28,22,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -940,20 +940,16 @@ class CuaVietsubDesktopApp(ctk.CTk):
             ass_path = tmp_dir / "subs.ass"
             build_ass_subtitle(scaled_segs, ass_path, out_w, out_h, blur_top, blur_h, wm_text)
 
-            bar_x = int(out_w * 0.05)
-            bar_w = int(out_w * 0.90)
-            bar_y = int(out_h * blur_top)
-            bar_h_px = max(36, int(out_h * blur_h))
+            bar_y = max(0, min(out_h - 36, int(out_h * blur_top)))
+            bar_h_px = max(36, min(out_h - bar_y, int(out_h * blur_h)))
 
-            v_filters = [
-                f"setpts={scale_factor:.4f}*PTS",
-                f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease",
-                f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black",
-                "fps=30",
-                f"drawbox=x={bar_x}:y={bar_y}:w={bar_w}:h={bar_h_px}:color=black@0.78:t=fill",
-                f"ass='{escape_ffmpeg_path(ass_path)}'",
-            ]
-            v_chain = ",".join(v_filters)
+            v_chain_complex = (
+                f"[0:v]setpts={scale_factor:.4f}*PTS,"
+                f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,fps=30,split[vbase][vblur];"
+                f"[vblur]crop=iw:{bar_h_px}:0:{bar_y},boxblur=18:2[blurred];"
+                f"[vbase][blurred]overlay=0:{bar_y},ass='{escape_ffmpeg_path(ass_path)}'[vout]"
+            )
 
             # Audio filter: slow down original BGM + mix with master_dub_wav
             atempo = max(0.5, min(1.0, speed))
@@ -982,7 +978,7 @@ class CuaVietsubDesktopApp(ctk.CTk):
                 "-i",
                 str(master_dub_wav),
                 "-filter_complex",
-                f"[0:v]{v_chain}[vout];{a_filter}",
+                f"{v_chain_complex};{a_filter}",
                 "-map",
                 "[vout]",
                 "-map",

@@ -915,9 +915,13 @@ struct StudioView: View {
                     let wmX = max(4.0, min(max(4.0, w - 70.0), w * CGFloat(settings.watermarkXRatio)))
                     let wmY = max(4.0, min(max(4.0, h - 24.0), h * CGFloat(settings.watermarkYRatio)))
                     Text(settings.watermarkText)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
-                        .shadow(color: .black, radius: 2, x: 1, y: 1)
+                        .font(.system(size: 12, weight: .black, design: .rounded))
+                        .foregroundColor(.black)
+                        .shadow(color: .white, radius: 0.7, x: 0.9, y: 0)
+                        .shadow(color: .white, radius: 0.7, x: -0.9, y: 0)
+                        .shadow(color: .white, radius: 0.7, x: 0, y: 0.9)
+                        .shadow(color: .white, radius: 0.7, x: 0, y: -0.9)
+                        .shadow(color: Color.white.opacity(0.85), radius: 3.5, x: 0, y: 0)
                         .offset(x: wmX, y: wmY)
                 }
 
@@ -941,10 +945,9 @@ struct StudioView: View {
                 }
 
                 ZStack {
-                    Capsule()
+                    Rectangle()
                         .fill(.ultraThinMaterial)
-                        .overlay(Capsule().fill(Color.black.opacity(0.32)))
-                        .frame(width: max(40, w - 36), height: barH)
+                        .frame(width: w, height: barH)
                     Text("Phụ đề tiếng Việt sẽ hiện ở đây")
                         .font(.system(size: 10.5, weight: .black, design: .rounded))
                         .foregroundColor(.black)
@@ -1386,9 +1389,13 @@ private struct SubtitlePositionEditorSheet: View {
                             ZStack(alignment: .topLeading) {
                                 Color.clear
                                 Text(settings.watermarkText)
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .shadow(color: .black, radius: 2, x: 1, y: 1)
+                                    .font(.system(size: 12.5, weight: .black, design: .rounded))
+                                    .foregroundColor(.black)
+                                    .shadow(color: .white, radius: 0.7, x: 0.9, y: 0)
+                                    .shadow(color: .white, radius: 0.7, x: -0.9, y: 0)
+                                    .shadow(color: .white, radius: 0.7, x: 0, y: 0.9)
+                                    .shadow(color: .white, radius: 0.7, x: 0, y: -0.9)
+                                    .shadow(color: Color.white.opacity(0.85), radius: 3.5, x: 0, y: 0)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
                                     .background(
@@ -1431,14 +1438,13 @@ private struct SubtitlePositionEditorSheet: View {
                         let barTop = max(0.0, min(fitH - barH, fitH * CGFloat(settings.blurTopRatio)))
 
                         ZStack {
-                            Capsule()
+                            Rectangle()
                                 .fill(.ultraThinMaterial)
-                                .overlay(Capsule().fill(Color.black.opacity(0.35)))
                                 .overlay(
-                                    Capsule()
-                                        .stroke(isDraggingBar ? Color.yellow : Color.cyan, lineWidth: isDraggingBar ? 2.5 : 1.8)
+                                    Rectangle()
+                                        .stroke(isDraggingBar ? Color.yellow : Color.cyan, lineWidth: isDraggingBar ? 2.5 : 1.5)
                                 )
-                                .frame(width: max(60, fitW * 0.90), height: barH)
+                                .frame(width: fitW, height: barH)
 
                             Text("Phụ đề tiếng Việt sẽ hiện ở đây")
                                 .font(.system(size: max(10, min(15, barH * 0.40)), weight: .black, design: .rounded))
@@ -1461,7 +1467,7 @@ private struct SubtitlePositionEditorSheet: View {
                             }
                             .frame(height: barH)
                         }
-                        .frame(width: max(60, fitW * 0.90), height: barH)
+                        .frame(width: fitW, height: barH)
                         .position(x: fitW / 2.0, y: barTop + barH / 2.0)
                         .gesture(
                             DragGesture(minimumDistance: 0)
