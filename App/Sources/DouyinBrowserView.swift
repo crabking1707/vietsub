@@ -586,6 +586,80 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
+
+struct BiliRelatedVideo: Identifiable {
+    let id: String
+    let bvid: String
+    let aid: Int64
+    let title: String
+    let picURL: String
+    let author: String
+    let durationSec: Int
+    let viewCount: Int
+
+    var durationText: String {
+        let m = max(0, durationSec) / 60
+        let s = max(0, durationSec) % 60
+        return String(format: "%d:%02d", m, s)
+    }
+
+    var viewText: String {
+        if viewCount >= 10000 {
+            return String(format: "%.1f万", Double(viewCount) / 10000.0)
+        }
+        return "\(max(0, viewCount))"
+    }
+}
+
+private final class BiliThumbCache {
+    static let shared = NSCache<NSString, UIImage>()
+}
+
+private struct BiliThumbImage: View {
+    let urlString: String
+    @State private var uiImage: UIImage? = nil
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.secondarySystemBackground)
+            if let img = uiImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "play.rectangle.fill")
+                    .font(.title3)
+                    .foregroundColor(.gray.opacity(0.45))
+            }
+        }
+        .clipped()
+        .onAppear { loadIfNeeded() }
+        .onChange(of: urlString) { _ in
+            uiImage = nil
+            loadIfNeeded()
+        }
+    }
+
+    private func loadIfNeeded() {
+        let key = urlString as NSString
+        if let cached = BiliThumbCache.shared.object(forKey: key) {
+            uiImage = cached
+            return
+        }
+        guard let url = URL(string: urlString) else { return }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data = data, let img = UIImage(data: data) else { return }
+            BiliThumbCache.shared.setObject(img, forKey: key)
+            DispatchQueue.main.async {
+                self.uiImage = img
+            }
+        }.resume()
+    }
+}
+
 struct DouyinBrowserView: View {
     @EnvironmentObject var storage: FileStorageManager
     @EnvironmentObject var settings: AppSettings
@@ -619,6 +693,9 @@ struct DouyinBrowserView: View {
     @State private var inlineBiliTitle: String = ""
     @State private var inlineBiliLoading: Bool = false
     @State private var inlineBiliError: String = ""
+    @State private var inlineBiliRelated: [BiliRelatedVideo] = []
+    @State private var inlineBiliRelatedLoading: Bool = false
+    @State private var inlineBiliHistory: [(bvid: String, title: String)] = []
 
     private let topics: [DouyinTopicChip] = [
         DouyinTopicChip(label: "Hàn Bối Tháp / Chibi", zhQuery: "沙雕动画 合集"),
@@ -659,9 +736,20 @@ struct DouyinBrowserView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if web.canGoBack {
+                        if web.canGoBack || (platform == .bilibili && showInlineBiliPlayer) {
                             Button {
-                                web.goBack()
+                                if platform == .bilibili && showInlineBiliPlayer {
+                                    if inlineBiliHistory.count > 1 {
+                                        inlineBiliHistory.removeLast()
+                                        if let prev = inlineBiliHistory.last {
+                                            playBilibiliByID(bvid: prev.bvid, title: prev.title, pushHistory: false)
+                                        }
+                                    } else {
+                                        closeInlineBiliPlayer(navigateBackIfVideo: true)
+                                    }
+                                } else {
+                                    web.goBack()
+                                }
                             } label: {
                                 Image(systemName: "chevron.left")
                                     .font(.headline)
@@ -676,6 +764,7 @@ struct DouyinBrowserView: View {
                             if platform == .douyin {
                                 douyinWeb.loadURL("https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video")
                             } else {
+                                closeInlineBiliPlayer(navigateBackIfVideo: false)
                                 biliWeb.loadURL("https://m.bilibili.com/")
                             }
                         } label: {
@@ -800,10 +889,7 @@ struct DouyinBrowserView: View {
                                 .foregroundColor(.cyan)
                             }
                             Button {
-                                inlineBiliPlayer?.pause()
-                                inlineBiliPlayer = nil
-                                showInlineBiliPlayer = false
-                                lastInjectedBiliKey = ""
+                                closeInlineBiliPlayer(navigateBackIfVideo: true)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 18))
@@ -845,10 +931,14 @@ struct DouyinBrowserView: View {
                         .allowsHitTesting(platform == .douyin)
 
                     DouyinWebViewRepresentable(controller: biliWeb)
-                        .opacity(platform == .bilibili ? 1 : 0)
-                        .allowsHitTesting(platform == .bilibili)
+                        .opacity(platform == .bilibili && !showInlineBiliPlayer ? 1 : 0)
+                        .allowsHitTesting(platform == .bilibili && !showInlineBiliPlayer)
 
-                    if web.isLoading {
+                    if platform == .bilibili && showInlineBiliPlayer {
+                        biliRelatedFeedView
+                    }
+
+                    if web.isLoading && !(platform == .bilibili && showInlineBiliPlayer) {
                         ProgressView()
                             .padding(8)
                             .background(.ultraThinMaterial)
@@ -1207,8 +1297,233 @@ struct DouyinBrowserView: View {
         case .douyin:
             douyinWeb.loadURL("https://www.douyin.com/search/\(encoded)?type=video")
         case .bilibili:
+            closeInlineBiliPlayer(navigateBackIfVideo: false)
             biliWeb.loadURL("https://m.bilibili.com/search?keyword=\(encoded)")
         }
+    }
+
+    // MARK: - Native Bilibili Recommended Videos Feed (Replaces bilibili.tv "Phát ngay" stub!)
+    private var biliRelatedFeedView: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "flame.fill")
+                    .font(.caption)
+                    .foregroundColor(.pink)
+                Text(inlineBiliRelated.isEmpty ? "Video đề xuất Bili Trung" : "Video đề xuất (\(inlineBiliRelated.count))")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Button {
+                    closeInlineBiliPlayer(navigateBackIfVideo: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass")
+                        Text("Về danh sách")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(UIColor.tertiarySystemBackground))
+                    .foregroundColor(.cyan)
+                    .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(UIColor.secondarySystemBackground))
+
+            if inlineBiliRelatedLoading && inlineBiliRelated.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    ProgressView().tint(.pink)
+                    Text("Đang tải danh sách video đề xuất...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+            } else if inlineBiliRelated.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Text("Không tải được video đề xuất cho tập này.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Tải lại đề xuất") {
+                        lastInjectedBiliKey = ""
+                        autoInjectBilibiliPlayerIfNeeded(for: biliWeb.currentPageURL)
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.pink)
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 12) {
+                        ForEach(inlineBiliRelated) { item in
+                            Button {
+                                playBilibiliByID(bvid: item.bvid, title: item.title, pushHistory: true)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ZStack(alignment: .bottom) {
+                                        BiliThumbImage(urlString: item.picURL)
+                                            .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                                            .frame(maxWidth: .infinity)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        LinearGradient(
+                                            colors: [Color.clear, Color.black.opacity(0.78)],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                        .frame(height: 28)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "play.fill")
+                                                .font(.system(size: 8))
+                                            Text(item.viewText)
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Spacer()
+                                            Text(item.durationText)
+                                                .font(.system(size: 10, weight: .semibold))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.bottom, 4)
+                                    }
+
+                                    Text(item.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    if !item.author.isEmpty {
+                                        Text(item.author)
+                                            .font(.caption2)
+                                            .foregroundColor(.gray)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .padding(6)
+                                .background(Color(UIColor.secondarySystemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                }
+                .background(Color.black)
+            }
+        }
+        .background(Color.black)
+    }
+
+    private func closeInlineBiliPlayer(navigateBackIfVideo: Bool) {
+        inlineBiliPlayer?.pause()
+        inlineBiliPlayer = nil
+        showInlineBiliPlayer = false
+        lastInjectedBiliKey = ""
+        inlineBiliHistory.removeAll()
+        if navigateBackIfVideo {
+            let cur = biliWeb.currentPageURL
+            if (cur.contains("/video/") || cur.contains("bilibili.tv")) && biliWeb.canGoBack {
+                biliWeb.goBack()
+            }
+        }
+    }
+
+    private func playBilibiliByID(bvid: String, title: String, pushHistory: Bool) {
+        let cleanBV = bvid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanBV.isEmpty else { return }
+        let targetURL = "https://m.bilibili.com/video/\(cleanBV)"
+        if pushHistory && inlineBiliHistory.last?.bvid != cleanBV {
+            inlineBiliHistory.append((bvid: cleanBV, title: title))
+            if inlineBiliHistory.count > 20 { inlineBiliHistory.removeFirst() }
+        }
+        inlineBiliTitle = title
+        biliWeb.detectedTitle = title
+        biliWeb.currentPageURL = targetURL
+        lastInjectedBiliKey = ""
+        autoInjectBilibiliPlayerIfNeeded(for: targetURL)
+    }
+
+    private func fetchBilibiliRelatedVideos(bvid: String?, aid: String?, cookieHeader: String) async -> [BiliRelatedVideo] {
+        var endpoints: [String] = []
+        if let bv = bvid, !bv.isEmpty {
+            endpoints.append("https://api.bilibili.com/x/web-interface/archive/related?bvid=\(bv)")
+        } else if let a = aid, !a.isEmpty {
+            endpoints.append("https://api.bilibili.com/x/web-interface/archive/related?aid=\(a)")
+        }
+        endpoints.append("https://api.bilibili.com/x/web-interface/index/top/rcmd?ps=20")
+
+        for ep in endpoints {
+            guard let url = URL(string: ep) else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+            req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            if !cookieHeader.isEmpty {
+                req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let code = obj["code"] as? Int, code == 0 else {
+                continue
+            }
+
+            var rawList: [[String: Any]] = []
+            if let arr = obj["data"] as? [[String: Any]] {
+                rawList = arr
+            } else if let dict = obj["data"] as? [String: Any],
+                      let items = dict["item"] as? [[String: Any]] {
+                rawList = items
+            }
+
+            var results: [BiliRelatedVideo] = []
+            var seen = Set<String>()
+            for item in rawList {
+                guard let bv = item["bvid"] as? String, !bv.isEmpty, !seen.contains(bv) else { continue }
+                seen.insert(bv)
+                let aidVal: Int64 = (item["aid"] as? Int64) ?? Int64((item["aid"] as? Int) ?? (item["id"] as? Int) ?? 0)
+                let rawTitle = (item["title"] as? String) ?? ""
+                let cleanTitle = rawTitle.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                var pic = (item["pic"] as? String) ?? ""
+                if pic.hasPrefix("//") {
+                    pic = "https:" + pic
+                } else if pic.hasPrefix("http://") {
+                    pic = "https://" + pic.dropFirst(7)
+                }
+                let owner = item["owner"] as? [String: Any]
+                let author = (owner?["name"] as? String) ?? ""
+                let dur = (item["duration"] as? Int) ?? 0
+                let stat = item["stat"] as? [String: Any]
+                let views = (stat?["view"] as? Int) ?? 0
+                results.append(BiliRelatedVideo(
+                    id: bv,
+                    bvid: bv,
+                    aid: aidVal,
+                    title: cleanTitle,
+                    picURL: pic,
+                    author: author,
+                    durationSec: dur,
+                    viewCount: views
+                ))
+                if results.count >= 30 { break }
+            }
+            if !results.isEmpty {
+                return results
+            }
+        }
+        return []
     }
 
     // MARK: - Native Inline 16:9 Bilibili Player (Bypasses m.bilibili.com grey TV box & bilibili.tv stub!)
@@ -1221,7 +1536,7 @@ struct DouyinBrowserView: View {
             guard let biliID = await resolveBilibiliVideoID(from: trimmed) else { return }
             let key = "\(biliID.display)_p\(biliID.pageIndex)"
             let alreadyLoaded = await MainActor.run {
-                self.lastInjectedBiliKey == key && self.showInlineBiliPlayer && self.inlineBiliPlayer != nil
+                self.lastInjectedBiliKey == key && self.showInlineBiliPlayer && (self.inlineBiliPlayer != nil || self.inlineBiliLoading)
             }
             if alreadyLoaded { return }
 
@@ -1232,9 +1547,33 @@ struct DouyinBrowserView: View {
                 self.inlineBiliError = ""
                 self.inlineBiliPlayer?.pause()
                 self.inlineBiliPlayer = nil
+                self.inlineBiliRelatedLoading = true
+                if let bv = biliID.bvid, !bv.isEmpty {
+                    if self.inlineBiliHistory.last?.bvid != bv {
+                        self.inlineBiliHistory.append((bvid: bv, title: self.inlineBiliTitle))
+                        if self.inlineBiliHistory.count > 20 {
+                            self.inlineBiliHistory.removeFirst()
+                        }
+                    }
+                }
             }
 
             let cookieHeader = await biliWeb.fetchCookieHeader(for: "https://www.bilibili.com/")
+
+            // Fetch real Mainland Chinese recommended videos in parallel (replaces overseas "Phát ngay" stub!)
+            Task {
+                let related = await self.fetchBilibiliRelatedVideos(
+                    bvid: biliID.bvid,
+                    aid: biliID.aid,
+                    cookieHeader: cookieHeader
+                )
+                await MainActor.run {
+                    if self.lastInjectedBiliKey == key {
+                        self.inlineBiliRelated = related
+                        self.inlineBiliRelatedLoading = false
+                    }
+                }
+            }
             do {
                 let (mp4List, title) = try await fetchBilibiliHTML5MP4(
                     bvid: biliID.bvid,
