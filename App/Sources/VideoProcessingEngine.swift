@@ -1208,6 +1208,51 @@ final class VideoProcessingEngine: ObservableObject {
         }
     }
 
+    /// Chế độ xuất ổn định dùng AVAssetExportSession gốc của Apple (tự động kích hoạt nếu Metal writer bị treo/lỗi)
+    private static func exportWithAppleSessionFallback(
+        composition: AVComposition,
+        videoComposition: AVVideoComposition,
+        audioMix: AVAudioMix,
+        useFullHD: Bool,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let preset = useFullHD ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: preset)
+                ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw NSError(domain: "CuaVietsub", code: 29, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất dự phòng."])
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mp4
+        exporter.videoComposition = videoComposition
+        exporter.audioMix = audioMix
+        exporter.shouldOptimizeForNetworkUse = false
+
+        let progTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        progTimer.schedule(deadline: .now() + 0.3, repeating: 0.35)
+        progTimer.setEventHandler {
+            onProgress(min(0.99, max(0.0, Double(exporter.progress))))
+        }
+        progTimer.resume()
+        defer { progTimer.cancel() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                exporter.exportAsynchronously {
+                    cont.resume()
+                }
+            }
+        } onCancel: {
+            exporter.cancelExport()
+        }
+
+        if Task.isCancelled { throw CancellationError() }
+        guard exporter.status == .completed else {
+            throw exporter.error ?? NSError(domain: "CuaVietsub", code: 30, userInfo: [NSLocalizedDescriptionKey: "Lỗi xuất video ở chế độ dự phòng."])
+        }
+        onProgress(1.0)
+    }
+
     nonisolated private static func exifOrientation(for t: CGAffineTransform) -> Int32 {
         if t.a == 0 && t.b == 1.0 && t.c == -1.0 && t.d == 0 { return 6 } // 90 CW
         if t.a == 0 && t.b == -1.0 && t.c == 1.0 && t.d == 0 { return 8 } // 90 CCW
@@ -3886,12 +3931,33 @@ final class VideoProcessingEngine: ObservableObject {
                     outputURL: outputURL,
                     onProgress: onProgress
                 )
+                renderCIContext.clearCaches()
                 lastExportError = nil
                 break
             } catch {
+                renderCIContext.clearCaches()
                 lastExportError = error
                 if attempt == 1 {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    // Fallback trực tiếp sang AVAssetExportSession gốc của Apple nếu Metal writer bị kẹt/lỗi
+                    if FileManager.default.fileExists(atPath: outputURL.path) {
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
+                    do {
+                        try await Self.exportWithAppleSessionFallback(
+                            composition: composition,
+                            videoComposition: videoComp,
+                            audioMix: audioMix,
+                            useFullHD: useFullHD,
+                            outputURL: outputURL,
+                            onProgress: onProgress
+                        )
+                        renderCIContext.clearCaches()
+                        lastExportError = nil
+                        break
+                    } catch {
+                        lastExportError = error
+                    }
                 }
             }
         }
@@ -4048,8 +4114,9 @@ final class VideoProcessingEngine: ObservableObject {
                 : defaultBitrate
         )
 
-        let reader = try AVAssetReader(asset: composition)
-        reader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: durationSeconds, preferredTimescale: 600))
+        // Tách riêng videoReader và audioReader để triệt tiêu hoàn toàn deadlock 2 queue trên đoạn dài nhiều câu thoại!
+        let videoReader = try AVAssetReader(asset: composition)
+        videoReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: durationSeconds, preferredTimescale: 600))
 
         let videoTracks = try await composition.loadTracks(withMediaType: .video)
         guard !videoTracks.isEmpty else {
@@ -4064,14 +4131,16 @@ final class VideoProcessingEngine: ObservableObject {
         )
         videoOut.videoComposition = videoComposition
         videoOut.alwaysCopiesSampleData = false
-        guard reader.canAdd(videoOut) else {
+        guard videoReader.canAdd(videoOut) else {
             throw NSError(domain: "CuaVietsub", code: 22, userInfo: [NSLocalizedDescriptionKey: "Không thể đọc luồng video GPU."])
         }
-        reader.add(videoOut)
+        videoReader.add(videoOut)
 
         let audioTracks = (try? await composition.loadTracks(withMediaType: .audio)) ?? []
+        var audioReader: AVAssetReader? = nil
         var audioOut: AVAssetReaderAudioMixOutput? = nil
-        if !audioTracks.isEmpty {
+        if !audioTracks.isEmpty, let aReader = try? AVAssetReader(asset: composition) {
+            aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: durationSeconds, preferredTimescale: 600))
             let aOut = AVAssetReaderAudioMixOutput(
                 audioTracks: audioTracks,
                 audioSettings: [
@@ -4086,8 +4155,9 @@ final class VideoProcessingEngine: ObservableObject {
             )
             aOut.audioMix = audioMix
             aOut.alwaysCopiesSampleData = false
-            if reader.canAdd(aOut) {
-                reader.add(aOut)
+            if aReader.canAdd(aOut) {
+                aReader.add(aOut)
+                audioReader = aReader
                 audioOut = aOut
             }
         }
@@ -4161,21 +4231,74 @@ final class VideoProcessingEngine: ObservableObject {
             }
         }
 
-        guard reader.startReading() else {
-            throw reader.error ?? NSError(domain: "CuaVietsub", code: 24, userInfo: [NSLocalizedDescriptionKey: "Không thể bắt đầu đọc video."])
+        guard videoReader.startReading() else {
+            throw videoReader.error ?? NSError(domain: "CuaVietsub", code: 24, userInfo: [NSLocalizedDescriptionKey: "Không thể bắt đầu đọc video."])
+        }
+        if let aReader = audioReader, !aReader.startReading() {
+            videoReader.cancelReading()
+            throw aReader.error ?? NSError(domain: "CuaVietsub", code: 24, userInfo: [NSLocalizedDescriptionKey: "Không thể bắt đầu đọc âm thanh."])
         }
         guard writer.startWriting() else {
-            reader.cancelReading()
+            videoReader.cancelReading()
+            audioReader?.cancelReading()
             throw writer.error ?? NSError(domain: "CuaVietsub", code: 25, userInfo: [NSLocalizedDescriptionKey: "Không thể bắt đầu ghi video."])
         }
         writer.startSession(atSourceTime: .zero)
 
         let cancelFlag = AtomicCancelFlag()
+        let stallFlag = AtomicCancelFlag()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let group = DispatchGroup()
                 let videoQueue = DispatchQueue(label: "com.cuavietsub.hevc.video", qos: .userInitiated)
                 let audioQueue = DispatchQueue(label: "com.cuavietsub.hevc.audio", qos: .userInitiated)
+                let stateLock = NSLock()
+                var resumed = false
+                var lastActivity = Date()
+
+                func markActivity() {
+                    stateLock.lock()
+                    lastActivity = Date()
+                    stateLock.unlock()
+                }
+
+                func resumeOnce(_ result: Result<Void, Error>) {
+                    stateLock.lock()
+                    if resumed {
+                        stateLock.unlock()
+                        return
+                    }
+                    resumed = true
+                    stateLock.unlock()
+                    switch result {
+                    case .success: cont.resume()
+                    case .failure(let err): cont.resume(throwing: err)
+                    }
+                }
+
+                // Watchdog 45 giây: nếu bộ mã hóa phần cứng bị treo (không ghi thêm frame nào) -> tự hủy & chuyển sang AVAssetExportSession!
+                let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                watchdog.schedule(deadline: .now() + 10, repeating: 5)
+                watchdog.setEventHandler {
+                    stateLock.lock()
+                    let idle = Date().timeIntervalSince(lastActivity)
+                    let alreadyDone = resumed
+                    stateLock.unlock()
+                    if alreadyDone {
+                        watchdog.cancel()
+                        return
+                    }
+                    if idle >= 45.0 {
+                        watchdog.cancel()
+                        stallFlag.cancel()
+                        videoReader.cancelReading()
+                        audioReader?.cancelReading()
+                        writer.cancelWriting()
+                        try? FileManager.default.removeItem(at: outputURL)
+                        resumeOnce(.failure(NSError(domain: "CuaVietsub", code: 28, userInfo: [NSLocalizedDescriptionKey: "GPU tạm treo quá 45s — tự chuyển sang chế độ xuất ổn định."])))
+                    }
+                }
+                watchdog.resume()
 
                 var lastProgReport = Date.distantPast
                 var videoFinished = false
@@ -4183,32 +4306,31 @@ final class VideoProcessingEngine: ObservableObject {
                 group.enter()
                 videoIn.requestMediaDataWhenReady(on: videoQueue) {
                     while videoIn.isReadyForMoreMediaData {
-                        if cancelFlag.isCancelled || reader.status != .reading {
-                            if cancelFlag.isCancelled { reader.cancelReading() }
-                            if !videoFinished {
-                                videoFinished = true
-                                videoIn.markAsFinished()
-                                group.leave()
-                            }
-                            return
-                        }
-                        if let sample = videoOut.copyNextSampleBuffer() {
-                            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-                            if !videoIn.append(sample) {
-                                reader.cancelReading()
-                                if !videoFinished {
-                                    videoFinished = true
-                                    videoIn.markAsFinished()
-                                    group.leave()
-                                }
+                        var shouldStop = false
+                        autoreleasepool {
+                            if cancelFlag.isCancelled || stallFlag.isCancelled || videoReader.status != .reading || writer.status != .writing {
+                                if cancelFlag.isCancelled || stallFlag.isCancelled { videoReader.cancelReading() }
+                                shouldStop = true
                                 return
                             }
-                            let now = Date()
-                            if now.timeIntervalSince(lastProgReport) >= 0.25, pts.isFinite, durationSeconds > 0 {
-                                lastProgReport = now
-                                onProgress(min(0.99, max(0.0, pts / durationSeconds)))
+                            if let sample = videoOut.copyNextSampleBuffer() {
+                                markActivity()
+                                let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                                if !videoIn.append(sample) {
+                                    videoReader.cancelReading()
+                                    shouldStop = true
+                                    return
+                                }
+                                let now = Date()
+                                if now.timeIntervalSince(lastProgReport) >= 0.25, pts.isFinite, durationSeconds > 0 {
+                                    lastProgReport = now
+                                    onProgress(min(0.99, max(0.0, pts / durationSeconds)))
+                                }
+                            } else {
+                                shouldStop = true
                             }
-                        } else {
+                        }
+                        if shouldStop {
                             if !videoFinished {
                                 videoFinished = true
                                 videoIn.markAsFinished()
@@ -4219,31 +4341,30 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                 }
 
-                if let aOut = audioOut, let aIn = audioIn {
+                if let aReader = audioReader, let aOut = audioOut, let aIn = audioIn {
                     var audioFinished = false
                     group.enter()
                     aIn.requestMediaDataWhenReady(on: audioQueue) {
                         while aIn.isReadyForMoreMediaData {
-                            if cancelFlag.isCancelled || reader.status != .reading {
-                                if cancelFlag.isCancelled { reader.cancelReading() }
-                                if !audioFinished {
-                                    audioFinished = true
-                                    aIn.markAsFinished()
-                                    group.leave()
-                                }
-                                return
-                            }
-                            if let sample = aOut.copyNextSampleBuffer() {
-                                if !aIn.append(sample) {
-                                    reader.cancelReading()
-                                    if !audioFinished {
-                                        audioFinished = true
-                                        aIn.markAsFinished()
-                                        group.leave()
-                                    }
+                            var shouldStop = false
+                            autoreleasepool {
+                                if cancelFlag.isCancelled || stallFlag.isCancelled || aReader.status != .reading || writer.status != .writing {
+                                    if cancelFlag.isCancelled || stallFlag.isCancelled { aReader.cancelReading() }
+                                    shouldStop = true
                                     return
                                 }
-                            } else {
+                                if let sample = aOut.copyNextSampleBuffer() {
+                                    markActivity()
+                                    if !aIn.append(sample) {
+                                        aReader.cancelReading()
+                                        shouldStop = true
+                                        return
+                                    }
+                                } else {
+                                    shouldStop = true
+                                }
+                            }
+                            if shouldStop {
                                 if !audioFinished {
                                     audioFinished = true
                                     aIn.markAsFinished()
@@ -4256,23 +4377,28 @@ final class VideoProcessingEngine: ObservableObject {
                 }
 
                 group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    watchdog.cancel()
+                    if stallFlag.isCancelled {
+                        return
+                    }
                     if cancelFlag.isCancelled {
                         writer.cancelWriting()
                         try? FileManager.default.removeItem(at: outputURL)
-                        cont.resume(throwing: CancellationError())
+                        resumeOnce(.failure(CancellationError()))
                         return
                     }
-                    if reader.status == .failed {
+                    if videoReader.status == .failed || audioReader?.status == .failed {
                         writer.cancelWriting()
-                        cont.resume(throwing: reader.error ?? NSError(domain: "CuaVietsub", code: 26, userInfo: [NSLocalizedDescriptionKey: "Lỗi đọc khung hình video."]))
+                        let err = videoReader.error ?? audioReader?.error ?? NSError(domain: "CuaVietsub", code: 26, userInfo: [NSLocalizedDescriptionKey: "Lỗi đọc khung hình video."])
+                        resumeOnce(.failure(err))
                         return
                     }
                     writer.finishWriting {
                         if writer.status == .completed {
                             onProgress(1.0)
-                            cont.resume()
+                            resumeOnce(.success(()))
                         } else {
-                            cont.resume(throwing: writer.error ?? NSError(domain: "CuaVietsub", code: 27, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghi file video nén HEVC."]))
+                            resumeOnce(.failure(writer.error ?? NSError(domain: "CuaVietsub", code: 27, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghi file video nén GPU."])))
                         }
                     }
                 }

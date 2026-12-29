@@ -100,29 +100,103 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
         }
     }
 
-    func scanActiveVideoNow() {
-        let js = """
-        (function() {
-            var vids = Array.from(document.querySelectorAll('video'));
-            var best = null;
-            for (var i = 0; i < vids.length; i++) {
-                var v = vids[i];
-                var s = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
-                if (s && s.indexOf('http') === 0) {
-                    if (!v.paused) { best = s; break; }
-                    if (!best) best = s;
+    private static let activeVideoScanJS = """
+    (function() {
+        function isMediaUrl(u) {
+            if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return false;
+            var l = u.toLowerCase();
+            if (l.indexOf('.jpg') !== -1 || l.indexOf('.png') !== -1 || l.indexOf('.webp') !== -1 || l.indexOf('.js') !== -1 || l.indexOf('.css') !== -1) return false;
+            return l.indexOf('douyinvod') !== -1 || l.indexOf('zjcdn') !== -1 || l.indexOf('amemv') !== -1 ||
+                   l.indexOf('bytecdn') !== -1 || l.indexOf('toutiaovod') !== -1 || l.indexOf('snssdk') !== -1 ||
+                   l.indexOf('bytevcloud') !== -1 || l.indexOf('volccdn') !== -1 || l.indexOf('bilivideo') !== -1 ||
+                   l.indexOf('akamaized') !== -1 || l.indexOf('upos-') !== -1 || l.indexOf('.mp4') !== -1 ||
+                   l.indexOf('video_id=') !== -1 || l.indexOf('mime_type=video') !== -1 || l.indexOf('/video/tos/') !== -1;
+        }
+        var best = '';
+        var bestTitle = document.title || '';
+        // 1. Ưu tiên <video> đang phát hoặc nằm giữa màn hình có link HTTP trực tiếp
+        var vids = Array.from(document.querySelectorAll('video'));
+        var centerY = window.innerHeight / 2;
+        var bestDist = 999999;
+        for (var i = 0; i < vids.length; i++) {
+            var v = vids[i];
+            var s = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
+            var rect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+            var dist = rect ? Math.abs((rect.top + rect.bottom) / 2 - centerY) : 9999;
+            if (s && s.indexOf('http') === 0) {
+                if (!v.paused && dist < bestDist) { best = s; bestDist = dist; }
+                else if (!best) { best = s; }
+            }
+        }
+        // 2. Nếu video dùng blob: (MSE trên Douyin mới), lấy link MP4 thật đã bắt từ fetch/XHR
+        if (!best && window.__cuaLastMediaUrl && isMediaUrl(window.__cuaLastMediaUrl)) {
+            best = window.__cuaLastMediaUrl;
+            if (window.__cuaLastTitle) bestTitle = window.__cuaLastTitle;
+        }
+        // 3. Quét performance resource entries (mới nhất trước)
+        if (!best && window.performance && performance.getEntriesByType) {
+            var entries = performance.getEntriesByType('resource') || [];
+            for (var j = entries.length - 1; j >= 0; j--) {
+                var n = entries[j] && entries[j].name ? entries[j].name : '';
+                if (isMediaUrl(n)) { best = n; break; }
+            }
+        }
+        // 4. Trích xuất aweme_id từ URL hiện tại hoặc DOM gần video đang phát để tách MP4 qua iesdouyin
+        if (!best) {
+            var href = window.location.href || '';
+            var m = href.match(/(?:video|note|modal_id=)\/?(\d{15,22})/);
+            if (m && m[1]) {
+                best = 'https://www.douyin.com/video/' + m[1];
+            } else if (window.__cuaLastAwemeId) {
+                best = 'https://www.douyin.com/video/' + window.__cuaLastAwemeId;
+            } else {
+                var links = document.querySelectorAll('a[href*="/video/"], [data-aweme-id], [data-e2e-vid]');
+                for (var k = 0; k < links.length; k++) {
+                    var el = links[k];
+                    var attrId = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid') || '';
+                    if (/^\d{15,22}$/.test(attrId)) { best = 'https://www.douyin.com/video/' + attrId; break; }
+                    var lh = el.getAttribute('href') || '';
+                    var lm = lh.match(/\/video\/(\d{15,22})/);
+                    if (lm && lm[1]) { best = 'https://www.douyin.com/video/' + lm[1]; break; }
                 }
             }
-            if (best && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
-                window.webkit.messageHandlers.videoSniffer.postMessage({
-                    videoUrl: best,
-                    title: document.title || '',
-                    pageUrl: window.location.href || ''
-                });
+        }
+        var payload = { videoUrl: best || '', title: bestTitle, pageUrl: window.location.href || '' };
+        if (best && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
+            window.webkit.messageHandlers.videoSniffer.postMessage(payload);
+        }
+        return payload;
+    })();
+    """
+
+    func scanActiveVideoNow() {
+        webView?.evaluateJavaScript(Self.activeVideoScanJS, completionHandler: nil)
+    }
+
+    @MainActor
+    func scanActiveVideoAsync() async -> (videoUrl: String, title: String, pageUrl: String) {
+        guard let wv = webView else {
+            return (detectedVideoURL, detectedTitle, currentPageURL)
+        }
+        return await withCheckedContinuation { cont in
+            wv.evaluateJavaScript(Self.activeVideoScanJS) { [weak self] result, _ in
+                if let dict = result as? [String: Any] {
+                    let vUrl = (dict["videoUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = (dict["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let pageUrl = (dict["pageUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !vUrl.isEmpty { self?.detectedVideoURL = vUrl }
+                    if !title.isEmpty { self?.detectedTitle = title }
+                    if !pageUrl.isEmpty { self?.currentPageURL = pageUrl }
+                    cont.resume(returning: (
+                        vUrl.isEmpty ? (self?.detectedVideoURL ?? "") : vUrl,
+                        title.isEmpty ? (self?.detectedTitle ?? "") : title,
+                        pageUrl.isEmpty ? (self?.currentPageURL ?? "") : pageUrl
+                    ))
+                } else {
+                    cont.resume(returning: (self?.detectedVideoURL ?? "", self?.detectedTitle ?? "", self?.currentPageURL ?? ""))
+                }
             }
-        })();
-        """
-        webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -269,19 +343,87 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
 
         let snifferJS = """
         (function() {
-            function report(url) {
-                if (!url || typeof url !== 'string') return;
-                if (url.indexOf('http') !== 0) return;
-                if (url.indexOf('douyinvod') !== -1 || url.indexOf('zjcdn') !== -1 || url.indexOf('amemv') !== -1 || url.indexOf('bytecdn') !== -1 || url.indexOf('toutiaovod') !== -1 || url.indexOf('bilivideo') !== -1 || url.indexOf('akamaized') !== -1 || url.indexOf('upos-') !== -1 || url.indexOf('.mp4') !== -1 || url.indexOf('video_id=') !== -1) {
+            if (window.__cuaSnifferInstalled) return;
+            window.__cuaSnifferInstalled = true;
+            function isMediaUrl(u) {
+                if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return false;
+                var l = u.toLowerCase();
+                if (l.indexOf('.jpg') !== -1 || l.indexOf('.png') !== -1 || l.indexOf('.webp') !== -1 || l.indexOf('.js') !== -1 || l.indexOf('.css') !== -1) return false;
+                return l.indexOf('douyinvod') !== -1 || l.indexOf('zjcdn') !== -1 || l.indexOf('amemv') !== -1 ||
+                       l.indexOf('bytecdn') !== -1 || l.indexOf('toutiaovod') !== -1 || l.indexOf('snssdk') !== -1 ||
+                       l.indexOf('bytevcloud') !== -1 || l.indexOf('volccdn') !== -1 || l.indexOf('bilivideo') !== -1 ||
+                       l.indexOf('akamaized') !== -1 || l.indexOf('upos-') !== -1 || l.indexOf('.mp4') !== -1 ||
+                       l.indexOf('video_id=') !== -1 || l.indexOf('mime_type=video') !== -1 || l.indexOf('/video/tos/') !== -1;
+            }
+            function report(url, customTitle) {
+                if (!url || typeof url !== 'string' || url.indexOf('http') !== 0) return;
+                if (isMediaUrl(url) || url.indexOf('douyin.com/video/') !== -1) {
+                    if (isMediaUrl(url)) window.__cuaLastMediaUrl = url;
+                    if (customTitle) window.__cuaLastTitle = customTitle;
                     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoSniffer) {
                         window.webkit.messageHandlers.videoSniffer.postMessage({
                             videoUrl: url,
-                            title: document.title || '',
+                            title: customTitle || window.__cuaLastTitle || document.title || '',
                             pageUrl: window.location.href || ''
                         });
                     }
                 }
             }
+            function extractFromDouyinText(txt) {
+                if (!txt || txt.length < 40) return;
+                try {
+                    var j = JSON.parse(txt);
+                    var list = j.aweme_list || (j.aweme_detail ? [j.aweme_detail] : (j.data && j.data.aweme_list ? j.data.aweme_list : []));
+                    if (list && list.length > 0) {
+                        var item = list[0];
+                        if (item && item.aweme_id) window.__cuaLastAwemeId = String(item.aweme_id);
+                        if (item && item.desc) window.__cuaLastTitle = String(item.desc).slice(0, 80);
+                        var urls = item && item.video && item.video.play_addr && item.video.play_addr.url_list;
+                        if (urls && urls.length > 0 && urls[0]) {
+                            report(urls[0], item.desc || '');
+                        }
+                    }
+                } catch (e) {}
+            }
+            // Hook fetch để bắt link MP4 thật khi Douyin dùng blob: MSE
+            if (window.fetch) {
+                var origFetch = window.fetch;
+                window.fetch = function() {
+                    var arg0 = arguments[0];
+                    var reqUrl = (typeof arg0 === 'string') ? arg0 : (arg0 && arg0.url ? arg0.url : '');
+                    if (isMediaUrl(reqUrl)) report(reqUrl);
+                    return origFetch.apply(this, arguments).then(function(resp) {
+                        try {
+                            if (reqUrl && (reqUrl.indexOf('/aweme/v1/') !== -1 || reqUrl.indexOf('/aweme/detail') !== -1 || reqUrl.indexOf('feed') !== -1)) {
+                                resp.clone().text().then(extractFromDouyinText).catch(function(){});
+                            }
+                        } catch (e) {}
+                        return resp;
+                    });
+                };
+            }
+            // Hook XMLHttpRequest
+            if (window.XMLHttpRequest) {
+                var origOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(m, u) {
+                    this.__cuaUrl = u || '';
+                    if (isMediaUrl(u)) report(u);
+                    return origOpen.apply(this, arguments);
+                };
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.send = function() {
+                    this.addEventListener('load', function() {
+                        try {
+                            var u = this.__cuaUrl || '';
+                            if (u.indexOf('/aweme/') !== -1 || u.indexOf('feed') !== -1) {
+                                extractFromDouyinText(this.responseText || '');
+                            }
+                        } catch (e) {}
+                    });
+                    return origSend.apply(this, arguments);
+                };
+            }
+            // Quét định kỳ <video> + performance entries + aweme_id
             setInterval(function() {
                 var vids = document.querySelectorAll('video');
                 for (var i = 0; i < vids.length; i++) {
@@ -290,11 +432,25 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
                     if (s && s.indexOf('http') === 0) {
                         if (!v.paused || vids.length === 1) {
                             report(s);
-                            break;
+                            return;
                         }
                     }
                 }
-            }, 1200);
+                if (window.performance && performance.getEntriesByType) {
+                    var entries = performance.getEntriesByType('resource') || [];
+                    for (var j = entries.length - 1; j >= 0; j--) {
+                        var n = entries[j] && entries[j].name ? entries[j].name : '';
+                        if (isMediaUrl(n)) { report(n); return; }
+                    }
+                }
+                var href = window.location.href || '';
+                var m = href.match(/(?:video|note|modal_id=)\/?(\d{15,22})/);
+                if (m && m[1]) {
+                    report('https://www.douyin.com/video/' + m[1]);
+                } else if (window.__cuaLastAwemeId) {
+                    report('https://www.douyin.com/video/' + window.__cuaLastAwemeId);
+                }
+            }, 1000);
         })();
         """
         let antiJumpJS = """
@@ -376,7 +532,7 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
         let antiJumpScript = WKUserScript(source: antiJumpJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         config.userContentController.addUserScript(antiJumpScript)
 
-        let script = WKUserScript(source: snifferJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        let script = WKUserScript(source: snifferJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         config.userContentController.addUserScript(script)
         config.userContentController.add(controller, name: "videoSniffer")
 
@@ -1123,24 +1279,37 @@ struct DouyinBrowserView: View {
 
     // MARK: - Download Current Sniffed Video Stream OR Page Link (Douyin + Bilibili!)
     private func downloadCurrentDetectedVideo() {
-        web.scanActiveVideoNow()
-        let streamURL = web.detectedVideoURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pageURL = web.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { @MainActor in
+            let scanned = await web.scanActiveVideoAsync()
+            let streamURL = scanned.videoUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pageURL = scanned.pageUrl.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // If user is currently viewing a Bilibili video page, Bilibili HTML5 API gives clean 720p MP4 with audio!
-        if pageURL.contains("bilibili.com/video/") || pageURL.contains("b23.tv") {
-            downloadViaDouyinURL(pageURL)
-            return
-        }
-
-        if streamURL.isEmpty {
-            if pageURL.contains("/video/") || pageURL.contains("v.douyin.com") || pageURL.contains("iesdouyin.com") || pageURL.contains("bilibili.com") {
+            // If user is currently viewing a Bilibili video page, Bilibili HTML5 API gives clean 720p MP4 with audio!
+            if pageURL.contains("bilibili.com/video/") || pageURL.contains("b23.tv") {
                 downloadViaDouyinURL(pageURL)
-            } else {
-                downloadMessage = "Hãy mở & phát 1 video trên trang rồi bấm Tải & Chọn (hoặc bấm nút link tím dán link chia sẻ)."
+                return
             }
-            return
+
+            // Nếu bắt được link trang video Douyin (khi player dùng blob:), tự tách MP4 trực tiếp qua API Douyin
+            if streamURL.contains("douyin.com/video/") || streamURL.contains("iesdouyin.com/share/video/") {
+                downloadViaDouyinURL(streamURL)
+                return
+            }
+
+            if streamURL.isEmpty {
+                if pageURL.contains("/video/") || pageURL.contains("modal_id=") || pageURL.contains("v.douyin.com") || pageURL.contains("iesdouyin.com") || pageURL.contains("bilibili.com") {
+                    downloadViaDouyinURL(pageURL)
+                } else {
+                    downloadMessage = "Chưa thấy luồng MP4 — hãy bấm phát video 1–2 giây rồi bấm lại Tải & Chọn (hoặc bấm nút link tím dán link chia sẻ)."
+                }
+                return
+            }
+
+            startDirectStreamDownload(streamURL: streamURL, pageURL: pageURL)
         }
+    }
+
+    private func startDirectStreamDownload(streamURL: String, pageURL: String) {
 
         isDownloading = true
         downloadMessage = "Đang tải video #\(queue.count + 1)..."
