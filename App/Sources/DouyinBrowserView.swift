@@ -968,6 +968,18 @@ private final class BiliLocalDASHProxy {
         return resolvedPort
     }
 
+    func registerSingle(mediaURL: URL, contentType: String = "video/mp4", ext: String = "mp4", headers: [String: String]) -> URL? {
+        let p = ensureStarted()
+        guard p > 0 else { return nil }
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let path = "/bili/\(token)/seg.\(ext)"
+        lock.lock()
+        if routes.count > 60 { routes.removeAll() }
+        routes[path] = StreamSpec(upstreamURL: mediaURL, contentType: contentType, headers: headers)
+        lock.unlock()
+        return URL(string: "http://127.0.0.1:\(p)\(path)")
+    }
+
     func registerPair(videoURL: URL, audioURL: URL, headers: [String: String]) -> (video: URL, audio: URL)? {
         let p = ensureStarted()
         guard p > 0 else { return nil }
@@ -1116,12 +1128,21 @@ private final class BiliProxyRelay: NSObject, URLSessionDataDelegate, URLSession
             head += "Content-Length: \(cl)\r\n"
         }
         head += "Connection: close\r\n\r\n"
-        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
-            if err != nil || self?.isHead == true {
+        if isHead {
+            conn.send(content: Data(head.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
                 self?.conn.cancel()
-            }
-        })
-        completionHandler(isHead ? .cancel : .allow)
+                self?.cleanup()
+            })
+            completionHandler(.cancel)
+        } else {
+            conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
+                if err != nil {
+                    self?.cleanup()
+                    self?.conn.cancel()
+                }
+            })
+            completionHandler(.allow)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1139,6 +1160,59 @@ private final class BiliProxyRelay: NSObject, URLSessionDataDelegate, URLSession
             self?.conn.cancel()
             self?.cleanup()
         })
+    }
+}
+
+
+// MARK: - Bilibili Guest Fingerprint Cookie Provider (buvid3/buvid4 - unlocks full-length DASH without login!)
+private actor BiliGuestCookieManager {
+    static let shared = BiliGuestCookieManager()
+
+    private var cachedBuvid3: String = ""
+    private var cachedBuvid4: String = ""
+    private var cachedAt: Date = .distantPast
+
+    func enrichedCookie(base: String) async -> String {
+        var result = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.contains("buvid3=") && result.contains("b_nut=") {
+            return result
+        }
+        if cachedBuvid3.isEmpty || Date().timeIntervalSince(cachedAt) > 21600 {
+            if let url = URL(string: "https://api.bilibili.com/x/frontend/finger/spi") {
+                var req = URLRequest(url: url, timeoutInterval: 10)
+                req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+                req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let d = json["data"] as? [String: Any] {
+                    if let b3 = d["b_3"] as? String, !b3.isEmpty { cachedBuvid3 = b3 }
+                    if let b4 = d["b_4"] as? String, !b4.isEmpty { cachedBuvid4 = b4 }
+                    cachedAt = Date()
+                }
+            }
+            if cachedBuvid3.isEmpty {
+                cachedBuvid3 = "\(UUID().uuidString)infoc"
+                cachedAt = Date()
+            }
+        }
+        var extras: [String] = []
+        if !result.contains("buvid3=") && !cachedBuvid3.isEmpty {
+            extras.append("buvid3=\(cachedBuvid3)")
+        }
+        if !result.contains("buvid4=") && !cachedBuvid4.isEmpty {
+            extras.append("buvid4=\(cachedBuvid4)")
+        }
+        if !result.contains("b_nut=") {
+            extras.append("b_nut=\(Int(Date().timeIntervalSince1970))")
+        }
+        if !result.contains("CURRENT_FNVAL=") {
+            extras.append("CURRENT_FNVAL=4048")
+        }
+        if !result.contains("CURRENT_QUALITY=") {
+            extras.append("CURRENT_QUALITY=64")
+        }
+        if extras.isEmpty { return result }
+        return result.isEmpty ? extras.joined(separator: "; ") : "\(result); \(extras.joined(separator: "; "))"
     }
 }
 
@@ -1305,6 +1379,7 @@ struct DouyinBrowserView: View {
     @State private var downloadMessage: String = ""
     @State private var queue: [DouyinQueueItem] = []
     @State private var showQueueSheet: Bool = false
+    @State private var selectedQueueIDs: Set<UUID> = []
     @State private var showPasteLinkAlert: Bool = false
     @State private var pastedDouyinLink: String = ""
     @State private var isMerging: Bool = false
@@ -1820,18 +1895,32 @@ struct DouyinBrowserView: View {
                 } else {
                     List {
                         ForEach(Array(queue.enumerated()), id: \.element.id) { idx, item in
+                            let isSelected = selectedQueueIDs.contains(item.id)
                             HStack(spacing: 10) {
+                                Button {
+                                    if isSelected {
+                                        selectedQueueIDs.remove(item.id)
+                                    } else {
+                                        selectedQueueIDs.insert(item.id)
+                                    }
+                                } label: {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 22))
+                                        .foregroundColor(isSelected ? .cyan : .gray)
+                                }
+                                .buttonStyle(.plain)
+
                                 Text("#\(idx + 1)")
-                                    .font(.caption.weight(.black))
+                                    .font(.caption2.weight(.black))
                                     .foregroundColor(.black)
-                                    .frame(width: 28, height: 28)
-                                    .background(Color.cyan)
+                                    .frame(width: 24, height: 24)
+                                    .background(isSelected ? Color.cyan : Color.gray.opacity(0.65))
                                     .clipShape(Circle())
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.title)
                                         .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
+                                        .lineLimit(2)
                                     Text("Thời lượng: \(item.formattedDuration)")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
@@ -1839,34 +1928,64 @@ struct DouyinBrowserView: View {
 
                                 Spacer()
 
-                                if idx > 0 {
-                                    Button {
-                                        queue.swapAt(idx, idx - 1)
-                                    } label: {
-                                        Image(systemName: "arrow.up.circle.fill")
-                                            .foregroundColor(.cyan)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                if idx < queue.count - 1 {
-                                    Button {
-                                        queue.swapAt(idx, idx + 1)
-                                    } label: {
-                                        Image(systemName: "arrow.down.circle.fill")
-                                            .foregroundColor(.cyan)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                                // Nút gửi riêng 1 video này thẳng sang phần dịch (Tạo Video)
                                 Button {
+                                    sendSingleQueueItemToStudio(item)
+                                } label: {
+                                    Text("Dịch")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.green)
+                                        .foregroundColor(.black)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isMerging)
+
+                                VStack(spacing: 4) {
+                                    if idx > 0 {
+                                        Button {
+                                            queue.swapAt(idx, idx - 1)
+                                        } label: {
+                                            Image(systemName: "arrow.up.circle.fill")
+                                                .font(.system(size: 16))
+                                                .foregroundColor(.cyan)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    if idx < queue.count - 1 {
+                                        Button {
+                                            queue.swapAt(idx, idx + 1)
+                                        } label: {
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .font(.system(size: 16))
+                                                .foregroundColor(.cyan)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+
+                                Button {
+                                    selectedQueueIDs.remove(item.id)
                                     try? FileManager.default.removeItem(at: item.url)
                                     queue.remove(at: idx)
                                 } label: {
                                     Image(systemName: "trash.circle.fill")
+                                        .font(.system(size: 20))
                                         .foregroundColor(.red)
                                 }
                                 .buttonStyle(.plain)
                             }
                             .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if selectedQueueIDs.contains(item.id) {
+                                    selectedQueueIDs.remove(item.id)
+                                } else {
+                                    selectedQueueIDs.insert(item.id)
+                                }
+                            }
                         }
                     }
 
@@ -1876,8 +1995,11 @@ struct DouyinBrowserView: View {
                             .foregroundColor(.cyan)
                     }
 
+                    let chosenItems = queue.filter { selectedQueueIDs.contains($0.id) }
+                    let effectiveItems = chosenItems.isEmpty ? queue : chosenItems
+
                     Button {
-                        mergeQueueAndSendToStudio()
+                        mergeQueueAndSendToStudio(items: effectiveItems)
                     } label: {
                         HStack(spacing: 8) {
                             if isMerging {
@@ -1885,30 +2007,40 @@ struct DouyinBrowserView: View {
                             } else {
                                 Image(systemName: "wand.and.stars")
                             }
-                            Text(queue.count == 1
-                                 ? "Đưa 1 video sang Tạo Video ngay"
-                                 : "Ghép \(queue.count) video theo thứ tự → Tạo Video")
+                            Text(chosenItems.isEmpty
+                                 ? (queue.count == 1 ? "Đưa 1 video sang Tạo Video ngay" : "Ghép tất cả \(queue.count) video → Tạo Video")
+                                 : (chosenItems.count == 1 ? "Đưa 1 video đã chọn sang Tạo Video" : "Ghép \(chosenItems.count) video đã chọn → Tạo Video"))
                                 .font(.headline)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(Color.cyan)
+                        .background(chosenItems.isEmpty ? Color.cyan : Color.green)
                         .foregroundColor(.black)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .disabled(isMerging)
+                    .disabled(isMerging || queue.isEmpty)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
                 }
             }
-            .navigationTitle("Danh Sách Ghép (\(queue.count))")
+            .navigationTitle("Danh Sách (\(queue.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     if !queue.isEmpty && !isMerging {
-                        Button("Xóa hết", role: .destructive) {
-                            for item in queue { try? FileManager.default.removeItem(at: item.url) }
-                            queue.removeAll()
+                        HStack(spacing: 12) {
+                            Button(selectedQueueIDs.count == queue.count ? "Bỏ chọn" : "Chọn hết") {
+                                if selectedQueueIDs.count == queue.count {
+                                    selectedQueueIDs.removeAll()
+                                } else {
+                                    selectedQueueIDs = Set(queue.map(\.id))
+                                }
+                            }
+                            Button("Xóa hết", role: .destructive) {
+                                for item in queue { try? FileManager.default.removeItem(at: item.url) }
+                                queue.removeAll()
+                                selectedQueueIDs.removeAll()
+                            }
                         }
                     }
                 }
@@ -2505,6 +2637,51 @@ struct DouyinBrowserView: View {
         return nil
     }
 
+    private func buildMultiSegmentComposition(segments: [BiliDurlSegment], headers: [String: String]) async -> AVMutableComposition? {
+        guard !segments.isEmpty else { return nil }
+        let comp = AVMutableComposition()
+        guard let compV = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            return nil
+        }
+        let compA = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        var cursor: CMTime = .zero
+        var insertedAny = false
+        for seg in segments {
+            if Task.isCancelled { return nil }
+            var loaded = false
+            for uStr in seg.urls.prefix(3) {
+                guard let remoteURL = URL(string: uStr),
+                      let localURL = BiliLocalDASHProxy.shared.registerSingle(mediaURL: remoteURL, contentType: "video/mp4", ext: "mp4", headers: headers) else { continue }
+                do {
+                    let asset = AVURLAsset(url: localURL)
+                    let dur = try await asset.load(.duration)
+                    guard dur.isNumeric && dur.seconds > 0.5 else { continue }
+                    let vTracks = try await asset.loadTracks(withMediaType: .video)
+                    guard let vt = vTracks.first else { continue }
+                    let range = CMTimeRange(start: .zero, duration: dur)
+                    try compV.insertTimeRange(range, of: vt, at: cursor)
+                    if !insertedAny, let pref = try? await vt.load(.preferredTransform) {
+                        compV.preferredTransform = pref
+                    }
+                    if let ca = compA, let at = (try? await asset.loadTracks(withMediaType: .audio).first) {
+                        try? ca.insertTimeRange(range, of: at, at: cursor)
+                    }
+                    cursor = CMTimeAdd(cursor, dur)
+                    insertedAny = true
+                    loaded = true
+                    break
+                } catch {
+                    continue
+                }
+            }
+            if !loaded {
+                // Nếu thiếu 1 mảnh giữa chừng thì không trả về bản cắt cụt
+                return nil
+            }
+        }
+        return insertedAny ? comp : nil
+    }
+
     private func autoInjectBilibiliPlayerIfNeeded(for pageURL: String) {
         let trimmed = pageURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("bilibili.com/video/") || trimmed.contains("b23.tv") else {
@@ -2557,7 +2734,8 @@ struct DouyinBrowserView: View {
                 }
             }
 
-            let cookieHeader = await biliWeb.fetchCookieHeader(for: "https://www.bilibili.com/")
+            let rawCookie = await biliWeb.fetchCookieHeader(for: "https://www.bilibili.com/")
+            let cookieHeader = await BiliGuestCookieManager.shared.enrichedCookie(base: rawCookie)
             if Task.isCancelled { return }
 
             Task {
@@ -2596,16 +2774,27 @@ struct DouyinBrowserView: View {
                 var readyItem: AVPlayerItem? = nil
                 var detectedURLForUI = ""
 
-                if let fullMP4 = stream.directMP4URLs.first, let url = URL(string: fullMP4) {
-                    let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                    readyItem = AVPlayerItem(asset: asset)
-                    detectedURLForUI = fullMP4
-                } else if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
+                // Ưu tiên 1: DASH đầy đủ 100% thời lượng (phát qua proxy cục bộ 127.0.0.1!)
+                if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
                     if let comp = await buildDASHComposition(videoURLs: stream.dashVideoURLs, audioURLs: stream.dashAudioURLs, headers: headers) {
                         readyItem = AVPlayerItem(asset: comp)
                         detectedURLForUI = stream.dashVideoURLs.first ?? ""
                     }
                 }
+                // Ưu tiên 2: Nhiều mảnh durl ghép liền mạch đủ 100% thời lượng (VD 21:30 = 3 mảnh)
+                if readyItem == nil && stream.durlSegments.count >= 2 {
+                    if let comp = await buildMultiSegmentComposition(segments: stream.durlSegments, headers: headers) {
+                        readyItem = AVPlayerItem(asset: comp)
+                        detectedURLForUI = stream.durlSegments.first?.urls.first ?? ""
+                    }
+                }
+                // Ưu tiên 3: MP4 đơn đầy đủ thời lượng
+                if readyItem == nil, let fullMP4 = stream.directMP4URLs.first, let url = URL(string: fullMP4) {
+                    let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                    readyItem = AVPlayerItem(asset: asset)
+                    detectedURLForUI = fullMP4
+                }
+                // Ưu tiên 4: fallback MP4 nếu Bilibili chỉ trả về 1 luồng duy nhất
                 if readyItem == nil, let fb = stream.fallbackMP4URLs.first, let url = URL(string: fb) {
                     let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
                     readyItem = AVPlayerItem(asset: asset)
@@ -2634,7 +2823,9 @@ struct DouyinBrowserView: View {
                     let player = AVPlayer(playerItem: finalItem)
                     self.inlineBiliPlayer = player
                     self.inlineBiliLoading = false
-                    self.inlineBiliError = ""
+                    self.inlineBiliError = stream.isPreviewTruncated
+                        ? "⚠️ Bilibili chỉ cho xem thử đoạn ngắn (cần đăng nhập tài khoản Bilibili trong web để mở đủ 100%)."
+                        : ""
                     player.play()
                 }
             } catch {
@@ -2670,14 +2861,19 @@ struct DouyinBrowserView: View {
                     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
                 ]
                 if !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
+                let fullBiliCookie = await BiliGuestCookieManager.shared.enrichedCookie(base: cookieHeader)
+                headers["Cookie"] = fullBiliCookie
                 if let biliID = await resolveBilibiliVideoID(from: pageURL),
-                   let stream = try? await fetchBilibiliStream(bvid: biliID.bvid, aid: biliID.aid, pageIndex: biliID.pageIndex, cookieHeader: cookieHeader) {
+                   let stream = try? await fetchBilibiliStream(bvid: biliID.bvid, aid: biliID.aid, pageIndex: biliID.pageIndex, cookieHeader: fullBiliCookie) {
                     if !stream.title.isEmpty { resolvedTitle = stream.title }
-                    if let mp4 = stream.directMP4URLs.first, let u = URL(string: mp4) {
-                        readyItem = AVPlayerItem(asset: AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": headers]))
-                    } else if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty,
-                              let comp = await buildDASHComposition(videoURLs: stream.dashVideoURLs, audioURLs: stream.dashAudioURLs, headers: headers) {
+                    if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty,
+                       let comp = await buildDASHComposition(videoURLs: stream.dashVideoURLs, audioURLs: stream.dashAudioURLs, headers: headers) {
                         readyItem = AVPlayerItem(asset: comp)
+                    } else if stream.durlSegments.count >= 2,
+                              let comp = await buildMultiSegmentComposition(segments: stream.durlSegments, headers: headers) {
+                        readyItem = AVPlayerItem(asset: comp)
+                    } else if let mp4 = stream.directMP4URLs.first, let u = URL(string: mp4) {
+                        readyItem = AVPlayerItem(asset: AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": headers]))
                     } else if let fb = stream.fallbackMP4URLs.first, let u = URL(string: fb) {
                         readyItem = AVPlayerItem(asset: AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": headers]))
                     }
@@ -2926,7 +3122,8 @@ struct DouyinBrowserView: View {
                 // 1. Check for Bilibili Trung Quốc (URL, b23.tv, BV ID, av ID, ?p=N, or Base64 Bilibili kouling!)
                 if let biliID = await resolveBilibiliVideoID(from: trimmed) {
                     await MainActor.run { self.downloadMessage = "Đang kết nối máy chủ Bili Trung nhanh nhất (\(biliID.display))..." }
-                    let cookieHeader = await web.fetchCookieHeader(for: "https://www.bilibili.com/")
+                    let rawCookie = await web.fetchCookieHeader(for: "https://www.bilibili.com/")
+                    let cookieHeader = await BiliGuestCookieManager.shared.enrichedCookie(base: rawCookie)
                     let stream = try await fetchBilibiliStream(
                         bvid: biliID.bvid,
                         aid: biliID.aid,
@@ -2936,22 +3133,15 @@ struct DouyinBrowserView: View {
                     let rawTitle = stream.title
                     let referer = biliID.bvid.map { "https://www.bilibili.com/video/\($0)/" } ?? "https://www.bilibili.com/"
                     let savedURL: URL
-                    if !stream.directMP4URLs.isEmpty {
-                        savedURL = try await downloadMP4Turbo(
-                            urls: stream.directMP4URLs,
-                            referer: referer,
-                            cookieHeader: cookieHeader,
-                            label: "Bili Trung"
-                        )
-                    } else if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
-                        await MainActor.run { self.downloadMessage = "Đang tải luồng hình ảnh đầy đủ Bili Trung..." }
+                    if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
+                        await MainActor.run { self.downloadMessage = "Đang tải luồng hình đầy đủ Bili Trung (\(stream.sourceLabel))..." }
                         let vFile = try await downloadMP4Turbo(
                             urls: stream.dashVideoURLs,
                             referer: referer,
                             cookieHeader: cookieHeader,
                             label: "hình Bili Trung"
                         )
-                        await MainActor.run { self.downloadMessage = "Đang tải luồng âm thanh đầy đủ Bili Trung..." }
+                        await MainActor.run { self.downloadMessage = "Đang tải luồng tiếng đầy đủ Bili Trung..." }
                         let aFile = try await downloadMP4Turbo(
                             urls: stream.dashAudioURLs,
                             referer: referer,
@@ -2962,6 +3152,28 @@ struct DouyinBrowserView: View {
                         savedURL = try await muxLocalVideoAndAudio(videoURL: vFile, audioURL: aFile)
                         try? FileManager.default.removeItem(at: vFile)
                         try? FileManager.default.removeItem(at: aFile)
+                    } else if stream.durlSegments.count >= 2 {
+                        var partURLs: [URL] = []
+                        for (sIdx, seg) in stream.durlSegments.enumerated() {
+                            await MainActor.run { self.downloadMessage = "Đang tải đoạn \(sIdx + 1)/\(stream.durlSegments.count) Bili Trung..." }
+                            let pFile = try await downloadMP4Turbo(
+                                urls: seg.urls,
+                                referer: referer,
+                                cookieHeader: cookieHeader,
+                                label: "đoạn \(sIdx + 1)"
+                            )
+                            partURLs.append(pFile)
+                        }
+                        await MainActor.run { self.downloadMessage = "Đang ghép \(partURLs.count) đoạn thành video đầy đủ..." }
+                        savedURL = try await Self.mergeVideosSequentially(urls: partURLs)
+                        for p in partURLs { try? FileManager.default.removeItem(at: p) }
+                    } else if !stream.directMP4URLs.isEmpty {
+                        savedURL = try await downloadMP4Turbo(
+                            urls: stream.directMP4URLs,
+                            referer: referer,
+                            cookieHeader: cookieHeader,
+                            label: "Bili Trung"
+                        )
                     } else if !stream.fallbackMP4URLs.isEmpty {
                         savedURL = try await downloadMP4Turbo(
                             urls: stream.fallbackMP4URLs,
@@ -3090,13 +3302,22 @@ struct DouyinBrowserView: View {
         return nil
     }
 
+    private struct BiliDurlSegment {
+        let urls: [String]
+        let lengthSec: Double
+    }
+
     private struct BiliStreamResult {
         let title: String
         let expectedDurationSec: Int
+        let resolvedDurationSec: Double
         let directMP4URLs: [String]
+        let durlSegments: [BiliDurlSegment]
         let dashVideoURLs: [String]
         let dashAudioURLs: [String]
         let fallbackMP4URLs: [String]
+        let isPreviewTruncated: Bool
+        let sourceLabel: String
     }
 
     private func muxLocalVideoAndAudio(videoURL: URL, audioURL: URL) async throws -> URL {
@@ -3150,6 +3371,7 @@ struct DouyinBrowserView: View {
             throw NSError(domain: "Bilibili", code: 1, userInfo: [NSLocalizedDescriptionKey: "Thiếu mã video Bilibili Trung Quốc."])
         }
 
+        let enrichedCookie = await BiliGuestCookieManager.shared.enrichedCookie(base: cookieHeader)
         let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
         guard let viewURL = URL(string: "https://api.bilibili.com/x/web-interface/view?\(queryParam)") else {
@@ -3157,10 +3379,10 @@ struct DouyinBrowserView: View {
         }
         var viewReq = URLRequest(url: viewURL)
         viewReq.timeoutInterval = 18
-        viewReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+        viewReq.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         viewReq.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
         viewReq.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
-        if !cookieHeader.isEmpty { viewReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+        if !enrichedCookie.isEmpty { viewReq.setValue(enrichedCookie, forHTTPHeaderField: "Cookie") }
 
         let (viewData, _) = try await URLSession.shared.data(for: viewReq)
         guard let vJson = try JSONSerialization.jsonObject(with: viewData) as? [String: Any],
@@ -3187,6 +3409,7 @@ struct DouyinBrowserView: View {
         let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? "Bilibili_\(resolvedBvid)"
         let playParam = !resolvedBvid.isEmpty ? "bvid=\(resolvedBvid)" : queryParam
         let referer = !resolvedBvid.isEmpty ? "https://www.bilibili.com/video/\(resolvedBvid)/" : "https://www.bilibili.com/"
+        let minFullSec = expectedDurSec > 20 ? Double(expectedDurSec) * 0.90 : 0.0
 
         func queryPlayAPI(_ urlStr: String, userAgent: String) async -> [String: Any]? {
             guard let playAPI = URL(string: urlStr) else { return nil }
@@ -3195,29 +3418,63 @@ struct DouyinBrowserView: View {
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             req.setValue(referer, forHTTPHeaderField: "Referer")
             req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
-            if !cookieHeader.isEmpty { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+            if !enrichedCookie.isEmpty { req.setValue(enrichedCookie, forHTTPHeaderField: "Cookie") }
             guard let (data, _) = try? await URLSession.shared.data(for: req),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let code = json["code"] as? Int, code == 0,
                   let pd = json["data"] as? [String: Any] else { return nil }
             return pd
         }
 
-        func extractMP4FromDurl(_ pd: [String: Any]) -> (urls: [String], lengthSec: Double, segCount: Int) {
-            guard let durl = pd["durl"] as? [[String: Any]], let first = durl.first else { return ([], 0, 0) }
-            var cands: [String] = []
-            if let mp4 = first["url"] as? String, !mp4.isEmpty { cands.append(mp4) }
-            if let backups = first["backup_url"] as? [String] {
-                for b in backups where !b.isEmpty && !cands.contains(b) { cands.append(b) }
-            }
-            let lenMs = (first["length"] as? Double) ?? Double((first["length"] as? Int) ?? 0)
-            return (cands, lenMs / 1000.0, durl.count)
+        func fetchPlayInfoFromHTML() async -> [String: Any]? {
+            guard !resolvedBvid.isEmpty else { return nil }
+            let pSuffix = pageIndex > 1 ? "?p=\(pageIndex)" : ""
+            guard let htmlURL = URL(string: "https://www.bilibili.com/video/\(resolvedBvid)/\(pSuffix)") else { return nil }
+            var req = URLRequest(url: htmlURL)
+            req.timeoutInterval = 18
+            req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+            if !enrichedCookie.isEmpty { req.setValue(enrichedCookie, forHTTPHeaderField: "Cookie") }
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let html = String(data: data, encoding: .utf8) else { return nil }
+            let marker = "window.__playinfo__="
+            guard let mRange = html.range(of: marker) else { return nil }
+            let after = html[mRange.upperBound...]
+            guard let endRange = after.range(of: "</script>") else { return nil }
+            let jsonStr = String(after[..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let jData = jsonStr.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: jData) as? [String: Any],
+                  let pd = json["data"] as? [String: Any] else { return nil }
+            return pd
         }
 
-        func extractDASH(_ pd: [String: Any]) -> (videoURLs: [String], audioURLs: [String]) {
+        func extractAllDurlSegments(_ pd: [String: Any]) -> (segments: [BiliDurlSegment], totalSec: Double) {
+            guard let durl = pd["durl"] as? [[String: Any]], !durl.isEmpty else { return ([], 0) }
+            var segs: [BiliDurlSegment] = []
+            var totalMs: Double = 0
+            for entry in durl {
+                var cands: [String] = []
+                if let mp4 = entry["url"] as? String, !mp4.isEmpty { cands.append(mp4) }
+                if let backups = entry["backup_url"] as? [String] {
+                    for b in backups where !b.isEmpty && !cands.contains(b) { cands.append(b) }
+                }
+                if !cands.isEmpty {
+                    let lenMs = (entry["length"] as? Double) ?? Double((entry["length"] as? Int) ?? 0)
+                    totalMs += lenMs
+                    segs.append(BiliDurlSegment(urls: cands, lengthSec: lenMs / 1000.0))
+                }
+            }
+            let apiTL = ((pd["timelength"] as? Double) ?? Double((pd["timelength"] as? Int) ?? 0)) / 1000.0
+            let sumSec = totalMs / 1000.0
+            let effectiveDur = (apiTL > 1 && sumSec > 1) ? min(apiTL, sumSec) : max(apiTL, sumSec)
+            return (segs, effectiveDur)
+        }
+
+        func extractDASH(_ pd: [String: Any]) -> (videoURLs: [String], audioURLs: [String], durSec: Double) {
             guard let dash = pd["dash"] as? [String: Any],
                   let videos = dash["video"] as? [[String: Any]],
                   let audios = dash["audio"] as? [[String: Any]],
-                  !videos.isEmpty, !audios.isEmpty else { return ([], []) }
+                  !videos.isEmpty, !audios.isEmpty else { return ([], [], 0) }
 
             let avcVideos = videos.filter { ($0["codecid"] as? Int) == 7 }
             let pool = avcVideos.isEmpty ? videos : avcVideos
@@ -3248,85 +3505,145 @@ struct DouyinBrowserView: View {
                 }
                 return out
             }
-            return (urlsFrom(chosenVideo), urlsFrom(chosenAudio))
+            let dashDur = (dash["duration"] as? Double) ?? Double((dash["duration"] as? Int) ?? 0)
+            let tlDur = ((pd["timelength"] as? Double) ?? Double((pd["timelength"] as? Int) ?? 0)) / 1000.0
+            return (urlsFrom(chosenVideo), urlsFrom(chosenAudio), max(dashDur, tlDur))
         }
 
-        var fallbackMP4: [String] = []
+        // Lưu kết quả tốt nhất (thời lượng dài nhất!) qua TẤT CẢ các nguồn — tuyệt đối không dừng ở bản cắt 8:30/9:30/10:00!
+        var bestResult: BiliStreamResult? = nil
+        func consider(_ candidate: BiliStreamResult) {
+            if let cur = bestResult {
+                if candidate.resolvedDurationSec > cur.resolvedDurationSec + 5.0 {
+                    bestResult = candidate
+                }
+            } else {
+                bestResult = candidate
+            }
+        }
 
-        if expectedDurSec > 0 && expectedDurSec <= 580 {
-            let shortMP4Endpoints: [(String, String)] = [
-                ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua),
-                ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5", ua)
+        // BƯỚC 1: WBI-signed /x/player/wbi/playurl với fnval=4048 (chuẩn yt-dlp) & fnval=16
+        var wbiEndpoints: [(String, String, String)] = []
+        for fnvalStr in ["4048", "16"] {
+            var wbiParams: [String: String] = [
+                "cid": String(resolvedCid),
+                "qn": "64",
+                "fnval": fnvalStr,
+                "fnver": "0",
+                "fourk": "0",
+                "try_look": "1"
             ]
-            for (epURL, epUA) in shortMP4Endpoints {
-                if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
-                    let res = extractMP4FromDurl(pd)
-                    if !res.urls.isEmpty {
-                        if res.segCount == 1 && (res.lengthSec == 0 || res.lengthSec >= Double(expectedDurSec) * 0.92) {
-                            return BiliStreamResult(title: title, expectedDurationSec: expectedDurSec, directMP4URLs: res.urls, dashVideoURLs: [], dashAudioURLs: [], fallbackMP4URLs: res.urls)
-                        } else if fallbackMP4.isEmpty {
-                            fallbackMP4 = res.urls
-                        }
+            if !resolvedBvid.isEmpty { wbiParams["bvid"] = resolvedBvid }
+            else if let a = aid { wbiParams["avid"] = a }
+            if let signedQ = await BiliWBISigner.shared.signedQuery(params: wbiParams, cookieHeader: enrichedCookie) {
+                wbiEndpoints.append(("https://api.bilibili.com/x/player/wbi/playurl?\(signedQ)", desktopUA, "WBI-DASH-\(fnvalStr)"))
+            }
+        }
+        wbiEndpoints.append(contentsOf: [
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=4048&fnver=0&fourk=0&try_look=1", desktopUA, "DASH-4048"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fnver=0&fourk=0&try_look=1", desktopUA, "DASH-16"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=16&fnver=0&try_look=1", ua, "DASH-16-480p")
+        ])
+
+        for (epURL, epUA, label) in wbiEndpoints {
+            if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
+                let dash = extractDASH(pd)
+                if !dash.videoURLs.isEmpty && !dash.audioURLs.isEmpty {
+                    let cand = BiliStreamResult(
+                        title: title,
+                        expectedDurationSec: expectedDurSec,
+                        resolvedDurationSec: dash.durSec,
+                        directMP4URLs: [],
+                        durlSegments: [],
+                        dashVideoURLs: dash.videoURLs,
+                        dashAudioURLs: dash.audioURLs,
+                        fallbackMP4URLs: [],
+                        isPreviewTruncated: (minFullSec > 0 && dash.durSec > 1 && dash.durSec < minFullSec),
+                        sourceLabel: label
+                    )
+                    consider(cand)
+                    if minFullSec == 0 || dash.durSec >= minFullSec {
+                        return cand
                     }
                 }
             }
         }
 
-        // Video dài (> 9p40s, VD 17p, 30p, 3 tiếng) HOẶC khi HTML5 bị cắt: gọi /x/player/wbi/playurl (ký WBI chuẩn) lấy luồng DASH fnval=16 ĐẦY ĐỦ 100%!
-        var dashEndpoints: [(String, String)] = []
-        var wbiParams: [String: String] = [
-            "cid": String(resolvedCid),
-            "qn": "64",
-            "fnval": "16",
-            "fnver": "0",
-            "fourk": "0",
-            "try_look": "1"
+        // BƯỚC 2: Quét trực tiếp window.__playinfo__ từ trang HTML desktop Bilibili (giống yt-dlp!)
+        if let htmlPD = await fetchPlayInfoFromHTML() {
+            let dash = extractDASH(htmlPD)
+            if !dash.videoURLs.isEmpty && !dash.audioURLs.isEmpty {
+                let cand = BiliStreamResult(
+                    title: title,
+                    expectedDurationSec: expectedDurSec,
+                    resolvedDurationSec: dash.durSec,
+                    directMP4URLs: [],
+                    durlSegments: [],
+                    dashVideoURLs: dash.videoURLs,
+                    dashAudioURLs: dash.audioURLs,
+                    fallbackMP4URLs: [],
+                    isPreviewTruncated: (minFullSec > 0 && dash.durSec > 1 && dash.durSec < minFullSec),
+                    sourceLabel: "HTML-DASH"
+                )
+                consider(cand)
+                if minFullSec == 0 || dash.durSec >= minFullSec {
+                    return cand
+                }
+            }
+            let durlInfo = extractAllDurlSegments(htmlPD)
+            if !durlInfo.segments.isEmpty {
+                let cand = BiliStreamResult(
+                    title: title,
+                    expectedDurationSec: expectedDurSec,
+                    resolvedDurationSec: durlInfo.totalSec,
+                    directMP4URLs: durlInfo.segments.count == 1 ? durlInfo.segments[0].urls : [],
+                    durlSegments: durlInfo.segments,
+                    dashVideoURLs: [],
+                    dashAudioURLs: [],
+                    fallbackMP4URLs: durlInfo.segments[0].urls,
+                    isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
+                    sourceLabel: durlInfo.segments.count > 1 ? "HTML-Multi(\(durlInfo.segments.count))" : "HTML-MP4"
+                )
+                consider(cand)
+                if minFullSec == 0 || durlInfo.totalSec >= minFullSec {
+                    return cand
+                }
+            }
+        }
+
+        // BƯỚC 3: Thử API MP4 / FLV đa đoạn (GIỮ NGUYÊN TẤT CẢ các đoạn durl[0..N], không bao giờ bỏ đoạn!)
+        let multiEndpoints: [(String, String, String)] = [
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&try_look=1", desktopUA, "PC-MP4"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=0&try_look=1", desktopUA, "PC-FLV"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua, "H5-720p"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5", ua, "H5-480p")
         ]
-        if !resolvedBvid.isEmpty {
-            wbiParams["bvid"] = resolvedBvid
-        } else if let a = aid {
-            wbiParams["avid"] = a
-        }
-        if let signedQ = await BiliWBISigner.shared.signedQuery(params: wbiParams, cookieHeader: cookieHeader) {
-            dashEndpoints.append(("https://api.bilibili.com/x/player/wbi/playurl?\(signedQ)", desktopUA))
-        }
-        dashEndpoints.append(contentsOf: [
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fnver=0&fourk=0&try_look=1", desktopUA),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fnver=0&fourk=0", desktopUA),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=16&fnver=0&try_look=1", ua)
-        ])
-        for (epURL, epUA) in dashEndpoints {
+        for (epURL, epUA, label) in multiEndpoints {
             if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
-                let dash = extractDASH(pd)
-                if !dash.videoURLs.isEmpty && !dash.audioURLs.isEmpty {
-                    return BiliStreamResult(
+                let durlInfo = extractAllDurlSegments(pd)
+                if !durlInfo.segments.isEmpty {
+                    let cand = BiliStreamResult(
                         title: title,
                         expectedDurationSec: expectedDurSec,
-                        directMP4URLs: [],
-                        dashVideoURLs: dash.videoURLs,
-                        dashAudioURLs: dash.audioURLs,
-                        fallbackMP4URLs: fallbackMP4
+                        resolvedDurationSec: durlInfo.totalSec,
+                        directMP4URLs: durlInfo.segments.count == 1 ? durlInfo.segments[0].urls : [],
+                        durlSegments: durlInfo.segments,
+                        dashVideoURLs: [],
+                        dashAudioURLs: [],
+                        fallbackMP4URLs: durlInfo.segments[0].urls,
+                        isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
+                        sourceLabel: durlInfo.segments.count > 1 ? "\(label)(\(durlInfo.segments.count))" : label
                     )
+                    consider(cand)
+                    if minFullSec == 0 || durlInfo.totalSec >= minFullSec {
+                        return cand
+                    }
                 }
             }
         }
 
-        let fallbackEndpoints: [(String, String)] = [
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1", desktopUA),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5", ua)
-        ]
-        for (epURL, epUA) in fallbackEndpoints {
-            if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
-                let res = extractMP4FromDurl(pd)
-                if !res.urls.isEmpty {
-                    return BiliStreamResult(title: title, expectedDurationSec: expectedDurSec, directMP4URLs: res.urls, dashVideoURLs: [], dashAudioURLs: [], fallbackMP4URLs: res.urls)
-                }
-            }
-        }
-
-        if !fallbackMP4.isEmpty {
-            return BiliStreamResult(title: title, expectedDurationSec: expectedDurSec, directMP4URLs: fallbackMP4, dashVideoURLs: [], dashAudioURLs: [], fallbackMP4URLs: fallbackMP4)
+        if let best = bestResult {
+            return best
         }
         throw NSError(domain: "Bilibili", code: 5, userInfo: [NSLocalizedDescriptionKey: "Video Bilibili này không hỗ trợ phát/tải công khai (có thể cần đăng nhập hoặc là phim VIP)."])
     }
@@ -3827,24 +4144,28 @@ struct DouyinBrowserView: View {
     }
 
     // MARK: - Merge Multiple Selected Videos in Exact Chosen Order -> Send to Studio!
-    private func mergeQueueAndSendToStudio() {
-        guard !queue.isEmpty else { return }
-        if queue.count == 1 {
-            let item = queue[0]
-            showQueueSheet = false
-            storage.pendingStudioTitle = item.title
-            storage.pendingStudioEpisode = item.episode
-            storage.pendingStudioVideoURL = item.url
-            storage.selectedTab = 0
+    private func sendSingleQueueItemToStudio(_ item: DouyinQueueItem) {
+        showQueueSheet = false
+        storage.pendingStudioTitle = item.title
+        storage.pendingStudioEpisode = item.episode
+        storage.pendingStudioVideoURL = item.url
+        storage.selectedTab = 0
+    }
+
+    private func mergeQueueAndSendToStudio(items: [DouyinQueueItem]? = nil) {
+        let targets = (items ?? queue).filter { !$0.url.path.isEmpty }
+        guard !targets.isEmpty else { return }
+        if targets.count == 1 {
+            sendSingleQueueItemToStudio(targets[0])
             return
         }
 
         isMerging = true
         UIApplication.shared.isIdleTimerDisabled = true
-        mergeProgressText = "Đang ghép \(queue.count) video theo đúng thứ tự..."
-        let urlsToMerge = queue.map(\.url)
-        let mergedTitle = queue.first?.title ?? ""
-        let mergedEp = queue.first?.episode.isEmpty == false ? queue.first!.episode : "1-\(queue.count)"
+        mergeProgressText = "Đang ghép \(targets.count) video theo đúng thứ tự..."
+        let urlsToMerge = targets.map(\.url)
+        let mergedTitle = targets.first?.title ?? ""
+        let mergedEp = targets.first?.episode.isEmpty == false ? targets.first!.episode : "1-\(targets.count)"
 
         Task {
             do {
