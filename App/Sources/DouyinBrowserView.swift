@@ -2,6 +2,8 @@ import SwiftUI
 import WebKit
 import AVFoundation
 import AVKit
+import CryptoKit
+import Network
 
 enum BrowsePlatform: String, CaseIterable, Identifiable {
     case douyin = "Douyin"
@@ -836,6 +838,311 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
 }
 
 
+
+// MARK: - Local 127.0.0.1 HTTP Proxy for Bilibili DASH (.m4s -> .mp4/.m4a with video/mp4 MIME & Referer!)
+// Fixes iOS AVURLAsset rejecting remote .m4s URLs (application/octet-stream) so 3+ hour videos play natively!
+private final class BiliLocalDASHProxy {
+    static let shared = BiliLocalDASHProxy()
+
+    private struct StreamSpec {
+        let upstreamURL: URL
+        let contentType: String
+        let headers: [String: String]
+    }
+
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var port: UInt16 = 0
+    private var routes: [String: StreamSpec] = [:]
+    private let queue = DispatchQueue(label: "com.cuavietsub.bili.dashproxy", qos: .userInitiated)
+
+    private init() {}
+
+    func ensureStarted() -> UInt16 {
+        lock.lock()
+        if port > 0 && listener != nil {
+            let p = port
+            lock.unlock()
+            return p
+        }
+        lock.unlock()
+
+        let sem = DispatchSemaphore(value: 0)
+        var resolvedPort: UInt16 = 0
+        do {
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+            let l = try NWListener(using: params)
+            l.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    if let p = l.port?.rawValue {
+                        self?.lock.lock()
+                        self?.port = p
+                        self?.lock.unlock()
+                        resolvedPort = p
+                    }
+                    sem.signal()
+                case .failed, .cancelled:
+                    self?.lock.lock()
+                    self?.port = 0
+                    self?.listener = nil
+                    self?.lock.unlock()
+                    sem.signal()
+                default:
+                    break
+                }
+            }
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handleConnection(conn)
+            }
+            lock.lock()
+            self.listener = l
+            lock.unlock()
+            l.start(queue: queue)
+            _ = sem.wait(timeout: .now() + 2.0)
+        } catch {
+            return 0
+        }
+        return resolvedPort
+    }
+
+    func registerPair(videoURL: URL, audioURL: URL, headers: [String: String]) -> (video: URL, audio: URL)? {
+        let p = ensureStarted()
+        guard p > 0 else { return nil }
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let vPath = "/bili/\(token)/video.mp4"
+        let aPath = "/bili/\(token)/audio.m4a"
+        lock.lock()
+        if routes.count > 40 { routes.removeAll() }
+        routes[vPath] = StreamSpec(upstreamURL: videoURL, contentType: "video/mp4", headers: headers)
+        routes[aPath] = StreamSpec(upstreamURL: audioURL, contentType: "audio/mp4", headers: headers)
+        lock.unlock()
+        guard let lv = URL(string: "http://127.0.0.1:\(p)\(vPath)"),
+              let la = URL(string: "http://127.0.0.1:\(p)\(aPath)") else { return nil }
+        return (lv, la)
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveHTTPRequest(conn: conn, buffer: Data())
+    }
+
+    private func receiveHTTPRequest(conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+            guard let self = self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var acc = buffer
+            if let d = data { acc.append(d) }
+            if let sep = acc.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = acc[..<sep.lowerBound]
+                self.processRequest(headerData: headerData, conn: conn)
+                return
+            }
+            if isComplete || acc.count > 32768 {
+                conn.cancel()
+                return
+            }
+            self.receiveHTTPRequest(conn: conn, buffer: acc)
+        }
+    }
+
+    private func processRequest(headerData: Data, conn: NWConnection) {
+        guard let reqText = String(data: headerData, encoding: .utf8) else {
+            conn.cancel(); return
+        }
+        let lines = reqText.components(separatedBy: "\r\n")
+        guard let firstLine = lines.first else { conn.cancel(); return }
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { conn.cancel(); return }
+        let method = String(parts[0]).uppercased()
+        let rawPath = String(parts[1])
+        let pathOnly = rawPath.split(separator: "?").first.map(String.init) ?? rawPath
+
+        var rangeHeader: String? = nil
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("range:") {
+                rangeHeader = line.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        lock.lock()
+        let spec = routes[pathOnly]
+        lock.unlock()
+
+        guard let spec = spec else {
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+
+        var upstreamReq = URLRequest(url: spec.upstreamURL)
+        upstreamReq.httpMethod = (method == "HEAD") ? "HEAD" : "GET"
+        upstreamReq.timeoutInterval = 30
+        for (k, v) in spec.headers {
+            upstreamReq.setValue(v, forHTTPHeaderField: k)
+        }
+        if let rng = rangeHeader, !rng.isEmpty {
+            upstreamReq.setValue(rng, forHTTPHeaderField: "Range")
+        }
+
+        let relay = BiliProxyRelay(conn: conn, contentType: spec.contentType, isHead: method == "HEAD", headers: spec.headers)
+        relay.start(request: upstreamReq)
+    }
+}
+
+private final class BiliProxyRelay: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+    private let conn: NWConnection
+    private let contentType: String
+    private let isHead: Bool
+    private let extraHeaders: [String: String]
+    private var session: URLSession?
+    private var finished = false
+
+    init(conn: NWConnection, contentType: String, isHead: Bool, headers: [String: String]) {
+        self.conn = conn
+        self.contentType = contentType
+        self.isHead = isHead
+        self.extraHeaders = headers
+        super.init()
+    }
+
+    func start(request: URLRequest) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 3600
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.session = s
+        conn.stateUpdateHandler = { [weak self] st in
+            if case .cancelled = st { self?.cleanup() }
+            if case .failed(_) = st { self?.cleanup() }
+        }
+        let task = s.dataTask(with: request)
+        task.resume()
+    }
+
+    private func cleanup() {
+        if finished { return }
+        finished = true
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    // Preserve Referer/Origin/UA across CDN 302 redirects!
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        var redirected = request
+        for (k, v) in extraHeaders {
+            redirected.setValue(v, forHTTPHeaderField: k)
+        }
+        completionHandler(redirected)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            conn.cancel()
+            completionHandler(.cancel)
+            return
+        }
+        let status = http.statusCode
+        let reason = HTTPURLResponse.localizedString(forStatusCode: status)
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        head += "Accept-Ranges: bytes\r\n"
+        if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+            head += "Content-Range: \(cr)\r\n"
+        }
+        if let cl = http.value(forHTTPHeaderField: "Content-Length") {
+            head += "Content-Length: \(cl)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
+            if err != nil || self?.isHead == true {
+                self?.conn.cancel()
+            }
+        })
+        completionHandler(isHead ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if finished || data.isEmpty { return }
+        conn.send(content: data, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                self?.cleanup()
+                self?.conn.cancel()
+            }
+        })
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            self?.conn.cancel()
+            self?.cleanup()
+        })
+    }
+}
+
+// MARK: - Bilibili WBI Request Signer (Unlocks full-length DASH fnval=16 on /x/player/wbi/playurl!)
+private actor BiliWBISigner {
+    static let shared = BiliWBISigner()
+
+    private static let mixinKeyEncTab: [Int] = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+        27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+        37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
+    ]
+
+    private var cachedMixinKey: String = ""
+    private var cachedAt: Date = .distantPast
+
+    private func fetchMixinKey(cookieHeader: String) async -> String? {
+        if !cachedMixinKey.isEmpty && Date().timeIntervalSince(cachedAt) < 1800 {
+            return cachedMixinKey
+        }
+        guard let url = URL(string: "https://api.bilibili.com/x/web-interface/nav") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        if !cookieHeader.isEmpty { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = json["data"] as? [String: Any],
+              let wbiImg = d["wbi_img"] as? [String: Any],
+              let imgURL = wbiImg["img_url"] as? String,
+              let subURL = wbiImg["sub_url"] as? String else { return nil }
+
+        func keyPart(_ s: String) -> String {
+            let last = s.split(separator: "/").last.map(String.init) ?? ""
+            return last.split(separator: ".").first.map(String.init) ?? ""
+        }
+        let raw = Array(keyPart(imgURL) + keyPart(subURL))
+        guard raw.count >= 64 else { return nil }
+        let mixed = String(Self.mixinKeyEncTab.prefix(32).map { raw[$0] })
+        cachedMixinKey = mixed
+        cachedAt = Date()
+        return mixed
+    }
+
+    func signedQuery(params: [String: String], cookieHeader: String) async -> String? {
+        guard let mixinKey = await fetchMixinKey(cookieHeader: cookieHeader) else { return nil }
+        var all = params
+        all["wts"] = String(Int(Date().timeIntervalSince1970))
+        let badChars = CharacterSet(charactersIn: "!'()*")
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+")
+        let sortedKeys = all.keys.sorted()
+        let query = sortedKeys.map { k -> String in
+            let cleaned = (all[k] ?? "").components(separatedBy: badChars).joined()
+            let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
+            let ev = cleaned.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleaned
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+        let digest = Insecure.MD5.hash(data: Data((query + mixinKey).utf8))
+        let wRid = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(query)&w_rid=\(wRid)"
+    }
+}
+
 struct BiliRelatedVideo: Identifiable {
     let id: String
     let bvid: String
@@ -1631,9 +1938,12 @@ struct DouyinBrowserView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     ZStack(alignment: .bottom) {
-                                        BiliThumbImage(urlString: item.picURL)
-                                            .aspectRatio(16.0 / 9.0, contentMode: .fill)
-                                            .frame(maxWidth: .infinity)
+                                        Color(UIColor.secondarySystemBackground)
+                                            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                            .overlay(
+                                                BiliThumbImage(urlString: item.picURL)
+                                            )
+                                            .clipped()
                                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                         LinearGradient(
@@ -1834,9 +2144,13 @@ struct DouyinBrowserView: View {
         for vURL in vCandidates {
             for aURL in aCandidates {
                 if Task.isCancelled { return nil }
+                // Định tuyến .m4s qua proxy cục bộ 127.0.0.1 (.mp4 / .m4a + MIME video/mp4) để iOS AVURLAsset đọc trọn vẹn video dài 3+ tiếng!
+                guard let proxied = BiliLocalDASHProxy.shared.registerPair(videoURL: vURL, audioURL: aURL, headers: headers) else {
+                    continue
+                }
                 do {
-                    let vAsset = AVURLAsset(url: vURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                    let aAsset = AVURLAsset(url: aURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                    let vAsset = AVURLAsset(url: proxied.video)
+                    let aAsset = AVURLAsset(url: proxied.audio)
                     async let vTracksTask = vAsset.loadTracks(withMediaType: .video)
                     async let aTracksTask = aAsset.loadTracks(withMediaType: .audio)
                     async let vDurTask = vAsset.load(.duration)
@@ -2612,7 +2926,7 @@ struct DouyinBrowserView: View {
 
         var fallbackMP4: [String] = []
 
-        if expectedDurSec > 0 && expectedDurSec <= 610 {
+        if expectedDurSec > 0 && expectedDurSec <= 580 {
             let shortMP4Endpoints: [(String, String)] = [
                 ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua),
                 ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5", ua)
@@ -2621,7 +2935,7 @@ struct DouyinBrowserView: View {
                 if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
                     let res = extractMP4FromDurl(pd)
                     if !res.urls.isEmpty {
-                        if res.segCount == 1 && (res.lengthSec == 0 || res.lengthSec >= Double(expectedDurSec) * 0.85) {
+                        if res.segCount == 1 && (res.lengthSec == 0 || res.lengthSec >= Double(expectedDurSec) * 0.92) {
                             return BiliStreamResult(title: title, expectedDurationSec: expectedDurSec, directMP4URLs: res.urls, dashVideoURLs: [], dashAudioURLs: [], fallbackMP4URLs: res.urls)
                         } else if fallbackMP4.isEmpty {
                             fallbackMP4 = res.urls
@@ -2631,12 +2945,29 @@ struct DouyinBrowserView: View {
             }
         }
 
-        // Video dài (> 10 phút, VD 3 tiếng) HOẶC khi HTML5 bị cắt 10 phút: lấy luồng DASH fnval=16 ĐẦY ĐỦ 100% thời lượng!
-        let dashEndpoints: [(String, String)] = [
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fourk=0&try_look=1", desktopUA),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fourk=0", desktopUA),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=16&try_look=1", ua)
+        // Video dài (> 9p40s, VD 17p, 30p, 3 tiếng) HOẶC khi HTML5 bị cắt: gọi /x/player/wbi/playurl (ký WBI chuẩn) lấy luồng DASH fnval=16 ĐẦY ĐỦ 100%!
+        var dashEndpoints: [(String, String)] = []
+        var wbiParams: [String: String] = [
+            "cid": String(resolvedCid),
+            "qn": "64",
+            "fnval": "16",
+            "fnver": "0",
+            "fourk": "0",
+            "try_look": "1"
         ]
+        if !resolvedBvid.isEmpty {
+            wbiParams["bvid"] = resolvedBvid
+        } else if let a = aid {
+            wbiParams["avid"] = a
+        }
+        if let signedQ = await BiliWBISigner.shared.signedQuery(params: wbiParams, cookieHeader: cookieHeader) {
+            dashEndpoints.append(("https://api.bilibili.com/x/player/wbi/playurl?\(signedQ)", desktopUA))
+        }
+        dashEndpoints.append(contentsOf: [
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fnver=0&fourk=0&try_look=1", desktopUA),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=16&fnver=0&fourk=0", desktopUA),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=16&fnver=0&try_look=1", ua)
+        ])
         for (epURL, epUA) in dashEndpoints {
             if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
                 let dash = extractDASH(pd)
