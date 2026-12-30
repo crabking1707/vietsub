@@ -32,6 +32,67 @@ struct DouyinTopicChip: Identifiable {
     let zhQuery: String
 }
 
+struct SavedVideoType: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var label: String
+    var zhQuery: String
+    var platformRaw: String = "all" // "all" | "douyin" | "bilibili"
+    var createdAt: Date = Date()
+}
+
+final class SavedVideoTypeStore: ObservableObject {
+    static let shared = SavedVideoTypeStore()
+    private let key = "cua_saved_video_types_v1"
+
+    @Published var items: [SavedVideoType] = []
+
+    private init() {
+        load()
+    }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([SavedVideoType].self, from: data) else {
+            items = []
+            return
+        }
+        items = decoded
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    func add(label: String, zhQuery: String, platformRaw: String = "all") {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanQuery = zhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuery.isEmpty else { return }
+        let finalLabel = cleanLabel.isEmpty ? String(cleanQuery.prefix(28)) : cleanLabel
+        if let idx = items.firstIndex(where: { $0.zhQuery.lowercased() == cleanQuery.lowercased() && $0.platformRaw == platformRaw }) {
+            items[idx].label = finalLabel
+            items[idx].createdAt = Date()
+            let updated = items.remove(at: idx)
+            items.insert(updated, at: 0)
+        } else {
+            items.insert(SavedVideoType(label: finalLabel, zhQuery: cleanQuery, platformRaw: platformRaw), at: 0)
+        }
+        persist()
+    }
+
+    func remove(id: UUID) {
+        items.removeAll { $0.id == id }
+        persist()
+    }
+
+    func contains(query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return false }
+        return items.contains { $0.zhQuery.lowercased() == q || $0.label.lowercased() == q }
+    }
+}
+
 enum DouyinSearchStyle: String, CaseIterable, Identifiable {
     case chibiShadiao = "Kiểu Hàn Beta (2D)"
     case manhua2D = "Truyện 2D (Manhua)"
@@ -1259,6 +1320,12 @@ struct DouyinBrowserView: View {
     @State private var inlineBiliHistory: [(bvid: String, title: String)] = []
     @State private var inlineBiliLoadID: UUID = UUID()
     @State private var inlineBiliLoadTask: Task<Void, Never>? = nil
+    @StateObject private var savedTypesStore = SavedVideoTypeStore.shared
+    @State private var showSaveTypeSheet: Bool = false
+    @State private var showSavedTypesManager: Bool = false
+    @State private var saveTypeLabelDraft: String = ""
+    @State private var saveTypeQueryDraft: String = ""
+    @State private var saveTypePlatformDraft: String = "all"
 
     private let topics: [DouyinTopicChip] = [
         DouyinTopicChip(label: "Hàn Bối Tháp / Chibi", zhQuery: "沙雕动画 合集"),
@@ -1361,6 +1428,19 @@ struct DouyinBrowserView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                         Button {
+                            openSaveVideoTypeSheetFromCurrentContext()
+                        } label: {
+                            let activeQ = currentSavableQuery()
+                            let isSaved = savedTypesStore.contains(query: activeQ)
+                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(isSaved ? .yellow : .primary)
+                                .padding(8)
+                                .background(Color(UIColor.tertiarySystemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        Button {
                             performSearch()
                         } label: {
                             if isTranslatingSearch {
@@ -1408,9 +1488,51 @@ struct DouyinBrowserView: View {
                         }
                     }
 
-                    // Preset Chinese Anime / Storytelling Topic Chips
+                    // Preset Chinese Anime / Storytelling Topic Chips + Saved Video Types
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
+                            Button {
+                                showSavedTypesManager = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.caption2)
+                                    Text(savedTypesStore.items.isEmpty ? "Đã lưu" : "Đã lưu (\(savedTypesStore.items.count))")
+                                        .font(.caption.weight(.bold))
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Color.yellow.opacity(0.22))
+                                .foregroundColor(.yellow)
+                                .clipShape(Capsule())
+                            }
+
+                            ForEach(savedTypesStore.items) { saved in
+                                Button {
+                                    runSavedVideoType(saved)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 9))
+                                        Text(saved.label)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Color.orange.opacity(0.20))
+                                    .foregroundColor(.orange)
+                                    .clipShape(Capsule())
+                                }
+                                .contextMenu {
+                                    Button(role: .destructive) {
+                                        savedTypesStore.remove(id: saved.id)
+                                    } label: {
+                                        Label("Xóa dạng đã lưu", systemImage: "trash")
+                                    }
+                                }
+                            }
+
                             ForEach(topics) { chip in
                                 Button {
                                     openPlatformSearch(zhQuery: chip.zhQuery)
@@ -1450,6 +1572,13 @@ struct DouyinBrowserView: View {
                                 }
                                 .font(.caption2.weight(.bold))
                                 .foregroundColor(.cyan)
+                            }
+                            Button {
+                                openSaveVideoTypeSheetFromVideoTitle(inlineBiliTitle)
+                            } label: {
+                                Image(systemName: "bookmark.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundColor(.yellow)
                             }
                             Button {
                                 closeInlineBiliPlayer(navigateBackIfVideo: true)
@@ -1619,6 +1748,12 @@ struct DouyinBrowserView: View {
             }
             .sheet(isPresented: $showPasteLinkAlert) {
                 pasteLinkSheetView
+            }
+            .sheet(isPresented: $showSaveTypeSheet) {
+                saveVideoTypeSheetView
+            }
+            .sheet(isPresented: $showSavedTypesManager) {
+                savedVideoTypesManagerSheet
             }
             .sheet(isPresented: $showNativePreviewPlayer, onDismiss: {
                 nativePreviewPlayer?.pause()
@@ -1822,6 +1957,198 @@ struct DouyinBrowserView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Hủy") { showPasteLinkAlert = false }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: - Saved Video Types / Genres (Quick Search Later!)
+    private func currentSavableQuery() -> String {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty { return q }
+        let last = lastBuiltZhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !last.isEmpty { return last }
+        if platform == .bilibili && !inlineBiliTitle.isEmpty {
+            return extractVideoGenreKeyword(from: inlineBiliTitle)
+        }
+        return ""
+    }
+
+    private func extractVideoGenreKeyword(from title: String) -> String {
+        var cleaned = title
+            .replacingOccurrences(of: #"【[^】]*】"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"#[^\s#]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.count > 24 {
+            cleaned = String(cleaned.prefix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned
+    }
+
+    private func openSaveVideoTypeSheetFromCurrentContext() {
+        let lastZh = lastBuiltZhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTitle = (platform == .bilibili && !inlineBiliTitle.isEmpty) ? extractVideoGenreKeyword(from: inlineBiliTitle) : ""
+        saveTypeQueryDraft = !typed.isEmpty ? typed : (!lastZh.isEmpty ? lastZh : fallbackTitle)
+        saveTypeLabelDraft = !typed.isEmpty ? String(typed.prefix(24)) : (!lastZh.isEmpty ? String(lastZh.prefix(24)) : fallbackTitle)
+        saveTypePlatformDraft = (platform == .douyin) ? "douyin" : "bilibili"
+        showSaveTypeSheet = true
+    }
+
+    private func openSaveVideoTypeSheetFromVideoTitle(_ title: String) {
+        let kw = extractVideoGenreKeyword(from: title)
+        let lastZh = lastBuiltZhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        saveTypeQueryDraft = !lastZh.isEmpty ? lastZh : kw
+        saveTypeLabelDraft = !kw.isEmpty ? kw : String(saveTypeQueryDraft.prefix(24))
+        saveTypePlatformDraft = (platform == .douyin) ? "douyin" : "bilibili"
+        showSaveTypeSheet = true
+    }
+
+    private func runSavedVideoType(_ saved: SavedVideoType) {
+        if saved.platformRaw == "douyin" {
+            platform = .douyin
+        } else if saved.platformRaw == "bilibili" {
+            platform = .bilibili
+        }
+        searchText = saved.zhQuery
+        let hasCJK = saved.zhQuery.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if hasCJK {
+            openPlatformSearch(zhQuery: saved.zhQuery)
+        } else {
+            performSearch()
+        }
+    }
+
+    private var saveVideoTypeSheetView: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Tên gợi nhớ (hiển thị trên nút)")) {
+                    TextField("VD: Quái đàm hài, Ngôn tình 2D...", text: $saveTypeLabelDraft)
+                }
+                Section(header: Text("Từ khóa tìm kiếm (tiếng Trung hoặc Việt)")) {
+                    TextField("VD: 沙雕动画 规则怪谈 合集", text: $saveTypeQueryDraft)
+                }
+                Section(header: Text("Tìm mặc định trên")) {
+                    Picker("Nền tảng", selection: $saveTypePlatformDraft) {
+                        Text("Tất cả").tag("all")
+                        Text("Douyin").tag("douyin")
+                        Text("Bili Trung").tag("bilibili")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section {
+                    Button {
+                        savedTypesStore.add(
+                            label: saveTypeLabelDraft,
+                            zhQuery: saveTypeQueryDraft,
+                            platformRaw: saveTypePlatformDraft
+                        )
+                        showSaveTypeSheet = false
+                        downloadMessage = "⭐ Đã lưu dạng video: \(saveTypeLabelDraft.isEmpty ? saveTypeQueryDraft : saveTypeLabelDraft)"
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Lưu dạng video này", systemImage: "bookmark.fill")
+                                .font(.headline)
+                            Spacer()
+                        }
+                    }
+                    .disabled(saveTypeQueryDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle("Lưu dạng video")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { showSaveTypeSheet = false }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var savedVideoTypesManagerSheet: some View {
+        NavigationView {
+            Group {
+                if savedTypesStore.items.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "bookmark.slash")
+                            .font(.largeTitle)
+                            .foregroundColor(.secondary)
+                        Text("Chưa lưu dạng video nào.")
+                            .font(.headline)
+                        Text("Gõ từ khóa hoặc mở video bạn thích, rồi bấm biểu tượng dấu trang (🔖) để lưu lại tìm nhanh về sau.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                        Button {
+                            showSavedTypesManager = false
+                            openSaveVideoTypeSheetFromCurrentContext()
+                        } label: {
+                            Label("Thêm dạng video mới", systemImage: "plus.circle.fill")
+                                .font(.headline)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(Color.yellow)
+                                .foregroundColor(.black)
+                                .clipShape(Capsule())
+                        }
+                        .padding(.top, 6)
+                    }
+                } else {
+                    List {
+                        ForEach(savedTypesStore.items) { saved in
+                            Button {
+                                showSavedTypesManager = false
+                                runSavedVideoType(saved)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "star.fill")
+                                        .foregroundColor(.orange)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(saved.label)
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundColor(.primary)
+                                        Text(saved.zhQuery)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(saved.platformRaw == "douyin" ? "Douyin" : (saved.platformRaw == "bilibili" ? "Bili" : "Tất cả"))
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color(UIColor.tertiarySystemBackground))
+                                        .foregroundColor(saved.platformRaw == "douyin" ? .cyan : (saved.platformRaw == "bilibili" ? .pink : .yellow))
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            let ids = offsets.map { savedTypesStore.items[$0].id }
+                            for id in ids { savedTypesStore.remove(id: id) }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Dạng video đã lưu (\(savedTypesStore.items.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        showSavedTypesManager = false
+                        openSaveVideoTypeSheetFromCurrentContext()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { showSavedTypesManager = false }
                 }
             }
         }
