@@ -175,12 +175,13 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
     }
 
     func fetchCookieHeader(for urlString: String) async -> String {
-        guard let wv = webView, let targetHost = URL(string: urlString)?.host?.lowercased() else { return "" }
+        guard let targetHost = URL(string: urlString)?.host?.lowercased() else { return "" }
         let isBili = targetHost.contains("bilibili") || targetHost.contains("bilivideo")
         let isDouyin = targetHost.contains("douyin") || targetHost.contains("iesdouyin")
         return await withCheckedContinuation { cont in
             DispatchQueue.main.async {
-                wv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                let store = self.webView?.configuration.websiteDataStore.httpCookieStore ?? WKWebsiteDataStore.default().httpCookieStore
+                store.getAllCookies { cookies in
                     var byName: [String: HTTPCookie] = [:]
                     for c in cookies {
                         let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -969,6 +970,7 @@ private final class BiliLocalDASHProxy {
     private var listener: NWListener?
     private var port: UInt16 = 0
     private var routes: [String: StreamSpec] = [:]
+    private var staticRoutes: [String: (data: Data, contentType: String)] = [:]
     private let queue = DispatchQueue(label: "com.cuavietsub.bili.dashproxy", qos: .userInitiated)
 
     private init() {}
@@ -1034,6 +1036,35 @@ private final class BiliLocalDASHProxy {
         return URL(string: "http://127.0.0.1:\(p)\(path)")
     }
 
+    func registerHLSBundle(
+        videoURL: URL,
+        audioURL: URL,
+        videoPlaylist: String,
+        audioPlaylist: String,
+        masterPlaylist: String,
+        headers: [String: String]
+    ) -> URL? {
+        let p = ensureStarted()
+        guard p > 0 else { return nil }
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let base = "/bili/\(token)"
+        let mPath = "\(base)/master.m3u8"
+        let vpPath = "\(base)/video.m3u8"
+        let apPath = "\(base)/audio.m3u8"
+        let vPath = "\(base)/video.m4s"
+        let aPath = "\(base)/audio.m4s"
+        lock.lock()
+        if routes.count > 40 { routes.removeAll() }
+        if staticRoutes.count > 60 { staticRoutes.removeAll() }
+        routes[vPath] = StreamSpec(upstreamURL: videoURL, contentType: "video/mp4", headers: headers)
+        routes[aPath] = StreamSpec(upstreamURL: audioURL, contentType: "audio/mp4", headers: headers)
+        staticRoutes[mPath] = (Data(masterPlaylist.utf8), "application/vnd.apple.mpegurl")
+        staticRoutes[vpPath] = (Data(videoPlaylist.utf8), "application/vnd.apple.mpegurl")
+        staticRoutes[apPath] = (Data(audioPlaylist.utf8), "application/vnd.apple.mpegurl")
+        lock.unlock()
+        return URL(string: "http://127.0.0.1:\(p)\(mPath)")
+    }
+
     func registerPair(videoURL: URL, audioURL: URL, headers: [String: String]) -> (video: URL, audio: URL)? {
         let p = ensureStarted()
         guard p > 0 else { return nil }
@@ -1094,8 +1125,17 @@ private final class BiliLocalDASHProxy {
         }
 
         lock.lock()
+        let staticEntry = staticRoutes[pathOnly]
         let spec = routes[pathOnly]
         lock.unlock()
+
+        if let st = staticEntry {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(st.contentType)\r\nContent-Length: \(st.data.count)\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            var payload = Data(head.utf8)
+            if method != "HEAD" { payload.append(st.data) }
+            conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
 
         guard let spec = spec else {
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1768,6 +1808,17 @@ struct DouyinBrowserView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(Color.black.opacity(0.92))
+
+                        if !inlineBiliError.isEmpty && inlineBiliPlayer != nil {
+                            Text(inlineBiliError)
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.orange.opacity(0.14))
+                        }
 
                         ZStack {
                             Color.black
@@ -2789,6 +2840,169 @@ struct DouyinBrowserView: View {
         return nil
     }
 
+    private struct SIDXSegment {
+        let offset: UInt64
+        let size: UInt64
+        let durationSec: Double
+    }
+
+    private static func parseByteRange(_ s: String) -> (start: UInt64, end: UInt64)? {
+        let parts = s.split(separator: "-")
+        guard parts.count == 2,
+              let a = UInt64(parts[0].trimmingCharacters(in: .whitespaces)),
+              let b = UInt64(parts[1].trimmingCharacters(in: .whitespaces)),
+              b >= a else { return nil }
+        return (a, b)
+    }
+
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        guard offset + 4 <= data.count else { return 0 }
+        return (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func readUInt64BE(_ data: Data, at offset: Int) -> UInt64 {
+        let hi = UInt64(readUInt32BE(data, at: offset))
+        let lo = UInt64(readUInt32BE(data, at: offset + 4))
+        return (hi << 32) | lo
+    }
+
+    private static func parseSIDXBox(data: Data, sidxEndByte: UInt64) -> [SIDXSegment] {
+        // Locate "sidx" 4CC inside data
+        let sig = Data([0x73, 0x69, 0x64, 0x78])
+        guard let sigRange = data.range(of: sig), sigRange.lowerBound >= 4 else { return [] }
+        let boxStart = sigRange.lowerBound - 4
+        let versionOffset = boxStart + 8
+        guard versionOffset + 12 <= data.count else { return [] }
+        let version = data[versionOffset]
+        let timescale = Double(readUInt32BE(data, at: versionOffset + 8))
+        guard timescale > 0 else { return [] }
+        var pos = versionOffset + 12
+        let firstOffset: UInt64
+        if version == 0 {
+            guard pos + 8 <= data.count else { return [] }
+            firstOffset = UInt64(readUInt32BE(data, at: pos + 4))
+            pos += 8
+        } else {
+            guard pos + 16 <= data.count else { return [] }
+            firstOffset = readUInt64BE(data, at: pos + 8)
+            pos += 16
+        }
+        guard pos + 4 <= data.count else { return [] }
+        let refCount = Int((UInt16(data[pos + 2]) << 8) | UInt16(data[pos + 3]))
+        pos += 4
+        guard refCount > 0 && refCount < 20000 else { return [] }
+
+        var segs: [SIDXSegment] = []
+        segs.reserveCapacity(refCount)
+        var byteCursor = sidxEndByte + 1 + firstOffset
+        for _ in 0..<refCount {
+            guard pos + 12 <= data.count else { break }
+            let w0 = readUInt32BE(data, at: pos)
+            let subDur = readUInt32BE(data, at: pos + 4)
+            let refSize = UInt64(w0 & 0x7FFFFFFF)
+            let durSec = Double(subDur) / timescale
+            if refSize > 0 && durSec > 0.01 {
+                segs.append(SIDXSegment(offset: byteCursor, size: refSize, durationSec: durSec))
+            }
+            byteCursor += refSize
+            pos += 12
+        }
+        return segs
+    }
+
+    private static func buildMediaM3U8(mediaFilename: String, initRange: (start: UInt64, end: UInt64), segments: [SIDXSegment]) -> String {
+        let maxDur = max(1, Int(ceil(segments.map(\.durationSec).max() ?? 6.0)))
+        let initLen = initRange.end - initRange.start + 1
+        var lines: [String] = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-TARGETDURATION:\(maxDur)",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            "#EXT-X-MAP:URI=\"\(mediaFilename)\",BYTERANGE=\"\(initLen)@\(initRange.start)\""
+        ]
+        for seg in segments {
+            lines.append(String(format: "#EXTINF:%.3f,", seg.durationSec))
+            lines.append("#EXT-X-BYTERANGE:\(seg.size)@\(seg.offset)")
+            lines.append(mediaFilename)
+        }
+        lines.append("#EXT-X-ENDLIST")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func buildNativeHLSFromDASH(
+        videoMeta: BiliDASHTrackMeta,
+        audioMeta: BiliDASHTrackMeta,
+        headers: [String: String]
+    ) async -> (url: URL, durationSec: Double)? {
+        guard let vInit = Self.parseByteRange(videoMeta.initRange),
+              let vIdx = Self.parseByteRange(videoMeta.indexRange),
+              let aInit = Self.parseByteRange(audioMeta.initRange),
+              let aIdx = Self.parseByteRange(audioMeta.indexRange) else { return nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let sess = URLSession(configuration: cfg)
+        defer { sess.finishTasksAndInvalidate() }
+
+        func fetchRange(urls: [String], range: (start: UInt64, end: UInt64)) async -> (URL, Data)? {
+            for uStr in urls.prefix(3) {
+                guard let u = URL(string: uStr) else { continue }
+                var req = URLRequest(url: u, timeoutInterval: 12)
+                req.httpShouldHandleCookies = false
+                req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                req.setValue("bytes=\(range.start)-\(range.end)", forHTTPHeaderField: "Range")
+                if let (data, resp) = try? await sess.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   data.count >= 24 {
+                    return (u, data)
+                }
+            }
+            return nil
+        }
+
+        async let vResTask = fetchRange(urls: videoMeta.urls, range: vIdx)
+        async let aResTask = fetchRange(urls: audioMeta.urls, range: aIdx)
+        guard let (vURL, vSidxData) = await vResTask,
+              let (aURL, aSidxData) = await aResTask else { return nil }
+
+        let vSegs = Self.parseSIDXBox(data: vSidxData, sidxEndByte: vIdx.end)
+        let aSegs = Self.parseSIDXBox(data: aSidxData, sidxEndByte: aIdx.end)
+        guard !vSegs.isEmpty, !aSegs.isEmpty else { return nil }
+
+        let totalDur = vSegs.reduce(0.0) { $0 + $1.durationSec }
+        let vM3U8 = Self.buildMediaM3U8(mediaFilename: "video.m4s", initRange: vInit, segments: vSegs)
+        let aM3U8 = Self.buildMediaM3U8(mediaFilename: "audio.m4s", initRange: aInit, segments: aSegs)
+        let bw = max(500_000, videoMeta.bandwidth + audioMeta.bandwidth)
+        let resAttr = (videoMeta.width > 0 && videoMeta.height > 0) ? ",RESOLUTION=\(videoMeta.width)x\(videoMeta.height)" : ""
+        let masterM3U8 = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"",
+            "#EXT-X-STREAM-INF:BANDWIDTH=\(bw)\(resAttr),AUDIO=\"aud\"",
+            "video.m3u8",
+            ""
+        ].joined(separator: "\n")
+
+        guard let masterURL = BiliLocalDASHProxy.shared.registerHLSBundle(
+            videoURL: vURL,
+            audioURL: aURL,
+            videoPlaylist: vM3U8,
+            audioPlaylist: aM3U8,
+            masterPlaylist: masterM3U8,
+            headers: headers
+        ) else { return nil }
+
+        return (masterURL, totalDur)
+    }
+
     private func buildDASHComposition(videoURLs: [String], audioURLs: [String], headers: [String: String]) async -> AVMutableComposition? {
         let vCandidates = videoURLs.prefix(3).compactMap { URL(string: $0) }
         let aCandidates = audioURLs.prefix(3).compactMap { URL(string: $0) }
@@ -2967,8 +3181,17 @@ struct DouyinBrowserView: View {
                 var detectedURLForUI = ""
 
                 var actualLoadedDuration: Double = stream.resolvedDurationSec
-                // Ưu tiên 1: DASH đầy đủ 100% thời lượng (phát qua proxy cục bộ 127.0.0.1!)
-                if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
+                // Ưu tiên 0 (Chuẩn Apple Native HLS v7 fMP4 từ sidx): phát đủ 100% thời lượng 20p–10 tiếng không qua AVMutableComposition!
+                if let vm = stream.dashVideoMeta, let am = stream.dashAudioMeta {
+                    if let hls = await buildNativeHLSFromDASH(videoMeta: vm, audioMeta: am, headers: headers) {
+                        let hlsAsset = AVURLAsset(url: hls.url)
+                        readyItem = AVPlayerItem(asset: hlsAsset)
+                        detectedURLForUI = stream.dashVideoURLs.first ?? ""
+                        if hls.durationSec > 1 { actualLoadedDuration = hls.durationSec }
+                    }
+                }
+                // Ưu tiên 1: DASH đầy đủ 100% thời lượng (fallback AVMutableComposition qua proxy cục bộ)
+                if readyItem == nil && !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
                     if let comp = await buildDASHComposition(videoURLs: stream.dashVideoURLs, audioURLs: stream.dashAudioURLs, headers: headers) {
                         readyItem = AVPlayerItem(asset: comp)
                         detectedURLForUI = stream.dashVideoURLs.first ?? ""
@@ -3026,7 +3249,8 @@ struct DouyinBrowserView: View {
                     if reallyTruncated {
                         let gotStr = Self.formatDurationShort(Int(actualLoadedDuration.rounded()))
                         let expStr = Self.formatDurationShort(stream.expectedDurationSec)
-                        self.inlineBiliError = "⚠️ Bị cắt \(gotStr)/\(expStr) (\(stream.sourceLabel)). Bấm Thử lại hoặc đăng nhập Bilibili để mở đủ 100%."
+                        let hasLogin = cookieHeader.contains("SESSDATA=") ? "Có" : "Chưa"
+                        self.inlineBiliError = "⚠️ Bị cắt \(gotStr)/\(expStr) • Nguồn: \(stream.sourceLabel) • Cookie Login: \(hasLogin)"
                     } else {
                         self.inlineBiliError = ""
                     }
@@ -3511,6 +3735,16 @@ struct DouyinBrowserView: View {
         let lengthSec: Double
     }
 
+    private struct BiliDASHTrackMeta {
+        let urls: [String]
+        let initRange: String
+        let indexRange: String
+        let bandwidth: Int
+        let width: Int
+        let height: Int
+        let codecs: String
+    }
+
     private struct BiliStreamResult {
         let title: String
         let expectedDurationSec: Int
@@ -3519,6 +3753,8 @@ struct DouyinBrowserView: View {
         let durlSegments: [BiliDurlSegment]
         let dashVideoURLs: [String]
         let dashAudioURLs: [String]
+        let dashVideoMeta: BiliDASHTrackMeta?
+        let dashAudioMeta: BiliDASHTrackMeta?
         let fallbackMP4URLs: [String]
         let isPreviewTruncated: Bool
         let sourceLabel: String
@@ -3689,11 +3925,11 @@ struct DouyinBrowserView: View {
             return (segs, effectiveDur)
         }
 
-        func extractDASH(_ pd: [String: Any]) -> (videoURLs: [String], audioURLs: [String], durSec: Double) {
+        func extractDASH(_ pd: [String: Any]) -> (videoURLs: [String], audioURLs: [String], videoMeta: BiliDASHTrackMeta?, audioMeta: BiliDASHTrackMeta?, durSec: Double) {
             guard let dash = pd["dash"] as? [String: Any],
                   let videos = dash["video"] as? [[String: Any]],
                   let audios = dash["audio"] as? [[String: Any]],
-                  !videos.isEmpty, !audios.isEmpty else { return ([], [], 0) }
+                  !videos.isEmpty, !audios.isEmpty else { return ([], [], nil, nil, 0) }
 
             let avcVideos = videos.filter { ($0["codecid"] as? Int) == 7 }
             let pool = avcVideos.isEmpty ? videos : avcVideos
@@ -3724,9 +3960,22 @@ struct DouyinBrowserView: View {
                 }
                 return out
             }
+            func metaFrom(_ dict: [String: Any]?) -> BiliDASHTrackMeta? {
+                guard let dict = dict else { return nil }
+                let urls = urlsFrom(dict)
+                guard !urls.isEmpty else { return nil }
+                let sb = (dict["SegmentBase"] as? [String: Any]) ?? (dict["segment_base"] as? [String: Any]) ?? [:]
+                let initR = (sb["Initialization"] as? String) ?? (sb["initialization"] as? String) ?? ""
+                let idxR = (sb["indexRange"] as? String) ?? (sb["index_range"] as? String) ?? ""
+                let bw = (dict["bandwidth"] as? Int) ?? 1_500_000
+                let w = (dict["width"] as? Int) ?? 0
+                let h = (dict["height"] as? Int) ?? 0
+                let codecs = (dict["codecs"] as? String) ?? ""
+                return BiliDASHTrackMeta(urls: urls, initRange: initR, indexRange: idxR, bandwidth: bw, width: w, height: h, codecs: codecs)
+            }
             let dashDur = (dash["duration"] as? Double) ?? Double((dash["duration"] as? Int) ?? 0)
             let tlDur = ((pd["timelength"] as? Double) ?? Double((pd["timelength"] as? Int) ?? 0)) / 1000.0
-            return (urlsFrom(chosenVideo), urlsFrom(chosenAudio), max(dashDur, tlDur))
+            return (urlsFrom(chosenVideo), urlsFrom(chosenAudio), metaFrom(chosenVideo), metaFrom(chosenAudio), max(dashDur, tlDur))
         }
 
         // Lưu kết quả tốt nhất (thời lượng dài nhất!) qua TẤT CẢ các nguồn — tuyệt đối không dừng ở bản cắt 8:30/9:30/10:00!
@@ -3765,6 +4014,8 @@ struct DouyinBrowserView: View {
                     durlSegments: durlInfo.segments,
                     dashVideoURLs: [],
                     dashAudioURLs: [],
+                    dashVideoMeta: nil,
+                    dashAudioMeta: nil,
                     fallbackMP4URLs: durlInfo.segments[0].urls,
                     isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
                     sourceLabel: durlInfo.segments.count > 1 ? "WBI-PC-MP4(\(durlInfo.segments.count))" : "WBI-PC-MP4"
@@ -3788,9 +4039,11 @@ struct DouyinBrowserView: View {
                 "high_quality": "1",
                 "platform": "pc",
                 "gaia_source": "main_web",
-                "web_location": "1315873",
-                "try_look": "1"
+                "web_location": "1315873"
             ]
+            if !enrichedCookie.contains("SESSDATA=") {
+                wbiParams["try_look"] = "1"
+            }
             if !resolvedBvid.isEmpty { wbiParams["bvid"] = resolvedBvid }
             else if let a = aid { wbiParams["avid"] = a }
             if let signedQ = await BiliWBISigner.shared.signedQuery(params: wbiParams, cookieHeader: enrichedCookie) {
@@ -3815,6 +4068,8 @@ struct DouyinBrowserView: View {
                         durlSegments: [],
                         dashVideoURLs: dash.videoURLs,
                         dashAudioURLs: dash.audioURLs,
+                        dashVideoMeta: dash.videoMeta,
+                        dashAudioMeta: dash.audioMeta,
                         fallbackMP4URLs: [],
                         isPreviewTruncated: (minFullSec > 0 && dash.durSec > 1 && dash.durSec < minFullSec),
                         sourceLabel: label
@@ -3839,6 +4094,8 @@ struct DouyinBrowserView: View {
                     durlSegments: [],
                     dashVideoURLs: dash.videoURLs,
                     dashAudioURLs: dash.audioURLs,
+                    dashVideoMeta: dash.videoMeta,
+                    dashAudioMeta: dash.audioMeta,
                     fallbackMP4URLs: [],
                     isPreviewTruncated: (minFullSec > 0 && dash.durSec > 1 && dash.durSec < minFullSec),
                     sourceLabel: "HTML-DASH"
@@ -3858,6 +4115,8 @@ struct DouyinBrowserView: View {
                     durlSegments: durlInfo.segments,
                     dashVideoURLs: [],
                     dashAudioURLs: [],
+                    dashVideoMeta: nil,
+                    dashAudioMeta: nil,
                     fallbackMP4URLs: durlInfo.segments[0].urls,
                     isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
                     sourceLabel: durlInfo.segments.count > 1 ? "HTML-Multi(\(durlInfo.segments.count))" : "HTML-MP4"
@@ -3888,6 +4147,8 @@ struct DouyinBrowserView: View {
                         durlSegments: durlInfo.segments,
                         dashVideoURLs: [],
                         dashAudioURLs: [],
+                        dashVideoMeta: nil,
+                        dashAudioMeta: nil,
                         fallbackMP4URLs: durlInfo.segments[0].urls,
                         isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
                         sourceLabel: durlInfo.segments.count > 1 ? "\(label)(\(durlInfo.segments.count))" : label
