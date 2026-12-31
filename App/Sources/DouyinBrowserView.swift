@@ -153,8 +153,243 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
     @Published var detectedTitle: String = ""
     @Published var canGoBack: Bool = false
     @Published var isLoading: Bool = false
+    @Published var desktopMode: Bool = false
+    @Published var isPageTranslated: Bool = false
+    @Published var isTranslatingPage: Bool = false
+
+    private var translationCache: [String: String] = [:]
+    private var translateLoopTask: Task<Void, Never>? = nil
+
+    func togglePageTranslateVN() {
+        if isPageTranslated {
+            disablePageTranslateVN()
+        } else {
+            enablePageTranslateVN()
+        }
+    }
+
+    func disablePageTranslateVN() {
+        translateLoopTask?.cancel()
+        translateLoopTask = nil
+        isPageTranslated = false
+        isTranslatingPage = false
+        let restoreJS = """
+        (function(){
+            try {
+                if (!window.__cuaOrigMap) return;
+                var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+                var n;
+                while ((n = walker.nextNode())) {
+                    if (window.__cuaOrigMap.has(n)) {
+                        n.nodeValue = window.__cuaOrigMap.get(n);
+                        window.__cuaOrigMap.delete(n);
+                    }
+                }
+            } catch (e) {}
+        })();
+        """
+        webView?.evaluateJavaScript(restoreJS, completionHandler: nil)
+    }
+
+    func enablePageTranslateVN() {
+        isPageTranslated = true
+        translateLoopTask?.cancel()
+        translateLoopTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            await self.translateCurrentPagePass(showSpinner: true)
+            while !Task.isCancelled && self.isPageTranslated {
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                if Task.isCancelled || !self.isPageTranslated { break }
+                await self.translateCurrentPagePass(showSpinner: false)
+            }
+        }
+    }
+
+    @MainActor
+    private func translateCurrentPagePass(showSpinner: Bool) async {
+        guard let wv = webView else { return }
+        if showSpinner { isTranslatingPage = true }
+        defer { if showSpinner { isTranslatingPage = false } }
+
+        let collectJS = """
+        (function(){
+            try {
+                if (!window.__cuaOrigMap) window.__cuaOrigMap = new WeakMap();
+                var seen = {};
+                var list = [];
+                var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+                var n;
+                var reZh = /[\\u4e00-\\u9fff]/;
+                while ((n = walker.nextNode())) {
+                    var p = n.parentElement;
+                    if (!p) continue;
+                    var tag = (p.tagName || '').toUpperCase();
+                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEXTAREA' || tag === 'INPUT') continue;
+                    var raw = n.nodeValue || '';
+                    var trimmed = raw.trim();
+                    if (trimmed.length < 1 || trimmed.length > 260) continue;
+                    if (!reZh.test(trimmed)) continue;
+                    if (!seen[trimmed]) {
+                        seen[trimmed] = true;
+                        list.push(trimmed);
+                        if (list.length >= 220) break;
+                    }
+                }
+                return JSON.stringify(list);
+            } catch (e) { return '[]'; }
+        })();
+        """
+
+        let collected: [String] = await withCheckedContinuation { cont in
+            wv.evaluateJavaScript(collectJS) { res, _ in
+                if let jsonStr = res as? String,
+                   let data = jsonStr.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [String] {
+                    cont.resume(returning: arr)
+                } else {
+                    cont.resume(returning: [])
+                }
+            }
+        }
+        guard !collected.isEmpty else { return }
+
+        let missing = collected.filter { translationCache[$0] == nil }
+        if !missing.isEmpty {
+            let translatedMap = await Self.batchTranslateZhToVi(missing)
+            for (k, v) in translatedMap {
+                translationCache[k] = v
+            }
+        }
+
+        var applyDict: [String: String] = [:]
+        for item in collected {
+            if let vi = translationCache[item], !vi.isEmpty, vi != item {
+                applyDict[item] = vi
+            }
+        }
+        guard !applyDict.isEmpty,
+              let dictData = try? JSONSerialization.data(withJSONObject: applyDict),
+              let dictJSON = String(data: dictData, encoding: .utf8) else { return }
+
+        let applyJS = """
+        (function(dict){
+            try {
+                if (!window.__cuaOrigMap) window.__cuaOrigMap = new WeakMap();
+                var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+                var n;
+                while ((n = walker.nextNode())) {
+                    var p = n.parentElement;
+                    if (!p) continue;
+                    var tag = (p.tagName || '').toUpperCase();
+                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEXTAREA' || tag === 'INPUT') continue;
+                    var raw = n.nodeValue || '';
+                    var trimmed = raw.trim();
+                    if (dict[trimmed]) {
+                        if (!window.__cuaOrigMap.has(n)) {
+                            window.__cuaOrigMap.set(n, raw);
+                        }
+                        var lead = raw.slice(0, raw.indexOf(trimmed));
+                        var trail = raw.slice(raw.indexOf(trimmed) + trimmed.length);
+                        n.nodeValue = lead + dict[trimmed] + trail;
+                    }
+                }
+            } catch (e) {}
+        })(\(dictJSON));
+        """
+        wv.evaluateJavaScript(applyJS, completionHandler: nil)
+    }
+
+    nonisolated private static func batchTranslateZhToVi(_ strings: [String]) async -> [String: String] {
+        var batches: [[String]] = []
+        var cur: [String] = []
+        var curLen = 0
+        for s in strings {
+            let clean = s.replacingOccurrences(of: "\n", with: " ")
+            if !cur.isEmpty && (curLen + clean.count > 850 || cur.count >= 24) {
+                batches.append(cur)
+                cur = []
+                curLen = 0
+            }
+            cur.append(s)
+            curLen += clean.count + 2
+        }
+        if !cur.isEmpty { batches.append(cur) }
+
+        return await withTaskGroup(of: [String: String].self) { group in
+            for batch in batches {
+                group.addTask {
+                    let joined = batch.map { $0.replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\n")
+                    guard let q = joined.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                          let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t&q=\(q)") else {
+                        return [:]
+                    }
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 10
+                    req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                          (resp as? HTTPURLResponse)?.statusCode == 200,
+                          let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                          let segs = arr.first as? [Any] else {
+                        return [:]
+                    }
+                    var fullVi = ""
+                    for seg in segs {
+                        if let pair = seg as? [Any], let part = pair.first as? String {
+                            fullVi += part
+                        }
+                    }
+                    let lines = fullVi.components(separatedBy: "\n")
+                    var out: [String: String] = [:]
+                    for i in 0..<min(lines.count, batch.count) {
+                        let vi = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !vi.isEmpty { out[batch[i]] = vi }
+                    }
+                    return out
+                }
+            }
+            var merged: [String: String] = [:]
+            for await partial in group {
+                for (k, v) in partial { merged[k] = v }
+            }
+            return merged
+        }
+    }
 
     weak var webView: WKWebView?
+
+    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+    static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+    func rewriteToDesktopDouyinURL(_ urlStr: String) -> String {
+        var s = urlStr
+        if let range = s.range(of: #"(?:m\.douyin\.com|www\.iesdouyin\.com|iesdouyin\.com)/share/user/([^/?#&]+)"#, options: .regularExpression) {
+            let matched = String(s[range])
+            if let uidPart = matched.components(separatedBy: "/share/user/").last, !uidPart.isEmpty {
+                return "https://www.douyin.com/user/\(uidPart)"
+            }
+        }
+        s = s.replacingOccurrences(of: "://m.douyin.com/", with: "://www.douyin.com/")
+        s = s.replacingOccurrences(of: "://www.iesdouyin.com/", with: "://www.douyin.com/")
+        s = s.replacingOccurrences(of: "://iesdouyin.com/", with: "://www.douyin.com/")
+        return s
+    }
+
+    func setDesktopMode(_ enabled: Bool, reloadNow: Bool = true) {
+        let changed = (desktopMode != enabled)
+        desktopMode = enabled
+        guard let wv = webView else { return }
+        wv.customUserAgent = enabled ? Self.desktopUA : Self.mobileUA
+        wv.configuration.defaultWebpagePreferences.preferredContentMode = enabled ? .desktop : .mobile
+        if reloadNow || changed {
+            let cur = wv.url?.absoluteString ?? currentPageURL
+            let target = enabled ? rewriteToDesktopDouyinURL(cur) : cur
+            if let u = URL(string: target) {
+                wv.load(URLRequest(url: u))
+            } else {
+                wv.reload()
+            }
+        }
+    }
 
     init(initialURL: String = "https://www.douyin.com/search/%E6%B2%99%E9%9B%95%E5%8A%A8%E7%94%BB?type=video") {
         self.currentPageURL = initialURL
@@ -354,31 +589,43 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
+        preferences.preferredContentMode = desktopMode ? .desktop : .mobile
         guard let url = navigationAction.request.url else {
-            decisionHandler(.allow)
+            decisionHandler(.allow, preferences)
             return
         }
         // 1. Block all custom schemes (bilibili://, snssdk1128://, itms-apps://) & App Store / Bilibili download redirects
         if isBlockedAppRedirectURL(url) {
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             return
+        }
+        // 1b. In PC Full mode, auto-upgrade m.douyin.com / iesdouyin.com profile links to www.douyin.com (removes 12-video wall!)
+        if desktopMode {
+            let abs = url.absoluteString
+            let upgraded = rewriteToDesktopDouyinURL(abs)
+            if upgraded != abs, let u2 = URL(string: upgraded) {
+                webView.load(URLRequest(url: u2))
+                decisionHandler(.cancel, preferences)
+                return
+            }
         }
         // 2. Intercept user-tapped links & target=_blank so iOS Universal Links NEVER jump out to Bilibili/Douyin app
         if navigationAction.targetFrame == nil {
             webView.load(navigationAction.request)
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             return
         }
         if navigationAction.navigationType == .linkActivated,
            let host = url.host?.lowercased(),
            (host.contains("bilibili.com") || host.contains("b23.tv") || host.contains("douyin.com")) {
             webView.load(URLRequest(url: url))
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             return
         }
-        decisionHandler(.allow)
+        decisionHandler(.allow, preferences)
     }
 
     func webView(
@@ -425,6 +672,16 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
                     """
                     webView.evaluateJavaScript(clickVideoTabJS, completionHandler: nil)
                 }
+            }
+            if self.desktopMode {
+                let vpJS = """
+                (function(){
+                  var m = document.querySelector('meta[name="viewport"]');
+                  if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head && document.head.appendChild(m); }
+                  if (m) { m.content = 'width=1100, initial-scale=0.36, minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes'; }
+                })();
+                """
+                webView.evaluateJavaScript(vpJS, completionHandler: nil)
             }
             self.scanActiveVideoNow()
         }
@@ -941,7 +1198,8 @@ struct DouyinWebViewRepresentable: UIViewRepresentable {
         wv.navigationDelegate = controller
         wv.uiDelegate = controller
         wv.allowsBackForwardNavigationGestures = true
-        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        wv.configuration.defaultWebpagePreferences.preferredContentMode = controller.desktopMode ? .desktop : .mobile
+        wv.customUserAgent = controller.desktopMode ? DouyinWebController.desktopUA : DouyinWebController.mobileUA
         controller.webView = wv
 
         if let initialURL = URL(string: controller.currentPageURL) {
@@ -1748,17 +2006,34 @@ struct DouyinBrowserView: View {
                                 showDouyinLoginSheet = true
                                 refreshDouyinLoginStatus()
                             } label: {
-                                HStack(spacing: 4) {
+                                HStack(spacing: 3) {
                                     Image(systemName: isDouyinLoggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle.badge.plus")
-                                        .font(.caption.weight(.bold))
-                                    Text(isDouyinLoggedIn ? "Đã ĐN" : "Đăng nhập")
+                                        .font(.caption2.weight(.bold))
+                                    Text(isDouyinLoggedIn ? "Đã ĐN" : "ĐN")
                                         .font(.caption2.weight(.bold))
                                         .lineLimit(1)
                                 }
-                                .padding(.horizontal, 9)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 8)
                                 .background(isDouyinLoggedIn ? Color.green.opacity(0.22) : Color.cyan.opacity(0.22))
                                 .foregroundColor(isDouyinLoggedIn ? .green : .cyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+
+                            Button {
+                                douyinWeb.setDesktopMode(!douyinWeb.desktopMode, reloadNow: true)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: douyinWeb.desktopMode ? "desktopcomputer" : "iphone")
+                                        .font(.caption2.weight(.bold))
+                                    Text(douyinWeb.desktopMode ? "PC Full" : "PC")
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 8)
+                                .background(douyinWeb.desktopMode ? Color.cyan.opacity(0.25) : Color.white.opacity(0.10))
+                                .foregroundColor(douyinWeb.desktopMode ? .cyan : .white.opacity(0.8))
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                         }
@@ -1845,9 +2120,33 @@ struct DouyinBrowserView: View {
                         }
                     }
 
-                    // Preset Chinese Anime / Storytelling Topic Chips + Saved Video Types
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                    // Preset Chinese Anime / Storytelling Topic Chips + Saved Video Types + Pinned Page Translate VN
+                    HStack(spacing: 8) {
+                        Button {
+                            web.togglePageTranslateVN()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if web.isTranslatingPage {
+                                    ProgressView()
+                                        .scaleEffect(0.65)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: web.isPageTranslated ? "checkmark.circle.fill" : "globe")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                Text(web.isTranslatingPage ? "Đang dịch..." : (web.isPageTranslated ? "Đã dịch" : "Dịch VN"))
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(web.isPageTranslated ? Color.green.opacity(0.26) : Color.blue.opacity(0.26))
+                            .foregroundColor(web.isPageTranslated ? .green : .cyan)
+                            .clipShape(Capsule())
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
                             Button {
                                 showSavedTypesManager = true
                             } label: {
@@ -1911,6 +2210,7 @@ struct DouyinBrowserView: View {
                                 }
                             }
                         }
+                    }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -2139,7 +2439,13 @@ struct DouyinBrowserView: View {
             .sheet(isPresented: $showDouyinLoginSheet, onDismiss: {
                 refreshDouyinLoginStatus()
                 if platform == .douyin {
-                    douyinWeb.webView?.reload()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        if isDouyinLoggedIn && !douyinWeb.desktopMode {
+                            douyinWeb.setDesktopMode(true, reloadNow: true)
+                        } else {
+                            douyinWeb.webView?.reload()
+                        }
+                    }
                 }
             }) {
                 douyinLoginSheetView
