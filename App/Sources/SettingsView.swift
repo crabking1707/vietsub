@@ -19,6 +19,9 @@ struct SettingsView: View {
     @State private var isCheckingCloudGPU: Bool = false
     @State private var cloudGPUStatus: String = ""
     @State private var cloudGPUOnline: Bool = false
+    @State private var isCheckingLaptop: Bool = false
+    @State private var laptopCheckStatus: String = ""
+    @State private var laptopOnline: Bool = false
     @State private var geminiKeyStatus: String = ""
     @State private var geminiKeyValid: Bool = false
     @State private var cfTokenDraft: String = ""
@@ -36,6 +39,7 @@ struct SettingsView: View {
         NavigationView {
             Form {
                 Group {
+                    laptopRenderSection
                     cloudTurboSection
                     aiTranslationStyleSection
                     cloudflareAISection
@@ -965,6 +969,110 @@ struct SettingsView: View {
                 .tint(.indigo)
             Toggle("Chống lặp từ & câu cực mạnh (ngữ cảnh 4 câu)", isOn: $settings.aiAntiRepeat)
                 .tint(.indigo)
+        }
+    }
+
+    private var laptopRenderSection: some View {
+        Section(
+            header: Text("💻 Render Bước 4 bằng Laptop (Wi-Fi LAN)"),
+            footer: Text("Khi bật, iPhone sẽ gửi video gốc + SRT Việt qua Wi-Fi nội bộ sang laptop (script CuaVietsub Laptop Server) để dùng CPU/GPU laptop xuất MP4 nhanh hơn nhiều. Nếu tắt hoặc mất kết nối, app tự động quay lại xuất trên iPhone.")
+        ) {
+            Toggle("Dùng CPU/GPU Laptop xuất video", isOn: $settings.useLaptopRenderServer)
+                .tint(.cyan)
+
+            if settings.useLaptopRenderServer {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Địa chỉ LAN của Laptop (hiện trên cửa sổ start_server.bat)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 6) {
+                        TextField("http://192.168.1.100:8765", text: $settings.laptopRenderServerURL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .keyboardType(.URL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                settings.laptopRenderServerURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        } label: {
+                            Text("Dán")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.cyan.opacity(0.2))
+                                .foregroundColor(.cyan)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        checkLaptopRenderServer()
+                    } label: {
+                        HStack {
+                            Image(systemName: isCheckingLaptop ? "hourglass" : "laptopcomputer")
+                                .foregroundColor(.cyan)
+                            Text(isCheckingLaptop ? "Đang kiểm tra Laptop..." : "Kiểm tra kết nối Laptop")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .disabled(isCheckingLaptop || settings.laptopRenderServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if !laptopCheckStatus.isEmpty {
+                        Text(laptopCheckStatus)
+                            .font(.caption)
+                            .foregroundColor(laptopOnline ? .green : .orange)
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkLaptopRenderServer() {
+        var raw = settings.laptopRenderServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while raw.hasSuffix("/") { raw.removeLast() }
+        if !raw.hasPrefix("http://") && !raw.hasPrefix("https://") {
+            raw = "http://" + raw
+            settings.laptopRenderServerURL = raw
+        }
+        guard let url = URL(string: raw + "/health") else {
+            laptopCheckStatus = "Địa chỉ không hợp lệ. Ví dụ: http://192.168.1.100:8765"
+            laptopOnline = false
+            return
+        }
+        isCheckingLaptop = true
+        laptopCheckStatus = ""
+        Task {
+            do {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 6
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    await MainActor.run {
+                        laptopCheckStatus = "Chưa kết nối được Laptop (kiểm tra start_server.bat & cùng Wi-Fi)."
+                        laptopOnline = false
+                        isCheckingLaptop = false
+                    }
+                    return
+                }
+                let host = (obj["hostname"] as? String) ?? "Laptop"
+                let cpus = (obj["cpu_count"] as? Int) ?? 0
+                let enc = (obj["encoder"] as? String) ?? "libx264"
+                await MainActor.run {
+                    laptopCheckStatus = "✅ Đã kết nối \(host) • \(cpus) luồng CPU • \(enc)"
+                    laptopOnline = true
+                    isCheckingLaptop = false
+                }
+            } catch {
+                await MainActor.run {
+                    laptopCheckStatus = "Không thể kết nối: \(error.localizedDescription)"
+                    laptopOnline = false
+                    isCheckingLaptop = false
+                }
+            }
         }
     }
 

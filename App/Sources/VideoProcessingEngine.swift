@@ -268,6 +268,15 @@ final class VideoProcessingEngine: ObservableObject {
             while s.hasSuffix("/") { s.removeLast() }
             return s
         }()
+        let useLaptopRender = settings.useLaptopRenderServer
+        let cleanLaptopURL: String = {
+            var s = settings.laptopRenderServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.hasSuffix("/") { s.removeLast() }
+            if !s.isEmpty && !s.hasPrefix("http://") && !s.hasPrefix("https://") {
+                s = "http://" + s
+            }
+            return s
+        }()
 
         currentTask = Task {
             // Clean any stale job_* temp folders from prior runs before allocating new space
@@ -305,9 +314,50 @@ final class VideoProcessingEngine: ObservableObject {
                 var completedViaFullCloud = false
 
                 // =========================================================================
+                // FAST PATH L: LAPTOP LAN RENDER SERVER (Bước 4 qua Wi-Fi -> CPU/GPU Laptop!)
+                // =========================================================================
+                if useLaptopRender && !cleanLaptopURL.isEmpty, hasImportedSRT, let srtSegs = importedSRTSegments, !srtSegs.isEmpty {
+                    do {
+                        stage = .rendering
+                        currentChunkInfo = "💻 Đang xuất Bước 4 bằng Laptop (LAN Wi-Fi)"
+                        statusDetail = "Đang gửi video & SRT Việt sang Laptop..."
+                        progress = 0.05
+                        try await Self.runLaptopRenderPipeline(
+                            serverURL: cleanLaptopURL,
+                            videoURL: videoURL,
+                            segments: srtSegs,
+                            outputURL: finalVideoURL,
+                            watermarkText: showWatermark ? watermarkText : "",
+                            watermarkXRatio: watermarkXRatio,
+                            watermarkYRatio: watermarkYRatio,
+                            bgmVolume: bgmVolume,
+                            blurTopRatio: blurTopRatio,
+                            blurHeightRatio: blurHeightRatio,
+                            targetVideoSpeed: targetVideoSpeed,
+                            useFullHD: useFullHD,
+                            voice: reviewNeuralVoice,
+                            speechRate: speechRate,
+                            workDir: jobTempDir
+                        ) { pFrac, pMsg in
+                            Task { @MainActor in
+                                self.stage = .rendering
+                                self.progress = max(self.progress, min(0.97, pFrac))
+                                self.statusDetail = pMsg
+                            }
+                        }
+                        allGlobalSegments = srtSegs
+                        completedViaFullCloud = true
+                    } catch {
+                        if Task.isCancelled { throw error }
+                        statusDetail = "⚠️ Laptop chưa phản hồi (\(error.localizedDescription)) — tự chuyển về dựng trên iPhone..."
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                    }
+                }
+
+                // =========================================================================
                 // FAST PATH A: FULL CLOUD GPU (Colab T4 NVENC 300-500fps -> 15-20x Faster!)
                 // =========================================================================
-                if !hasImportedSRT && !cleanCloudURL.isEmpty && cloudMode == .fullCloudGPU {
+                if !completedViaFullCloud && !hasImportedSRT && !cleanCloudURL.isEmpty && cloudMode == .fullCloudGPU {
                     do {
                         stage = .preparing
                         currentChunkInfo = "⚡ Full Cloud GPU T4 (Nhanh gấp 15–20×)"
@@ -5405,6 +5455,143 @@ final class VideoProcessingEngine: ObservableObject {
             return candidate
         }
         return nil
+    }
+
+    // MARK: - Laptop LAN Wi-Fi Render Server (Step 4 Offload)
+    private static func formatSRTTimestamp(_ seconds: Double) -> String {
+        let clamped = max(0, seconds)
+        let totalMs = Int((clamped * 1000.0).rounded())
+        let h = totalMs / 3_600_000
+        let m = (totalMs % 3_600_000) / 60_000
+        let s = (totalMs % 60_000) / 1000
+        let ms = totalMs % 1000
+        return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
+    }
+
+    private static func runLaptopRenderPipeline(
+        serverURL: String,
+        videoURL: URL,
+        segments: [SubtitleSegment],
+        outputURL: URL,
+        watermarkText: String,
+        watermarkXRatio: Double,
+        watermarkYRatio: Double,
+        bgmVolume: Float,
+        blurTopRatio: Double,
+        blurHeightRatio: Double,
+        targetVideoSpeed: Double,
+        useFullHD: Bool,
+        voice: String,
+        speechRate: Float,
+        workDir: URL,
+        onProgress: @escaping @Sendable (Double, String) -> Void
+    ) async throws {
+        guard let renderURL = URL(string: serverURL + "/render") else {
+            throw NSError(domain: "LaptopRender", code: 1, userInfo: [NSLocalizedDescriptionKey: "Địa chỉ Laptop không hợp lệ."])
+        }
+
+        // Write SRT file locally
+        var srtLines: [String] = []
+        for (idx, seg) in segments.enumerated() {
+            let txt = (seg.vietnameseText.isEmpty ? seg.sourceText : seg.vietnameseText).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !txt.isEmpty else { continue }
+            srtLines.append("\(idx + 1)\n\(formatSRTTimestamp(seg.start)) --> \(formatSRTTimestamp(seg.end))\n\(txt)\n")
+        }
+        let srtData = srtLines.joined(separator: "\n").data(using: .utf8) ?? Data()
+
+        let cfgDict: [String: Any] = [
+            "watermarkText": watermarkText,
+            "watermarkXRatio": watermarkXRatio,
+            "watermarkYRatio": watermarkYRatio,
+            "bgmVolume": Double(bgmVolume),
+            "blurTopRatio": blurTopRatio,
+            "blurHeightRatio": blurHeightRatio,
+            "targetVideoSpeed": targetVideoSpeed,
+            "useFullHD": useFullHD,
+            "voice": voice,
+            "speechRate": Double(speechRate)
+        ]
+        let cfgData = try JSONSerialization.data(withJSONObject: cfgDict)
+
+        // Build streaming multipart/form-data body on disk so large 720MB-2GB videos never spike iPhone RAM
+        let boundary = "CuaVietsubBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let bodyFileURL = workDir.appendingPathComponent("laptop_upload_\(UUID().uuidString.prefix(6)).multipart")
+        defer { try? FileManager.default.removeItem(at: bodyFileURL) }
+
+        FileManager.default.createFile(atPath: bodyFileURL.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: bodyFileURL)
+        func writeStr(_ s: String) {
+            if let d = s.data(using: .utf8) { fh.write(d) }
+        }
+        // config field
+        writeStr("--\(boundary)\r\nContent-Disposition: form-data; name=\"config\"\r\nContent-Type: application/json\r\n\r\n")
+        fh.write(cfgData)
+        writeStr("\r\n")
+        // srt file
+        writeStr("--\(boundary)\r\nContent-Disposition: form-data; name=\"srt\"; filename=\"vietsub.srt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+        fh.write(srtData)
+        writeStr("\r\n")
+        // video file (streamed in 4MB chunks)
+        writeStr("--\(boundary)\r\nContent-Disposition: form-data; name=\"video\"; filename=\"\(videoURL.lastPathComponent)\"\r\nContent-Type: video/mp4\r\n\r\n")
+        let reader = try FileHandle(forReadingFrom: videoURL)
+        defer { try? reader.close() }
+        while true {
+            let chunk = reader.readData(ofLength: 4 * 1024 * 1024)
+            if chunk.isEmpty { break }
+            fh.write(chunk)
+        }
+        writeStr("\r\n--\(boundary)--\r\n")
+        try fh.close()
+
+        var req = URLRequest(url: renderURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 600
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        onProgress(0.08, "💻 Đang tải video & SRT lên Laptop qua Wi-Fi...")
+        let (respData, resp) = try await URLSession.shared.upload(for: req, fromFile: bodyFileURL)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+              let jobID = json["job_id"] as? String, !jobID.isEmpty else {
+            let msg = String(data: respData, encoding: .utf8) ?? "Không nhận được job_id từ Laptop."
+            throw NSError(domain: "LaptopRender", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+
+        // Poll /status/<job_id>
+        guard let statusURL = URL(string: serverURL + "/status/" + jobID),
+              let downloadURL = URL(string: serverURL + "/download/" + jobID) else {
+            throw NSError(domain: "LaptopRender", code: 3, userInfo: [NSLocalizedDescriptionKey: "URL trạng thái Laptop không hợp lệ."])
+        }
+
+        while true {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            var sReq = URLRequest(url: statusURL)
+            sReq.timeoutInterval = 15
+            let (sData, _) = try await URLSession.shared.data(for: sReq)
+            guard let sObj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] else { continue }
+            let st = (sObj["status"] as? String) ?? "running"
+            let pVal = (sObj["progress"] as? Double) ?? 0.2
+            let msg = (sObj["message"] as? String) ?? "Laptop đang dựng video..."
+            onProgress(0.10 + max(0, min(1, pVal)) * 0.80, "💻 \(msg)")
+            if st == "done" {
+                break
+            } else if st == "error" {
+                let errTxt = (sObj["error"] as? String) ?? "Laptop báo lỗi khi xuất video."
+                throw NSError(domain: "LaptopRender", code: 4, userInfo: [NSLocalizedDescriptionKey: errTxt])
+            }
+        }
+
+        onProgress(0.92, "💻 Đang nhận file MP4 hoàn chỉnh từ Laptop về iPhone...")
+        var dReq = URLRequest(url: downloadURL)
+        dReq.timeoutInterval = 600
+        let (tmpFile, dResp) = try await URLSession.shared.download(for: dReq)
+        guard let dHTTP = dResp as? HTTPURLResponse, (200...299).contains(dHTTP.statusCode) else {
+            throw NSError(domain: "LaptopRender", code: 5, userInfo: [NSLocalizedDescriptionKey: "Không tải được file MP4 từ Laptop."])
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+        try FileManager.default.moveItem(at: tmpFile, to: outputURL)
+        onProgress(0.98, "✅ Laptop đã xuất xong MP4 hoàn chỉnh!")
     }
 
     // MARK: - Flatten Fragmented Long Video Chunk (Fixes "Invalid sample cursor" / "Con trỏ mẫu không hợp lệ")

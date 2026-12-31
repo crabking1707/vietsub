@@ -248,6 +248,9 @@ final class AppSettings: ObservableObject {
     @AppStorage("turboRenderMode_v3") var turboRenderMode: Bool = true
     @AppStorage("cloudTurboServerURL_v3") var cloudTurboServerURL: String = ""
     @AppStorage("cloudTurboMode_v3") var cloudTurboMode: String = CloudTurboMode.off.rawValue
+    // Laptop Render Server (LAN Wi-Fi Bước 4: dùng CPU/GPU laptop xuất MP4)
+    @AppStorage("useLaptopRenderServer_v1") var useLaptopRenderServer: Bool = false
+    @AppStorage("laptopRenderServerURL_v1") var laptopRenderServerURL: String = ""
     // AI Dich Tieng Viet Tu Nhien (tich hop tu engine CapCut AI Sliding-Context)
     @AppStorage("aiTranslateStyle_v3") var aiTranslateStyle: String = AITranslationStyle.storytelling.rawValue
     @AppStorage("aiTranslatePronouns_v3") var aiTranslatePronouns: String = ""
