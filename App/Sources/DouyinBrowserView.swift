@@ -1076,12 +1076,15 @@ private final class BiliLocalDASHProxy {
         }
 
         var upstreamReq = URLRequest(url: spec.upstreamURL)
-        upstreamReq.httpMethod = (method == "HEAD") ? "HEAD" : "GET"
+        // Bilibili CDN frequently rejects HEAD with 403; translate HEAD -> GET Range: bytes=0-0 and return real Content-Length
+        upstreamReq.httpMethod = "GET"
         upstreamReq.timeoutInterval = 30
         for (k, v) in spec.headers {
             upstreamReq.setValue(v, forHTTPHeaderField: k)
         }
-        if let rng = rangeHeader, !rng.isEmpty {
+        if method == "HEAD" {
+            upstreamReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        } else if let rng = rangeHeader, !rng.isEmpty {
             upstreamReq.setValue(rng, forHTTPHeaderField: "Range")
         }
 
@@ -1142,33 +1145,55 @@ private final class BiliProxyRelay: NSObject, URLSessionDataDelegate, URLSession
             completionHandler(.cancel)
             return
         }
-        let status = http.statusCode
-        let reason = HTTPURLResponse.localizedString(forStatusCode: status)
-        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        if finished {
+            completionHandler(.cancel)
+            return
+        }
+        let rawStatus = http.statusCode
+        let cr = http.value(forHTTPHeaderField: "Content-Range")
+        var totalLength: String? = nil
+        if let cr = cr, let slashIdx = cr.lastIndex(of: "/") {
+            let tail = cr[cr.index(after: slashIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if Int64(tail) != nil { totalLength = tail }
+        }
+        if isHead {
+            let headStatus = (rawStatus == 206 || rawStatus == 200) ? 200 : rawStatus
+            let reason = HTTPURLResponse.localizedString(forStatusCode: headStatus)
+            var head = "HTTP/1.1 \(headStatus) \(reason)\r\n"
+            head += "Content-Type: \(contentType)\r\n"
+            head += "Accept-Ranges: bytes\r\n"
+            if let total = totalLength {
+                head += "Content-Length: \(total)\r\n"
+            } else if let cl = http.value(forHTTPHeaderField: "Content-Length") {
+                head += "Content-Length: \(cl)\r\n"
+            }
+            head += "Connection: close\r\n\r\n"
+            finished = true
+            conn.send(content: Data(head.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                self?.conn.cancel()
+                self?.cleanup()
+            })
+            completionHandler(.cancel)
+            return
+        }
+        let reason = HTTPURLResponse.localizedString(forStatusCode: rawStatus)
+        var head = "HTTP/1.1 \(rawStatus) \(reason)\r\n"
         head += "Content-Type: \(contentType)\r\n"
         head += "Accept-Ranges: bytes\r\n"
-        if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+        if let cr = cr {
             head += "Content-Range: \(cr)\r\n"
         }
         if let cl = http.value(forHTTPHeaderField: "Content-Length") {
             head += "Content-Length: \(cl)\r\n"
         }
         head += "Connection: close\r\n\r\n"
-        if isHead {
-            conn.send(content: Data(head.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                self?.conn.cancel()
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
+            if err != nil {
                 self?.cleanup()
-            })
-            completionHandler(.cancel)
-        } else {
-            conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
-                if err != nil {
-                    self?.cleanup()
-                    self?.conn.cancel()
-                }
-            })
-            completionHandler(.allow)
-        }
+                self?.conn.cancel()
+            }
+        })
+        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1182,6 +1207,8 @@ private final class BiliProxyRelay: NSObject, URLSessionDataDelegate, URLSession
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if finished { return }
+        finished = true
         conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.conn.cancel()
             self?.cleanup()
@@ -2698,6 +2725,15 @@ struct DouyinBrowserView: View {
     }
 
     // MARK: - Native Inline 16:9 Bilibili Player (Full-Length DASH + MP4, Zero Audio Echo!)
+    private static func formatDurationShort(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, sec) }
+        return String(format: "%d:%02d", m, sec)
+    }
+
     private func extractQuickBiliKey(from urlStr: String) -> String? {
         if let r = urlStr.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
             let bv = String(urlStr[r])
@@ -2889,11 +2925,14 @@ struct DouyinBrowserView: View {
                 var readyItem: AVPlayerItem? = nil
                 var detectedURLForUI = ""
 
+                var actualLoadedDuration: Double = stream.resolvedDurationSec
                 // Ưu tiên 1: DASH đầy đủ 100% thời lượng (phát qua proxy cục bộ 127.0.0.1!)
                 if !stream.dashVideoURLs.isEmpty && !stream.dashAudioURLs.isEmpty {
                     if let comp = await buildDASHComposition(videoURLs: stream.dashVideoURLs, audioURLs: stream.dashAudioURLs, headers: headers) {
                         readyItem = AVPlayerItem(asset: comp)
                         detectedURLForUI = stream.dashVideoURLs.first ?? ""
+                        let d = comp.duration.seconds
+                        if d.isFinite && d > 1 { actualLoadedDuration = d }
                     }
                 }
                 // Ưu tiên 2: Nhiều mảnh durl ghép liền mạch đủ 100% thời lượng (VD 21:30 = 3 mảnh)
@@ -2901,6 +2940,8 @@ struct DouyinBrowserView: View {
                     if let comp = await buildMultiSegmentComposition(segments: stream.durlSegments, headers: headers) {
                         readyItem = AVPlayerItem(asset: comp)
                         detectedURLForUI = stream.durlSegments.first?.urls.first ?? ""
+                        let d = comp.duration.seconds
+                        if d.isFinite && d > 1 { actualLoadedDuration = d }
                     }
                 }
                 // Ưu tiên 3: MP4 đơn đầy đủ thời lượng
@@ -2938,9 +2979,15 @@ struct DouyinBrowserView: View {
                     let player = AVPlayer(playerItem: finalItem)
                     self.inlineBiliPlayer = player
                     self.inlineBiliLoading = false
-                    self.inlineBiliError = stream.isPreviewTruncated
-                        ? "⚠️ Bilibili chỉ cho xem thử đoạn ngắn (cần đăng nhập tài khoản Bilibili trong web để mở đủ 100%)."
-                        : ""
+                    let expectedSec = Double(stream.expectedDurationSec)
+                    let reallyTruncated = expectedSec > 30 && actualLoadedDuration > 1 && actualLoadedDuration < expectedSec * 0.90
+                    if reallyTruncated {
+                        let gotStr = Self.formatDurationShort(Int(actualLoadedDuration.rounded()))
+                        let expStr = Self.formatDurationShort(stream.expectedDurationSec)
+                        self.inlineBiliError = "⚠️ Bị cắt \(gotStr)/\(expStr) (\(stream.sourceLabel)). Bấm Thử lại hoặc đăng nhập Bilibili để mở đủ 100%."
+                    } else {
+                        self.inlineBiliError = ""
+                    }
                     player.play()
                 }
             } catch {
@@ -3646,6 +3693,10 @@ struct DouyinBrowserView: View {
                 "fnval": fnvalStr,
                 "fnver": "0",
                 "fourk": "0",
+                "high_quality": "1",
+                "platform": "pc",
+                "gaia_source": "main_web",
+                "web_location": "1315873",
                 "try_look": "1"
             ]
             if !resolvedBvid.isEmpty { wbiParams["bvid"] = resolvedBvid }
