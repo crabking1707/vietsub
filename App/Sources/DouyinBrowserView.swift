@@ -3249,8 +3249,12 @@ struct DouyinBrowserView: View {
                     if reallyTruncated {
                         let gotStr = Self.formatDurationShort(Int(actualLoadedDuration.rounded()))
                         let expStr = Self.formatDurationShort(stream.expectedDurationSec)
-                        let hasLogin = cookieHeader.contains("SESSDATA=") ? "Có" : "Chưa"
-                        self.inlineBiliError = "⚠️ Bị cắt \(gotStr)/\(expStr) • Nguồn: \(stream.sourceLabel) • Cookie Login: \(hasLogin)"
+                        if stream.isChargingLocked {
+                            self.inlineBiliError = "🔒 Video hội viên thu phí (充电专属) — Bilibili chỉ cho xem thử \(gotStr)/\(expStr). Hãy chọn video miễn phí khác!"
+                        } else {
+                            let hasLogin = cookieHeader.contains("SESSDATA=") ? "Có" : "Chưa"
+                            self.inlineBiliError = "⚠️ Bị cắt \(gotStr)/\(expStr) • Nguồn: \(stream.sourceLabel) • Login: \(hasLogin)"
+                        }
                     } else {
                         self.inlineBiliError = ""
                     }
@@ -3757,6 +3761,7 @@ struct DouyinBrowserView: View {
         let dashAudioMeta: BiliDASHTrackMeta?
         let fallbackMP4URLs: [String]
         let isPreviewTruncated: Bool
+        let isChargingLocked: Bool
         let sourceLabel: String
     }
 
@@ -3856,6 +3861,12 @@ struct DouyinBrowserView: View {
             throw NSError(domain: "Bilibili", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy cid video Bilibili."])
         }
 
+        let isUpowerExclusive = (d["is_upower_exclusive"] as? Bool) ?? false
+        let isUpowerPlay = (d["is_upower_play"] as? Bool) ?? false
+        let isUpowerPreview = (d["is_upower_preview"] as? Bool) ?? false
+        let rights = d["rights"] as? [String: Any]
+        let isUgcPay = ((rights?["ugc_pay"] as? Int) ?? 0) == 1 || ((rights?["pay"] as? Int) ?? 0) == 1
+        let isChargingLocked = (isUpowerExclusive && !isUpowerPlay) || (isUpowerPreview && !isUpowerPlay) || isUgcPay
         let resolvedBvid = (d["bvid"] as? String) ?? bvid ?? ""
         let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? "Bilibili_\(resolvedBvid)"
         let playParam = !resolvedBvid.isEmpty ? "bvid=\(resolvedBvid)" : queryParam
@@ -3990,56 +4001,15 @@ struct DouyinBrowserView: View {
             }
         }
 
-        // BƯỚC 0: WBI-signed PC MP4 gộp (fnval=1, platform=pc, high_quality=1, qn=80) — không dùng platform=html5 nên không bị cắt 5:50, iOS AVPlayer phát trực tiếp đủ 100%!
-        var wbiMP4Params: [String: String] = [
-            "cid": String(resolvedCid),
-            "qn": "80",
-            "fnval": "1",
-            "fnver": "0",
-            "fourk": "0",
-            "high_quality": "1",
-            "platform": "pc"
-        ]
-        if !resolvedBvid.isEmpty { wbiMP4Params["bvid"] = resolvedBvid }
-        else if let a = aid { wbiMP4Params["avid"] = a }
-        if let signedMP4Q = await BiliWBISigner.shared.signedQuery(params: wbiMP4Params, cookieHeader: enrichedCookie),
-           let pd = await queryPlayAPI("https://api.bilibili.com/x/player/wbi/playurl?\(signedMP4Q)", userAgent: desktopUA) {
-            let durlInfo = extractAllDurlSegments(pd)
-            if !durlInfo.segments.isEmpty {
-                let cand = BiliStreamResult(
-                    title: title,
-                    expectedDurationSec: expectedDurSec,
-                    resolvedDurationSec: durlInfo.totalSec,
-                    directMP4URLs: durlInfo.segments.count == 1 ? durlInfo.segments[0].urls : [],
-                    durlSegments: durlInfo.segments,
-                    dashVideoURLs: [],
-                    dashAudioURLs: [],
-                    dashVideoMeta: nil,
-                    dashAudioMeta: nil,
-                    fallbackMP4URLs: durlInfo.segments[0].urls,
-                    isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
-                    sourceLabel: durlInfo.segments.count > 1 ? "WBI-PC-MP4(\(durlInfo.segments.count))" : "WBI-PC-MP4"
-                )
-                consider(cand)
-                if minFullSec == 0 || durlInfo.totalSec >= minFullSec {
-                    return cand
-                }
-            }
-        }
-
-        // BƯỚC 1: WBI-signed /x/player/wbi/playurl với fnval=4048 (chuẩn yt-dlp) & fnval=16
+        // BƯỚC 1 (Ưu tiên cao nhất — chuẩn yt-dlp): WBI-signed DASH fnval=4048 & 16 -> phát Native HLS v7 fMP4 đủ 100% thời lượng!
         var wbiEndpoints: [(String, String, String)] = []
         for fnvalStr in ["4048", "16"] {
             var wbiParams: [String: String] = [
                 "cid": String(resolvedCid),
-                "qn": "64",
+                "qn": "80",
                 "fnval": fnvalStr,
                 "fnver": "0",
-                "fourk": "0",
-                "high_quality": "1",
-                "platform": "pc",
-                "gaia_source": "main_web",
-                "web_location": "1315873"
+                "fourk": "1"
             ]
             if !enrichedCookie.contains("SESSDATA=") {
                 wbiParams["try_look"] = "1"
@@ -4072,6 +4042,7 @@ struct DouyinBrowserView: View {
                         dashAudioMeta: dash.audioMeta,
                         fallbackMP4URLs: [],
                         isPreviewTruncated: (minFullSec > 0 && dash.durSec > 1 && dash.durSec < minFullSec),
+                        isChargingLocked: isChargingLocked,
                         sourceLabel: label
                     )
                     consider(cand)
@@ -4098,6 +4069,7 @@ struct DouyinBrowserView: View {
                     dashAudioMeta: dash.audioMeta,
                     fallbackMP4URLs: [],
                     isPreviewTruncated: (minFullSec > 0 && dash.durSec > 1 && dash.durSec < minFullSec),
+                    isChargingLocked: isChargingLocked,
                     sourceLabel: "HTML-DASH"
                 )
                 consider(cand)
@@ -4119,6 +4091,7 @@ struct DouyinBrowserView: View {
                     dashAudioMeta: nil,
                     fallbackMP4URLs: durlInfo.segments[0].urls,
                     isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
+                    isChargingLocked: isChargingLocked,
                     sourceLabel: durlInfo.segments.count > 1 ? "HTML-Multi(\(durlInfo.segments.count))" : "HTML-MP4"
                 )
                 consider(cand)
@@ -4151,6 +4124,7 @@ struct DouyinBrowserView: View {
                         dashAudioMeta: nil,
                         fallbackMP4URLs: durlInfo.segments[0].urls,
                         isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
+                        isChargingLocked: isChargingLocked,
                         sourceLabel: durlInfo.segments.count > 1 ? "\(label)(\(durlInfo.segments.count))" : label
                     )
                     consider(cand)
