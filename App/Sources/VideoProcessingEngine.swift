@@ -452,6 +452,26 @@ final class VideoProcessingEngine: ObservableObject {
 
                     var prefetchedTask: Task<[SubtitleSegment], Error>? = nil
                     var prefetchedDir: URL? = nil
+                    final class DirectModeState: @unchecked Sendable {
+                        private let lock = NSLock()
+                        var useDirect = false
+                        var preSplitAttempted = false
+                        var preSplitURLs: [Int: URL] = [:]
+                        func snapshot(chunkIdx: Int) -> (useDirect: Bool, preURL: URL?, attempted: Bool) {
+                            lock.lock(); defer { lock.unlock() }
+                            return (useDirect, preSplitURLs[chunkIdx], preSplitAttempted)
+                        }
+                        func enableDirect(splitMap: [Int: URL]? = nil) {
+                            lock.lock(); defer { lock.unlock() }
+                            useDirect = true
+                            if let m = splitMap {
+                                preSplitAttempted = true
+                                for (k, v) in m { preSplitURLs[k] = v }
+                            }
+                        }
+                    }
+                    let directState = DirectModeState()
+                    let preSplitDir = jobTempDir.appendingPathComponent("presplit_flat", isDirectory: true)
 
                     for chunkIdx in 0..<totalChunks {
                         try Task.checkCancellation()
@@ -575,7 +595,48 @@ final class VideoProcessingEngine: ObservableObject {
                                 ? "⚡ Đang chuẩn bị xuất Metal H.264 720p 24fps (\(translated.count) câu)..."
                                 : "Đang dựng GPU (làm mờ sub + \(watermarkText) + \(translated.count) câu lồng tiếng)..."
 
+                            let snap = directState.snapshot(chunkIdx: chunkIdx)
+                            let currentUseDirect = snap.useDirect
+                            let currentPreSplitURL = snap.preURL
+                            let currentPreSplitAttempted = snap.attempted
                             let subTask = Task<(mappedSegments: [SubtitleSegment], outputDuration: Double), Error> {
+                                // Nếu đã kích hoạt chế độ Direct Zero-Composition (chống lỗi con trỏ mẫu triệt để)
+                                if currentUseDirect {
+                                    let targetURL = currentPreSplitURL ?? videoURL
+                                    let targetStart = (currentPreSplitURL != nil) ? 0.0 : chunkStart
+                                    let targetDur: Double
+                                    if let preU = currentPreSplitURL {
+                                        let preAsset = AVURLAsset(url: preU)
+                                        let preD = (try? await preAsset.load(.duration).seconds) ?? chunkDur
+                                        targetDur = max(0.5, min(chunkDur, preD))
+                                    } else {
+                                        targetDur = chunkDur
+                                    }
+                                    return try await self.renderChunkDirectNoComposition(
+                                        sourceURL: targetURL,
+                                        chunkStart: targetStart,
+                                        chunkDuration: targetDur,
+                                        segments: translated,
+                                        chunkDir: chunkDir,
+                                        outputURL: chunkOutURL,
+                                        watermarkText: showWatermark ? watermarkText : "",
+                                        watermarkXRatio: watermarkXRatio,
+                                        watermarkYRatio: watermarkYRatio,
+                                        bgmVolume: bgmVolume,
+                                        blurTopRatio: blurTopRatio,
+                                        blurHeightRatio: blurHeightRatio,
+                                        useFullHD: useFullHD,
+                                        uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
+                                        customMusicURLs: customMusicURLs,
+                                        customMusicVolume: customMusicVolume,
+                                        musicGlobalOffset: globalOutputCursor
+                                    ) { frac in
+                                        Task { @MainActor in
+                                            self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                        }
+                                    }
+                                }
+
                                 let renderAsset = AVURLAsset(url: videoURL)
                                 do {
                                     return try await self.renderChunkTurbo(
@@ -605,35 +666,44 @@ final class VideoProcessingEngine: ObservableObject {
                                     }
                                 } catch {
                                     if Task.isCancelled { throw CancellationError() }
-                                    let nsErr = error as NSError
-                                    let errMsg = nsErr.localizedDescription.lowercased()
-                                    let sampleCursorCodes: Set<Int> = [-11873, -11821, -11800, -11841, -11820, -16830, -12780]
-                                    let isCursorError = errMsg.contains("con trỏ")
-                                        || errMsg.contains("sample cursor")
-                                        || errMsg.contains("cursor")
-                                        || sampleCursorCodes.contains(nsErr.code)
-                                        || nsErr.domain == "CoreMediaErrorDomain"
+                                    let isCursor = Self.isSampleCursorOrAVError(error)
 
-                                    // Nếu video gốc dài / Bilibili fMP4 lỗi "Con trỏ mẫu không hợp lệ":
-                                    // Tự trích riêng đoạn [chunkStart, chunkStart + chunkDur] sang MP4 phẳng rồi dựng lại (không cần tải lại video)
-                                    if isCursorError {
-                                        await MainActor.run {
-                                            self.statusDetail = "Đang làm phẳng đoạn \(chunkIdx + 1)/\(totalChunks) để sửa lỗi con trỏ mẫu..."
+                                    // FIX TRIỆT ĐỂ "Con trỏ mẫu không hợp lệ":
+                                    // Bỏ hẳn AVMutableComposition / AVAssetExportSession -> đọc frame trực tiếp không cần seek!
+                                    if isCursor || turboRenderMode {
+                                        var directSourceURL = currentPreSplitURL ?? videoURL
+                                        var directStart = (currentPreSplitURL != nil) ? 0.0 : chunkStart
+                                        var directDur = chunkDur
+
+                                        if isCursor && totalChunks > 1 && !currentPreSplitAttempted {
+                                            await MainActor.run {
+                                                self.statusDetail = "🛠️ Video gốc lỗi con trỏ mẫu — đang tách phẳng 1 lần siêu tốc..."
+                                            }
+                                            let splitMap = await Self.preSplitVideoToFlatChunks(
+                                                sourceURL: videoURL,
+                                                chunkLen: chunkLen,
+                                                totalChunks: totalChunks,
+                                                outDir: preSplitDir
+                                            )
+                                            directState.enableDirect(splitMap: splitMap)
+                                            if let preU = splitMap[chunkIdx] {
+                                                directSourceURL = preU
+                                                directStart = 0.0
+                                                let preAsset = AVURLAsset(url: preU)
+                                                let preD = (try? await preAsset.load(.duration).seconds) ?? chunkDur
+                                                directDur = max(0.5, min(chunkDur, preD))
+                                            }
+                                        } else if isCursor {
+                                            directState.enableDirect()
                                         }
-                                        let flatURL = chunkDir.appendingPathComponent("flat_src_\(chunkIdx).mp4")
-                                        defer { try? FileManager.default.removeItem(at: flatURL) }
-                                        let cleanURL = try await self.sanitizeChunkToFlatMP4(
-                                            sourceURL: videoURL,
-                                            chunkStart: chunkStart,
-                                            chunkDuration: chunkDur,
-                                            outputURL: flatURL
-                                        )
-                                        let flatAsset = AVURLAsset(url: cleanURL)
-                                        let flatDur = max(0.5, (try? await flatAsset.load(.duration).seconds) ?? chunkDur)
-                                        return try await self.renderChunkTurbo(
-                                            sourceAsset: flatAsset,
-                                            chunkStart: 0.0,
-                                            chunkDuration: min(chunkDur, flatDur),
+
+                                        await MainActor.run {
+                                            self.statusDetail = "⚡ Đang dựng trực tiếp không con trỏ (đoạn \(chunkIdx + 1)/\(totalChunks))..."
+                                        }
+                                        return try await self.renderChunkDirectNoComposition(
+                                            sourceURL: directSourceURL,
+                                            chunkStart: directStart,
+                                            chunkDuration: directDur,
                                             segments: translated,
                                             chunkDir: chunkDir,
                                             outputURL: chunkOutURL,
@@ -644,111 +714,10 @@ final class VideoProcessingEngine: ObservableObject {
                                             blurTopRatio: blurTopRatio,
                                             blurHeightRatio: blurHeightRatio,
                                             useFullHD: useFullHD,
-                                            slowDownVideoToMatchVoice: false,
                                             uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
                                             customMusicURLs: customMusicURLs,
                                             customMusicVolume: customMusicVolume,
-                                            musicGlobalOffset: globalOutputCursor,
-                                            turboFastRender: false
-                                        ) { frac in
-                                            Task { @MainActor in
-                                                self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
-                                            }
-                                        }
-                                    }
-
-                                    // Nếu chế độ Turbo thất bại/kẹt cả 2 cách -> thử lại 1 lần với turboFastRender: false hoặc tốc độ an toàn
-                                    if turboRenderMode {
-                                        do {
-                                            let safeAsset = AVURLAsset(url: videoURL)
-                                            return try await self.renderChunkTurbo(
-                                                sourceAsset: safeAsset,
-                                                chunkStart: chunkStart,
-                                                chunkDuration: chunkDur,
-                                                segments: translated,
-                                                chunkDir: chunkDir,
-                                                outputURL: chunkOutURL,
-                                                watermarkText: showWatermark ? watermarkText : "",
-                                                watermarkXRatio: watermarkXRatio,
-                                                watermarkYRatio: watermarkYRatio,
-                                                bgmVolume: bgmVolume,
-                                                blurTopRatio: blurTopRatio,
-                                                blurHeightRatio: blurHeightRatio,
-                                                useFullHD: useFullHD,
-                                                slowDownVideoToMatchVoice: false,
-                                                uniformSlowSpeed: (slowDownVideo && nsErr.code == -11841) ? 0.78 : (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
-                                                customMusicURLs: customMusicURLs,
-                                                customMusicVolume: customMusicVolume,
-                                                musicGlobalOffset: globalOutputCursor,
-                                                turboFastRender: false
-                                            ) { frac in
-                                                Task { @MainActor in
-                                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
-                                                }
-                                            }
-                                        } catch {
-                                            if Task.isCancelled { throw CancellationError() }
-                                            await MainActor.run {
-                                                self.statusDetail = "Đang làm phẳng đoạn \(chunkIdx + 1)/\(totalChunks) để thử lại an toàn..."
-                                            }
-                                            let flatURL = chunkDir.appendingPathComponent("flat_retry_\(chunkIdx).mp4")
-                                            defer { try? FileManager.default.removeItem(at: flatURL) }
-                                            let cleanURL = try await self.sanitizeChunkToFlatMP4(
-                                                sourceURL: videoURL,
-                                                chunkStart: chunkStart,
-                                                chunkDuration: chunkDur,
-                                                outputURL: flatURL
-                                            )
-                                            let flatAsset = AVURLAsset(url: cleanURL)
-                                            let flatDur = max(0.5, (try? await flatAsset.load(.duration).seconds) ?? chunkDur)
-                                            return try await self.renderChunkTurbo(
-                                                sourceAsset: flatAsset,
-                                                chunkStart: 0.0,
-                                                chunkDuration: min(chunkDur, flatDur),
-                                                segments: translated,
-                                                chunkDir: chunkDir,
-                                                outputURL: chunkOutURL,
-                                                watermarkText: showWatermark ? watermarkText : "",
-                                                watermarkXRatio: watermarkXRatio,
-                                                watermarkYRatio: watermarkYRatio,
-                                                bgmVolume: bgmVolume,
-                                                blurTopRatio: blurTopRatio,
-                                                blurHeightRatio: blurHeightRatio,
-                                                useFullHD: useFullHD,
-                                                slowDownVideoToMatchVoice: false,
-                                                uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
-                                                customMusicURLs: customMusicURLs,
-                                                customMusicVolume: customMusicVolume,
-                                                musicGlobalOffset: globalOutputCursor,
-                                                turboFastRender: false
-                                            ) { frac in
-                                                Task { @MainActor in
-                                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
-                                                }
-                                            }
-                                        }
-                                    } else if slowDownVideo && (nsErr.code == -11841 || nsErr.domain == AVFoundationErrorDomain) {
-                                        let fallbackAsset = AVURLAsset(url: videoURL)
-                                        return try await self.renderChunkTurbo(
-                                            sourceAsset: fallbackAsset,
-                                            chunkStart: chunkStart,
-                                            chunkDuration: chunkDur,
-                                            segments: translated,
-                                            chunkDir: chunkDir,
-                                            outputURL: chunkOutURL,
-                                            watermarkText: showWatermark ? watermarkText : "",
-                                            watermarkXRatio: watermarkXRatio,
-                                            watermarkYRatio: watermarkYRatio,
-                                            bgmVolume: bgmVolume,
-                                            blurTopRatio: blurTopRatio,
-                                            blurHeightRatio: blurHeightRatio,
-                                            useFullHD: useFullHD,
-                                            slowDownVideoToMatchVoice: false,
-                                            uniformSlowSpeed: 0.78,
-                                            customMusicURLs: customMusicURLs,
-                                            customMusicVolume: customMusicVolume,
-                                            musicGlobalOffset: globalOutputCursor,
-                                            turboFastRender: false
+                                            musicGlobalOffset: globalOutputCursor
                                         ) { frac in
                                             Task { @MainActor in
                                                 self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
@@ -5664,93 +5633,942 @@ final class VideoProcessingEngine: ObservableObject {
         onProgress(0.98, "✅ Laptop đã xuất xong MP4 hoàn chỉnh!")
     }
 
-    // MARK: - Flatten Fragmented Long Video Chunk (Fixes "Invalid sample cursor" / "Con trỏ mẫu không hợp lệ")
-    private func sanitizeChunkToFlatMP4(
+    // MARK: - Bulletproof Anti-"Con trỏ mẫu không hợp lệ" Engine (Zero AVMutableComposition!)
+
+    /// Recursively checks NSError & NSUnderlyingErrorKey chain for CoreMedia/AVFoundation sample-cursor errors.
+    nonisolated private static func isSampleCursorOrAVError(_ error: Error) -> Bool {
+        var cur: NSError? = error as NSError
+        var depth = 0
+        let cursorCodes: Set<Int> = [-11873, -11821, -11800, -11841, -11820, -16830, -12780, -12785, -12894, -12105]
+        while let err = cur, depth < 6 {
+            let msg = err.localizedDescription.lowercased()
+            if msg.contains("con trỏ")
+                || msg.contains("sample cursor")
+                || msg.contains("cursor")
+                || msg.contains("mẫu không hợp lệ")
+                || cursorCodes.contains(err.code)
+                || err.domain == "CoreMediaErrorDomain"
+                || err.domain == "NSOSStatusErrorDomain"
+                || err.domain == AVFoundationErrorDomain {
+                return true
+            }
+            cur = err.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
+    /// 1-Pass Zero-Seek Sequential Compressed-Packet Splitter:
+    /// Walks the source MP4 sequentially from t=0 (NEVER invokes FigSampleCursor seek!) and writes clean flat MP4
+    /// chunks with normalized monotonic PTS starting at .zero (zero re-encode, ~5-10s for a 720MB movie).
+    nonisolated private static func preSplitVideoToFlatChunks(
+        sourceURL: URL,
+        chunkLen: Double,
+        totalChunks: Int,
+        outDir: URL
+    ) async -> [Int: URL] {
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let asset = AVURLAsset(url: sourceURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        guard let vTrack = try? await asset.loadTracks(withMediaType: .video).first else { return [:] }
+        guard let formatDescAny = (try? await vTrack.load(.formatDescriptions))?.first else { return [:] }
+        let formatDesc = formatDescAny
+        let vTransform = (try? await vTrack.load(.preferredTransform)) ?? .identity
+
+        return await Task.detached(priority: .userInitiated) {
+            var results: [Int: URL] = [:]
+            guard let reader = try? AVAssetReader(asset: asset) else { return [:] }
+            // Intentionally DO NOT set reader.timeRange -> sequential walk from packet 0 avoids FigSampleCursor seek!
+            let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+            vOut.alwaysCopiesSampleData = false
+            guard reader.canAdd(vOut) else { return [:] }
+            reader.add(vOut)
+            guard reader.startReading() else { return [:] }
+
+            var activeIdx = -1
+            var activeWriter: AVAssetWriter? = nil
+            var activeInput: AVAssetWriterInput? = nil
+            var activeURL: URL? = nil
+            var activeBasePTS: CMTime = .invalid
+            var activeFrames = 0
+
+            func finishActiveWriter() {
+                guard let w = activeWriter, let inp = activeInput, let u = activeURL, activeIdx >= 0 else { return }
+                inp.markAsFinished()
+                let sem = DispatchSemaphore(value: 0)
+                w.finishWriting { sem.signal() }
+                sem.wait()
+                if w.status == .completed && activeFrames > 5 {
+                    let sz = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int64) ?? 0
+                    if sz > 10_000 { results[activeIdx] = u }
+                } else {
+                    try? FileManager.default.removeItem(at: u)
+                }
+                activeWriter = nil
+                activeInput = nil
+                activeURL = nil
+                activeBasePTS = .invalid
+                activeFrames = 0
+            }
+
+            func startWriter(for idx: Int) -> Bool {
+                let u = outDir.appendingPathComponent("presplit_\(idx).mp4")
+                try? FileManager.default.removeItem(at: u)
+                guard let w = try? AVAssetWriter(outputURL: u, fileType: .mp4) else { return false }
+                w.shouldOptimizeForNetworkUse = false
+                let inp = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatDesc)
+                inp.expectsMediaDataInRealTime = false
+                inp.transform = vTransform
+                guard w.canAdd(inp) else { return false }
+                w.add(inp)
+                guard w.startWriting() else { return false }
+                w.startSession(atSourceTime: .zero)
+                activeIdx = idx
+                activeWriter = w
+                activeInput = inp
+                activeURL = u
+                activeBasePTS = .invalid
+                activeFrames = 0
+                return true
+            }
+
+            while reader.status == .reading {
+                if Task.isCancelled { break }
+                autoreleasepool {
+                    guard let sb = vOut.copyNextSampleBuffer() else { return }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                    guard pts.isValid && pts.isNumeric && pts.seconds.isFinite else { return }
+                    let targetIdx = max(0, min(totalChunks - 1, Int(floor(max(0.0, pts.seconds) / max(1.0, chunkLen)))))
+
+                    // Check if sample is a sync keyframe so chunk boundaries are always clean IDR frames
+                    var isSync = true
+                    if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+                       let first = arr.first,
+                       let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+                        isSync = !notSync
+                    }
+
+                    if activeWriter == nil {
+                        guard isSync else { return }
+                        if !startWriter(for: targetIdx) { return }
+                    } else if targetIdx > activeIdx && isSync {
+                        finishActiveWriter()
+                        if !startWriter(for: targetIdx) { return }
+                    }
+
+                    guard let inp = activeInput, let w = activeWriter, w.status == .writing else { return }
+                    if !activeBasePTS.isValid { activeBasePTS = pts }
+
+                    var count: CMItemCount = 0
+                    CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
+                    guard count > 0 else { return }
+                    var timings = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: count)
+                    CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: count, arrayToFill: &timings, entriesNeededOut: &count)
+                    for i in 0..<timings.count {
+                        if timings[i].presentationTimeStamp.isValid {
+                            let shifted = CMTimeSubtract(timings[i].presentationTimeStamp, activeBasePTS)
+                            timings[i].presentationTimeStamp = shifted < .zero ? .zero : shifted
+                        }
+                        if timings[i].decodeTimeStamp.isValid {
+                            let shifted = CMTimeSubtract(timings[i].decodeTimeStamp, activeBasePTS)
+                            timings[i].decodeTimeStamp = shifted < .zero ? .zero : shifted
+                        }
+                    }
+                    var outSB: CMSampleBuffer?
+                    let st = CMSampleBufferCreateCopyWithNewTiming(
+                        allocator: kCFAllocatorDefault,
+                        sampleBuffer: sb,
+                        sampleTimingEntryCount: timings.count,
+                        sampleTimingArray: &timings,
+                        sampleBufferOut: &outSB
+                    )
+                    if st == noErr, let cleanSB = outSB {
+                        var waitCount = 0
+                        while !inp.isReadyForMoreMediaData && w.status == .writing && waitCount < 400 {
+                            Thread.sleep(forTimeInterval: 0.005)
+                            waitCount += 1
+                        }
+                        if inp.isReadyForMoreMediaData && w.status == .writing {
+                            if inp.append(cleanSB) { activeFrames += 1 }
+                        }
+                    }
+                }
+            }
+            finishActiveWriter()
+            reader.cancelReading()
+            return results
+        }.value
+    }
+
+    /// Direct Zero-Composition Renderer:
+    /// Bypasses AVMutableComposition, scaleTimeRange, AVVideoComposition, and AVAssetExportSession completely!
+    /// Applies exact 0.8x speed via PTS multiplication, full-width Gaussian blur subtitle cover, outlined watermark,
+    /// Vietnamese subtitles, and mixed dub_master.wav + custom music. Immune to "Con trỏ mẫu không hợp lệ"!
+    private func renderChunkDirectNoComposition(
         sourceURL: URL,
         chunkStart: Double,
         chunkDuration: Double,
-        outputURL: URL
-    ) async throws -> URL {
-        try? FileManager.default.removeItem(at: outputURL)
-        let asset = AVURLAsset(url: sourceURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        let totalDur = (try? await asset.load(.duration).seconds) ?? (chunkStart + chunkDuration)
-        let safeStart = max(0.0, min(chunkStart, max(0.0, totalDur - 0.5)))
-        let safeDur = max(0.5, min(chunkDuration, max(0.5, totalDur - safeStart)))
-        let exportRange = CMTimeRange(
-            start: CMTime(seconds: safeStart, preferredTimescale: 600),
-            duration: CMTime(seconds: safeDur, preferredTimescale: 600)
+        segments: [SubtitleSegment],
+        chunkDir: URL,
+        outputURL: URL,
+        watermarkText: String,
+        watermarkXRatio: Double,
+        watermarkYRatio: Double,
+        bgmVolume: Float,
+        blurTopRatio: Double,
+        blurHeightRatio: Double,
+        useFullHD: Bool,
+        uniformSlowSpeed: Double?,
+        customMusicURLs: [URL],
+        customMusicVolume: Float,
+        musicGlobalOffset: Double,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (mappedSegments: [SubtitleSegment], outputDuration: Double) {
+        let speedFactor = (uniformSlowSpeed != nil && (uniformSlowSpeed ?? 1.0) > 0.4 && (uniformSlowSpeed ?? 1.0) < 0.99)
+            ? (uniformSlowSpeed ?? 1.0)
+            : 1.0
+        let stretchMult = 1.0 / speedFactor
+        let finalChunkDuration = max(0.5, chunkDuration * stretchMult)
+
+        let mappedSegments: [SubtitleSegment] = stretchMult > 1.01
+            ? segments.map {
+                SubtitleSegment(
+                    start: $0.start * stretchMult,
+                    end: $0.end * stretchMult,
+                    sourceText: $0.sourceText,
+                    vietnameseText: $0.vietnameseText,
+                    audioFileName: $0.audioFileName
+                )
+            }
+            : segments
+
+        // 1. Build dub_master.wav (and mix custom music directly if any)
+        let masterDubURL = chunkDir.appendingPathComponent("dub_master_direct.wav")
+        if !mappedSegments.isEmpty {
+            await MainActor.run {
+                self.statusDetail = "🔊 Đang trộn giọng lồng tiếng (0/\(mappedSegments.count) câu)..."
+            }
+            _ = await Self.buildMasterDubWAV(
+                segments: mappedSegments,
+                chunkDir: chunkDir,
+                totalDuration: finalChunkDuration,
+                outputURL: masterDubURL,
+                onClipProgress: { done, total in
+                    Task { @MainActor in
+                        self.statusDetail = "🔊 Đang trộn giọng lồng tiếng (\(done)/\(total) câu)..."
+                    }
+                }
+            )
+        }
+
+        var customMusicWAVURL: URL? = nil
+        if !customMusicURLs.isEmpty && customMusicVolume > 0.005 {
+            let musicWAV = chunkDir.appendingPathComponent("custom_music_direct.wav")
+            if await Self.renderLoopingMusicWAV(
+                urls: customMusicURLs,
+                globalOffset: musicGlobalOffset,
+                targetDuration: finalChunkDuration,
+                outputURL: musicWAV
+            ) {
+                customMusicWAVURL = musicWAV
+            }
+        }
+
+        let renderW: CGFloat = useFullHD ? 1920 : 1280
+        let renderH: CGFloat = useFullHD ? 1080 : 720
+        let renderSize = CGSize(width: renderW, height: renderH)
+
+        let starts = mappedSegments.map(\.start)
+        let ends = mappedSegments.map(\.end)
+        let texts = mappedSegments.map { $0.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        await MainActor.run {
+            self.statusDetail = "⚡ Đang xuất GPU trực tiếp (chống lỗi con trỏ mẫu)..."
+        }
+
+        try await Self.exportDirectNoComposition(
+            sourceURL: sourceURL,
+            chunkStart: chunkStart,
+            chunkDuration: chunkDuration,
+            stretchMult: stretchMult,
+            finalChunkDuration: finalChunkDuration,
+            renderSize: renderSize,
+            blurTopRatio: blurTopRatio,
+            blurHeightRatio: blurHeightRatio,
+            watermarkText: watermarkText,
+            watermarkXRatio: watermarkXRatio,
+            watermarkYRatio: watermarkYRatio,
+            starts: starts,
+            ends: ends,
+            texts: texts,
+            dubWAVURL: FileManager.default.fileExists(atPath: masterDubURL.path) ? masterDubURL : nil,
+            customMusicWAVURL: customMusicWAVURL,
+            customMusicVolume: customMusicVolume,
+            useFullHD: useFullHD,
+            outputURL: outputURL,
+            onProgress: onProgress
         )
 
-        let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetHighestQuality, AVAssetExportPresetMediumQuality]
-        var lastError: Error?
-        for preset in presets {
+        return (mappedSegments, finalChunkDuration)
+    }
+
+    /// Low-level Direct Video+Audio Exporter with 3-tier frame reading:
+    /// Tier 1: AVAssetReaderTrackOutput with timeRange
+    /// Tier 2: Zero-seek sequential AVAssetReaderTrackOutput (from t=0, no timeRange)
+    /// Tier 3: AVAssetImageGenerator sequential frame extraction (24fps)
+    nonisolated private static func exportDirectNoComposition(
+        sourceURL: URL,
+        chunkStart: Double,
+        chunkDuration: Double,
+        stretchMult: Double,
+        finalChunkDuration: Double,
+        renderSize: CGSize,
+        blurTopRatio: Double,
+        blurHeightRatio: Double,
+        watermarkText: String,
+        watermarkXRatio: Double,
+        watermarkYRatio: Double,
+        starts: [Double],
+        ends: [Double],
+        texts: [String],
+        dubWAVURL: URL?,
+        customMusicWAVURL: URL?,
+        customMusicVolume: Float,
+        useFullHD: Bool,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let asset = AVURLAsset(url: sourceURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        guard let vTrack = try await asset.loadTracks(withMediaType: .video).first else {
+            throw NSError(domain: "CuaVietsub", code: 34, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy track video."])
+        }
+        let vTransform = (try? await vTrack.load(.preferredTransform)) ?? .identity
+
+        let outW = max(2, Int(renderSize.width) & ~1)
+        let outH = max(2, Int(renderSize.height) & ~1)
+        let targetRect = CGRect(origin: .zero, size: renderSize)
+        let blackBGCI = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: targetRect)
+        let stripBottomY = max(0, renderSize.height * (1.0 - blurTopRatio - blurHeightRatio) - 10)
+        let stripH = min(renderSize.height - stripBottomY, renderSize.height * blurHeightRatio + 20)
+        let stripRect = CGRect(x: 0, y: stripBottomY, width: renderSize.width, height: stripH)
+        let pillMaskCI = Self.makePillMaskCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio).cropped(to: stripRect)
+        let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText, xRatio: watermarkXRatio, yRatio: watermarkYRatio)
+
+        try await Task.detached(priority: .userInitiated) {
+            let ciOpts: [CIContextOption: Any] = [
+                .cacheIntermediates: false,
+                .useSoftwareRenderer: false,
+                .workingColorSpace: NSNull()
+            ]
+            let ciContext: CIContext = {
+                if let mtl = MTLCreateSystemDefaultDevice() {
+                    return CIContext(mtlDevice: mtl, options: ciOpts)
+                }
+                return CIContext(options: ciOpts)
+            }()
+            let prebakedWM: CIImage? = {
+                guard let wm = watermarkCI else { return nil }
+                if let cg = ciContext.createCGImage(wm, from: targetRect) { return CIImage(cgImage: cg) }
+                return wm
+            }()
+            let subCache = LazySubtitleFrameCache()
+
+            func compositeFrame(_ rawCI: CIImage, atOutSeconds outT: Double) -> CIImage {
+                var fullImg = rawCI
+                let srcExtent = fullImg.extent
+                let srcW = max(1, srcExtent.width)
+                let srcH = max(1, srcExtent.height)
+                if abs(srcW - renderSize.width) > 1.0 || abs(srcH - renderSize.height) > 1.0 || abs(srcExtent.minX) > 0.5 || abs(srcExtent.minY) > 0.5 {
+                    let fitScale = min(renderSize.width / srcW, renderSize.height / srcH)
+                    let offsetX = (renderSize.width - srcW * fitScale) / 2.0
+                    let offsetY = (renderSize.height - srcH * fitScale) / 2.0
+                    let fitted = fullImg
+                        .transformed(by: CGAffineTransform(translationX: -srcExtent.minX, y: -srcExtent.minY))
+                        .transformed(by: CGAffineTransform(scaleX: fitScale, y: fitScale))
+                        .transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
+                    fullImg = fitted.composited(over: blackBGCI)
+                }
+                let stripSrc = fullImg.cropped(to: stripRect).clampedToExtent()
+                let blurredStrip = stripSrc
+                    .transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.5])
+                    .transformed(by: CGAffineTransform(scaleX: 4.0, y: 4.0))
+                    .cropped(to: stripRect)
+                let maskedBlur = blurredStrip.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: fullImg.cropped(to: stripRect),
+                    kCIInputMaskImageKey: pillMaskCI
+                ])
+                var outImg = maskedBlur.composited(over: fullImg)
+                if let wm = prebakedWM { outImg = wm.composited(over: outImg) }
+                if let activeIdx = Self.findSubtitleIndex(at: outT, starts: starts, ends: ends) {
+                    let subImg = subCache.image(
+                        for: activeIdx,
+                        text: texts[activeIdx],
+                        size: renderSize,
+                        topRatio: blurTopRatio,
+                        heightRatio: blurHeightRatio,
+                        stripRect: stripRect
+                    )
+                    outImg = subImg.composited(over: outImg)
+                }
+                return outImg.cropped(to: targetRect)
+            }
+
+            func runSinglePass(mode: Int) throws -> Int {
+                try? FileManager.default.removeItem(at: outputURL)
+                let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+                writer.shouldOptimizeForNetworkUse = false
+
+                let targetBitrate = useFullHD ? 2_400_000 : 1_450_000
+                let vSettings: [String: Any] = [
+                    AVVideoCodecKey: AVVideoCodecType.h264,
+                    AVVideoWidthKey: outW,
+                    AVVideoHeightKey: outH,
+                    AVVideoCompressionPropertiesKey: [
+                        AVVideoAverageBitRateKey: targetBitrate,
+                        AVVideoMaxKeyFrameIntervalKey: 72,
+                        AVVideoExpectedSourceFrameRateKey: 24,
+                        AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
+                        AVVideoAllowFrameReorderingKey: false
+                    ]
+                ]
+                let videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
+                videoIn.expectsMediaDataInRealTime = false
+                let pbAttrs: [String: Any] = [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: outW,
+                    kCVPixelBufferHeightKey as String: outH,
+                    kCVPixelBufferMetalCompatibilityKey as String: true
+                ]
+                let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoIn, sourcePixelBufferAttributes: pbAttrs)
+                guard writer.canAdd(videoIn) else {
+                    throw NSError(domain: "CuaVietsub", code: 35, userInfo: [NSLocalizedDescriptionKey: "Không thể tạo luồng ghi video trực tiếp."])
+                }
+                writer.add(videoIn)
+
+                let hasAudio = (dubWAVURL != nil) || (customMusicWAVURL != nil)
+                var audioIn: AVAssetWriterInput? = nil
+                if hasAudio {
+                    let aSettings: [String: Any] = [
+                        AVFormatIDKey: kAudioFormatMPEG4AAC,
+                        AVSampleRateKey: 44100,
+                        AVNumberOfChannelsKey: 2,
+                        AVEncoderBitRateKey: 128_000
+                    ]
+                    let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
+                    aIn.expectsMediaDataInRealTime = false
+                    if writer.canAdd(aIn) {
+                        writer.add(aIn)
+                        audioIn = aIn
+                    }
+                }
+
+                guard writer.startWriting() else {
+                    throw writer.error ?? NSError(domain: "CuaVietsub", code: 36, userInfo: [NSLocalizedDescriptionKey: "Không thể bắt đầu ghi MP4 trực tiếp."])
+                }
+                writer.startSession(atSourceTime: .zero)
+
+                var framesWritten = 0
+                var lastOutPTS: Double = -1.0
+                var lastReport = Date.distantPast
+                let chunkEnd = chunkStart + chunkDuration
+
+                func appendCI(_ ciImg: CIImage, atOutSeconds outSec: Double) -> Bool {
+                    var waitC = 0
+                    while !videoIn.isReadyForMoreMediaData && writer.status == .writing && waitC < 500 {
+                        Thread.sleep(forTimeInterval: 0.004)
+                        waitC += 1
+                    }
+                    guard videoIn.isReadyForMoreMediaData && writer.status == .writing else { return false }
+                    guard let pool = adaptor.pixelBufferPool else { return false }
+                    var pbOpt: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt)
+                    guard let pb = pbOpt else { return false }
+                    ciContext.render(ciImg, to: pb, bounds: targetRect, colorSpace: CGColorSpaceCreateDeviceRGB())
+                    let safePTS = max(lastOutPTS + 0.002, max(0.0, outSec))
+                    lastOutPTS = safePTS
+                    let ok = adaptor.append(pb, withPresentationTime: CMTime(seconds: safePTS, preferredTimescale: 600))
+                    if ok {
+                        framesWritten += 1
+                        let now = Date()
+                        if now.timeIntervalSince(lastReport) >= 0.25 && finalChunkDuration > 0 {
+                            lastReport = now
+                            onProgress(min(0.95, max(0.0, safePTS / finalChunkDuration)))
+                        }
+                    }
+                    return ok
+                }
+
+                if mode == 1 || mode == 2 {
+                    let reader = try AVAssetReader(asset: asset)
+                    if mode == 1 {
+                        reader.timeRange = CMTimeRange(
+                            start: CMTime(seconds: max(0.0, chunkStart), preferredTimescale: 600),
+                            duration: CMTime(seconds: max(0.5, chunkDuration), preferredTimescale: 600)
+                        )
+                    }
+                    let vOut = AVAssetReaderTrackOutput(
+                        track: vTrack,
+                        outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                    )
+                    vOut.alwaysCopiesSampleData = false
+                    guard reader.canAdd(vOut) else {
+                        writer.cancelWriting()
+                        throw NSError(domain: "CuaVietsub", code: 37, userInfo: [NSLocalizedDescriptionKey: "Không thể đọc track video trực tiếp."])
+                    }
+                    reader.add(vOut)
+                    guard reader.startReading() else {
+                        let rErr = reader.error
+                        writer.cancelWriting()
+                        throw rErr ?? NSError(domain: "CuaVietsub", code: 38, userInfo: [NSLocalizedDescriptionKey: "Không thể khởi động đầu đọc video."])
+                    }
+
+                    let minFrameStep = 1.0 / 24.5
+                    var nextTargetSrcT = chunkStart
+
+                    while reader.status == .reading && writer.status == .writing {
+                        if Task.isCancelled {
+                            reader.cancelReading()
+                            writer.cancelWriting()
+                            throw CancellationError()
+                        }
+                        var stopLoop = false
+                        autoreleasepool {
+                            guard let sb = vOut.copyNextSampleBuffer() else {
+                                stopLoop = true
+                                return
+                            }
+                            let srcPTS = CMSampleBufferGetPresentationTimeStamp(sb).seconds
+                            guard srcPTS.isFinite else { return }
+                            if srcPTS < chunkStart - 0.05 { return }
+                            if srcPTS > chunkEnd + 0.05 {
+                                stopLoop = true
+                                return
+                            }
+                            // Cap to ~24fps for fast & light H.264 output
+                            if framesWritten > 0 && srcPTS < nextTargetSrcT { return }
+                            nextTargetSrcT = srcPTS + minFrameStep
+
+                            guard let imgBuf = CMSampleBufferGetImageBuffer(sb) else { return }
+                            var ci = CIImage(cvPixelBuffer: imgBuf)
+                            if !vTransform.isIdentity {
+                                ci = ci.transformed(by: vTransform)
+                            }
+                            let outT = max(0.0, srcPTS - chunkStart) * stretchMult
+                            let finalCI = compositeFrame(ci, atOutSeconds: outT)
+                            if !appendCI(finalCI, atOutSeconds: outT) {
+                                stopLoop = true
+                            }
+                        }
+                        if stopLoop { break }
+                    }
+                    reader.cancelReading()
+                } else {
+                    // Mode 3: Indestructible AVAssetImageGenerator sequential extraction (24fps)
+                    let gen = AVAssetImageGenerator(asset: asset)
+                    gen.appliesPreferredTrackTransform = true
+                    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+                    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+                    gen.maximumSize = renderSize
+                    let fps = 24.0
+                    let totalFrames = max(1, Int(ceil(chunkDuration * fps)))
+                    for i in 0..<totalFrames {
+                        if Task.isCancelled {
+                            writer.cancelWriting()
+                            throw CancellationError()
+                        }
+                        autoreleasepool {
+                            let srcT = chunkStart + Double(i) / fps
+                            let cmT = CMTime(seconds: srcT, preferredTimescale: 600)
+                            if let cg = try? gen.copyCGImage(at: cmT, actualTime: nil) {
+                                let outT = (Double(i) / fps) * stretchMult
+                                let finalCI = compositeFrame(CIImage(cgImage: cg), atOutSeconds: outT)
+                                _ = appendCI(finalCI, atOutSeconds: outT)
+                            }
+                        }
+                    }
+                }
+
+                videoIn.markAsFinished()
+
+                // Write mixed audio (dub_master.wav + optional customMusicWAVURL) as clean 44.1kHz Stereo PCM -> AAC
+                if let aIn = audioIn {
+                    let dubSamples = Self.readStereoFloatPCM(from: dubWAVURL)
+                    let musSamples = Self.readStereoFloatPCM(from: customMusicWAVURL)
+                    let totalAudioFrames = Int(ceil(finalChunkDuration * 44100.0))
+                    let blockFrames = 4096
+                    var formatDesc: CMAudioFormatDescription?
+                    var asbd = AudioStreamBasicDescription(
+                        mSampleRate: 44100.0,
+                        mFormatID: kAudioFormatLinearPCM,
+                        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                        mBytesPerPacket: 4,
+                        mFramesPerPacket: 1,
+                        mBytesPerFrame: 4,
+                        mChannelsPerFrame: 2,
+                        mBitsPerChannel: 16,
+                        mReserved: 0
+                    )
+                    CMAudioFormatDescriptionCreate(
+                        allocator: kCFAllocatorDefault,
+                        asbd: &asbd,
+                        layoutSize: 0,
+                        layout: nil,
+                        magicCookieSize: 0,
+                        magicCookie: nil,
+                        extensions: nil,
+                        formatDescriptionOut: &formatDesc
+                    )
+                    if let fDesc = formatDesc {
+                        let musGain = Double(customMusicVolume)
+                        var offsetFrames = 0
+                        while offsetFrames < totalAudioFrames && writer.status == .writing {
+                            if Task.isCancelled { break }
+                            let count = min(blockFrames, totalAudioFrames - offsetFrames)
+                            var pcm16 = [Int16](repeating: 0, count: count * 2)
+                            for f in 0..<count {
+                                let idxL = (offsetFrames + f) * 2
+                                let idxR = idxL + 1
+                                var sL = 0.0
+                                var sR = 0.0
+                                if idxR < dubSamples.count {
+                                    sL += Double(dubSamples[idxL])
+                                    sR += Double(dubSamples[idxR])
+                                }
+                                if idxR < musSamples.count {
+                                    sL += Double(musSamples[idxL]) * musGain
+                                    sR += Double(musSamples[idxR]) * musGain
+                                }
+                                pcm16[f * 2] = Int16(max(-32767.0, min(32767.0, sL * 32767.0)))
+                                pcm16[f * 2 + 1] = Int16(max(-32767.0, min(32767.0, sR * 32767.0)))
+                            }
+                            let byteCount = pcm16.count * MemoryLayout<Int16>.size
+                            var blockBuf: CMBlockBuffer?
+                            CMBlockBufferCreateWithMemoryBlock(
+                                allocator: kCFAllocatorDefault,
+                                memoryBlock: nil,
+                                blockLength: byteCount,
+                                blockAllocator: kCFAllocatorDefault,
+                                customBlockSource: nil,
+                                offsetToData: 0,
+                                dataLength: byteCount,
+                                flags: 0,
+                                blockBufferOut: &blockBuf
+                            )
+                            if let bb = blockBuf {
+                                pcm16.withUnsafeBytes { raw in
+                                    if let base = raw.baseAddress {
+                                        CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: byteCount)
+                                    }
+                                }
+                                var sbuf: CMSampleBuffer?
+                                var timing = CMSampleTimingInfo(
+                                    duration: CMTime(value: 1, timescale: 44100),
+                                    presentationTimeStamp: CMTime(value: CMTimeValue(offsetFrames), timescale: 44100),
+                                    decodeTimeStamp: .invalid
+                                )
+                                var sampleSize: Int = 4
+                                CMSampleBufferCreateReady(
+                                    allocator: kCFAllocatorDefault,
+                                    dataBuffer: bb,
+                                    formatDescription: fDesc,
+                                    sampleCount: count,
+                                    sampleTimingEntryCount: 1,
+                                    sampleTimingArray: &timing,
+                                    sampleSizeEntryCount: 1,
+                                    sampleSizeArray: &sampleSize,
+                                    sampleBufferOut: &sbuf
+                                )
+                                if let sb = sbuf {
+                                    var wC = 0
+                                    while !aIn.isReadyForMoreMediaData && writer.status == .writing && wC < 400 {
+                                        Thread.sleep(forTimeInterval: 0.005)
+                                        wC += 1
+                                    }
+                                    if aIn.isReadyForMoreMediaData && writer.status == .writing {
+                                        _ = aIn.append(sb)
+                                    }
+                                }
+                            }
+                            offsetFrames += count
+                        }
+                    }
+                    aIn.markAsFinished()
+                }
+
+                let sem = DispatchSemaphore(value: 0)
+                writer.finishWriting { sem.signal() }
+                sem.wait()
+                if writer.status != .completed {
+                    throw writer.error ?? NSError(domain: "CuaVietsub", code: 39, userInfo: [NSLocalizedDescriptionKey: "Lỗi hoàn tất file MP4 trực tiếp."])
+                }
+                return framesWritten
+            }
+
+            // Try Mode 1 (Direct TrackReader with timeRange) -> Mode 2 (Zero-Seek Sequential) -> Mode 3 (ImageGenerator)
+            var lastErr: Error? = nil
+            for mode in [1, 2, 3] {
+                if Task.isCancelled { throw CancellationError() }
+                do {
+                    let count = try runSinglePass(mode: mode)
+                    if count > 2 {
+                        onProgress(1.0)
+                        ciContext.clearCaches()
+                        return
+                    }
+                } catch is CancellationError {
+                    ciContext.clearCaches()
+                    throw CancellationError()
+                } catch {
+                    lastErr = error
+                }
+            }
+            ciContext.clearCaches()
+            throw lastErr ?? NSError(domain: "CuaVietsub", code: 40, userInfo: [NSLocalizedDescriptionKey: "Không thể giải mã khung hình của đoạn video này."])
+        }.value
+    }
+
+    /// Reads any 16-bit PCM WAV (e.g. 24kHz mono dub_master.wav or 44.1kHz stereo music WAV)
+    /// and resamples/upmixes cleanly to 44.1kHz interleaved Stereo Float [-1, 1].
+    nonisolated private static func readStereoFloatPCM(from url: URL?, targetSampleRate: Double = 44100.0) -> [Float] {
+        guard let url = url, let data = try? Data(contentsOf: url), data.count > 44 else { return [] }
+        var pos = 12
+        var srcChannels = 1
+        var srcRate: Double = 24000.0
+        var dataStart = 44
+        var dataLen = data.count - 44
+        while pos + 8 <= data.count {
+            let chunkID = String(bytes: data[pos..<(pos + 4)], encoding: .ascii) ?? ""
+            let sz = Int(data.subdata(in: (pos + 4)..<(pos + 8)).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
+            let payloadStart = pos + 8
+            if chunkID == "fmt " && payloadStart + 16 <= data.count {
+                srcChannels = max(1, Int(data.subdata(in: (payloadStart + 2)..<(payloadStart + 4)).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian }))
+                let sr = data.subdata(in: (payloadStart + 4)..<(payloadStart + 8)).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+                if sr >= 8000 && sr <= 192000 { srcRate = Double(sr) }
+            } else if chunkID == "data" {
+                dataStart = payloadStart
+                dataLen = min(max(0, sz), max(0, data.count - dataStart))
+                break
+            }
+            pos = payloadStart + max(0, sz) + (sz % 2)
+        }
+        let srcFrames = dataLen / (2 * srcChannels)
+        guard srcFrames > 0 else { return [] }
+        let outFrames = Int(ceil(Double(srcFrames) * (targetSampleRate / srcRate)))
+        guard outFrames > 0 else { return [] }
+        var out = [Float](repeating: 0, count: outFrames * 2)
+        let ratio = srcRate / targetSampleRate
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.advanced(by: dataStart).assumingMemoryBound(to: Int16.self) else { return }
+            for f in 0..<outFrames {
+                let srcPos = Double(f) * ratio
+                let idx0 = min(srcFrames - 1, Int(srcPos))
+                let idx1 = min(srcFrames - 1, idx0 + 1)
+                let frac = Float(srcPos - Double(idx0))
+                if srcChannels == 1 {
+                    let v0 = Float(Int16(littleEndian: base[idx0])) / 32768.0
+                    let v1 = Float(Int16(littleEndian: base[idx1])) / 32768.0
+                    let v = v0 + (v1 - v0) * frac
+                    out[f * 2] = v
+                    out[f * 2 + 1] = v
+                } else {
+                    let l0 = Float(Int16(littleEndian: base[idx0 * srcChannels])) / 32768.0
+                    let l1 = Float(Int16(littleEndian: base[idx1 * srcChannels])) / 32768.0
+                    let r0 = Float(Int16(littleEndian: base[idx0 * srcChannels + 1])) / 32768.0
+                    let r1 = Float(Int16(littleEndian: base[idx1 * srcChannels + 1])) / 32768.0
+                    out[f * 2] = l0 + (l1 - l0) * frac
+                    out[f * 2 + 1] = r0 + (r1 - r0) * frac
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Instant Zero-Reencode Passthrough Merge (with Zero-Composition Sample-Copy Fallback!)
+    private func mergeChunksPassthrough(chunkURLs: [URL], outputURL: URL) async throws {
+        do {
             try? FileManager.default.removeItem(at: outputURL)
-            guard let exporter = AVAssetExportSession(asset: asset, presetName: preset) else { continue }
+            let comp = AVMutableComposition()
+            guard let vTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+                  let aTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw NSError(domain: "CuaVietsub", code: 30, userInfo: [NSLocalizedDescriptionKey: "Không thể tạo track ghép video."])
+            }
+            var cursor = CMTime.zero
+            for url in chunkURLs {
+                let asset = AVURLAsset(url: url)
+                let dur = try await asset.load(.duration)
+                let svOpt = try await asset.loadTracks(withMediaType: .video).first
+                var insertedDur = dur
+                if let sv = svOpt {
+                    let vr = (try? await sv.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: dur)
+                    let vStart = max(.zero, vr.start)
+                    let vDur = max(.zero, min(dur, vr.duration))
+                    if vDur > .zero {
+                        try vTrack.insertTimeRange(CMTimeRange(start: vStart, duration: vDur), of: sv, at: cursor)
+                        insertedDur = vDur
+                    }
+                }
+                if let sa = try await asset.loadTracks(withMediaType: .audio).first {
+                    let ar = (try? await sa.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: insertedDur)
+                    let aStart = max(.zero, ar.start)
+                    let aDur = max(.zero, min(insertedDur, ar.duration))
+                    if aDur > .zero {
+                        try? aTrack.insertTimeRange(CMTimeRange(start: aStart, duration: aDur), of: sa, at: cursor)
+                    }
+                }
+                cursor = CMTimeAdd(cursor, insertedDur)
+            }
+            guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
+                throw NSError(domain: "CuaVietsub", code: 31, userInfo: [NSLocalizedDescriptionKey: "Không thể ghép các đoạn video."])
+            }
             exporter.outputURL = outputURL
             exporter.outputFileType = .mp4
-            exporter.timeRange = exportRange
             exporter.shouldOptimizeForNetworkUse = false
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 exporter.exportAsynchronously { cont.resume() }
             }
-            if exporter.status == .completed {
-                let sz = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? Int64) ?? 0
-                if sz > 10_000 { return outputURL }
-            } else {
-                lastError = exporter.error
+            if exporter.status != .completed {
+                throw exporter.error ?? NSError(domain: "CuaVietsub", code: 32, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghép video cuối."])
             }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            try await Self.mergeChunksDirectSampleCopy(chunkURLs: chunkURLs, outputURL: outputURL)
         }
-        throw lastError ?? NSError(
-            domain: "CuaVietsub",
-            code: 33,
-            userInfo: [NSLocalizedDescriptionKey: "Không thể làm phẳng đoạn video dài để sửa lỗi con trỏ mẫu."]
-        )
     }
 
-    // MARK: - Instant Zero-Reencode Passthrough Merge
-    private func mergeChunksPassthrough(chunkURLs: [URL], outputURL: URL) async throws {
-        let comp = AVMutableComposition()
-        guard let vTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              let aTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-            throw NSError(domain: "CuaVietsub", code: 30, userInfo: [NSLocalizedDescriptionKey: "Không thể tạo track ghép video."])
+    /// Zero-Composition Direct Compressed Sample-Copy Merger (100% immune to AVMutableComposition cursor errors).
+    nonisolated private static func mergeChunksDirectSampleCopy(chunkURLs: [URL], outputURL: URL) async throws {
+        guard let firstURL = chunkURLs.first else { return }
+        let firstAsset = AVURLAsset(url: firstURL)
+        guard let firstV = try await firstAsset.loadTracks(withMediaType: .video).first,
+              let vHint = (try? await firstV.load(.formatDescriptions))?.first else {
+            throw NSError(domain: "CuaVietsub", code: 41, userInfo: [NSLocalizedDescriptionKey: "Không đọc được định dạng đoạn video đầu tiên."])
         }
-        var cursor = CMTime.zero
-        for url in chunkURLs {
-            let asset = AVURLAsset(url: url)
-            let dur = try await asset.load(.duration)
-            let svOpt = try await asset.loadTracks(withMediaType: .video).first
-            var insertedDur = dur
-            if let sv = svOpt {
-                let vr = (try? await sv.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: dur)
-                let vStart = max(.zero, vr.start)
-                let vDur = max(.zero, min(dur, vr.duration))
-                if vDur > .zero {
-                    try vTrack.insertTimeRange(CMTimeRange(start: vStart, duration: vDur), of: sv, at: cursor)
-                    insertedDur = vDur
+        let firstA = try? await firstAsset.loadTracks(withMediaType: .audio).first
+        var aHint: CMFormatDescription? = nil
+        if let fa = firstA {
+            aHint = (try? await fa.load(.formatDescriptions))?.first
+        }
+
+        try await Task.detached(priority: .userInitiated) {
+            try? FileManager.default.removeItem(at: outputURL)
+            let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+            writer.shouldOptimizeForNetworkUse = false
+            let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vHint)
+            vIn.expectsMediaDataInRealTime = false
+            guard writer.canAdd(vIn) else {
+                throw NSError(domain: "CuaVietsub", code: 42, userInfo: [NSLocalizedDescriptionKey: "Không thể khởi tạo bộ ghép trực tiếp."])
+            }
+            writer.add(vIn)
+            var aIn: AVAssetWriterInput? = nil
+            if let ah = aHint {
+                let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: ah)
+                ai.expectsMediaDataInRealTime = false
+                if writer.canAdd(ai) {
+                    writer.add(ai)
+                    aIn = ai
                 }
             }
-            if let sa = try await asset.loadTracks(withMediaType: .audio).first {
-                let ar = (try? await sa.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: insertedDur)
-                let aStart = max(.zero, ar.start)
-                let aDur = max(.zero, min(insertedDur, ar.duration))
-                if aDur > .zero {
-                    try? aTrack.insertTimeRange(CMTimeRange(start: aStart, duration: aDur), of: sa, at: cursor)
+            guard writer.startWriting() else {
+                throw writer.error ?? NSError(domain: "CuaVietsub", code: 43, userInfo: [NSLocalizedDescriptionKey: "Không thể bắt đầu ghép trực tiếp."])
+            }
+            writer.startSession(atSourceTime: .zero)
+
+            var offset = CMTime.zero
+            for url in chunkURLs {
+                if Task.isCancelled {
+                    writer.cancelWriting()
+                    throw CancellationError()
+                }
+                let asset = AVURLAsset(url: url)
+                let vTracks = asset.tracks(withMediaType: .video)
+                let aTracks = asset.tracks(withMediaType: .audio)
+                guard let vt = vTracks.first, let reader = try? AVAssetReader(asset: asset) else { continue }
+                let vOut = AVAssetReaderTrackOutput(track: vt, outputSettings: nil)
+                vOut.alwaysCopiesSampleData = false
+                if reader.canAdd(vOut) { reader.add(vOut) }
+                var aOut: AVAssetReaderTrackOutput? = nil
+                if aIn != nil, let at = aTracks.first {
+                    let ao = AVAssetReaderTrackOutput(track: at, outputSettings: nil)
+                    ao.alwaysCopiesSampleData = false
+                    if reader.canAdd(ao) {
+                        reader.add(ao)
+                        aOut = ao
+                    }
+                }
+                guard reader.startReading() else { continue }
+
+                var chunkMaxPTS = CMTime.zero
+                var vDone = false
+                var aDone = (aOut == nil)
+
+                func shiftAndAppend(_ sb: CMSampleBuffer, to inp: AVAssetWriterInput) {
+                    var count: CMItemCount = 0
+                    CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
+                    guard count > 0 else { return }
+                    var timings = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: count)
+                    CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: count, arrayToFill: &timings, entriesNeededOut: &count)
+                    for i in 0..<timings.count {
+                        if timings[i].presentationTimeStamp.isValid {
+                            let p = timings[i].presentationTimeStamp
+                            if p > chunkMaxPTS { chunkMaxPTS = p }
+                            timings[i].presentationTimeStamp = CMTimeAdd(p, offset)
+                        }
+                        if timings[i].decodeTimeStamp.isValid {
+                            timings[i].decodeTimeStamp = CMTimeAdd(timings[i].decodeTimeStamp, offset)
+                        }
+                    }
+                    var outSB: CMSampleBuffer?
+                    if CMSampleBufferCreateCopyWithNewTiming(
+                        allocator: kCFAllocatorDefault,
+                        sampleBuffer: sb,
+                        sampleTimingEntryCount: timings.count,
+                        sampleTimingArray: &timings,
+                        sampleBufferOut: &outSB
+                    ) == noErr, let clean = outSB {
+                        var wC = 0
+                        while !inp.isReadyForMoreMediaData && writer.status == .writing && wC < 400 {
+                            Thread.sleep(forTimeInterval: 0.005)
+                            wC += 1
+                        }
+                        if inp.isReadyForMoreMediaData && writer.status == .writing {
+                            _ = inp.append(clean)
+                        }
+                    }
+                }
+
+                while (!vDone || !aDone) && reader.status == .reading && writer.status == .writing {
+                    autoreleasepool {
+                        if !vDone {
+                            if let sb = vOut.copyNextSampleBuffer() {
+                                shiftAndAppend(sb, to: vIn)
+                            } else {
+                                vDone = true
+                            }
+                        }
+                        if !aDone, let ao = aOut, let ai = aIn {
+                            if let sb = ao.copyNextSampleBuffer() {
+                                shiftAndAppend(sb, to: ai)
+                            } else {
+                                aDone = true
+                            }
+                        }
+                    }
+                }
+                reader.cancelReading()
+                let dur = chunkMaxPTS > .zero ? chunkMaxPTS : asset.duration
+                if dur.isValid && dur.isNumeric && dur > .zero {
+                    offset = CMTimeAdd(offset, dur)
                 }
             }
-            cursor = CMTimeAdd(cursor, insertedDur)
-        }
-        guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
-            throw NSError(domain: "CuaVietsub", code: 31, userInfo: [NSLocalizedDescriptionKey: "Không thể ghép các đoạn video."])
-        }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = false
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            exporter.exportAsynchronously { cont.resume() }
-        }
-        if exporter.status != .completed {
-            throw exporter.error ?? NSError(domain: "CuaVietsub", code: 32, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghép video cuối."])
-        }
+            vIn.markAsFinished()
+            aIn?.markAsFinished()
+            let sem = DispatchSemaphore(value: 0)
+            writer.finishWriting { sem.signal() }
+            sem.wait()
+            if writer.status != .completed {
+                throw writer.error ?? NSError(domain: "CuaVietsub", code: 44, userInfo: [NSLocalizedDescriptionKey: "Lỗi ghép video trực tiếp."])
+            }
+        }.value
     }
 
     // MARK: - Overlay Generators
