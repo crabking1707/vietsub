@@ -1504,8 +1504,31 @@ private struct DouyinLoginWebView: UIViewRepresentable {
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences.preferredContentMode = desktopMode ? .desktop : .mobile
+
+        // Force wide desktop viewport when desktopMode is ON so Douyin ALWAYS displays the QR code (扫码登录)!
+        let desktopViewportJS = """
+        (function(){
+          if (window.__cuaDesktopViewportApplied) return;
+          window.__cuaDesktopViewportApplied = true;
+          function applyVP(){
+            var m = document.querySelector('meta[name="viewport"]');
+            if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head && document.head.appendChild(m); }
+            if (m) { m.content = 'width=1180, initial-scale=0.33, minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes'; }
+          }
+          if (document.head) applyVP();
+          document.addEventListener('DOMContentLoaded', applyVP);
+          setTimeout(applyVP, 600);
+        })();
+        """
+        if desktopMode {
+            let vpScript = WKUserScript(source: desktopViewportJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+            config.userContentController.addUserScript(vpScript)
+        }
+
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = context.coordinator
+        wv.uiDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
         wv.customUserAgent = desktopMode
             ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
@@ -1522,6 +1545,7 @@ private struct DouyinLoginWebView: UIViewRepresentable {
         if context.coordinator.lastDesktopMode != desktopMode || context.coordinator.lastLoadedURL != urlString {
             context.coordinator.lastDesktopMode = desktopMode
             context.coordinator.lastLoadedURL = urlString
+            uiView.configuration.defaultWebpagePreferences.preferredContentMode = desktopMode ? .desktop : .mobile
             uiView.customUserAgent = desktopMode
                 ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
                 : "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -1531,32 +1555,60 @@ private struct DouyinLoginWebView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let onCookiesChanged: () -> Void
         var lastLoadedURL: String = ""
-        var lastDesktopMode: Bool = false
+        var lastDesktopMode: Bool = true
 
         init(onCookiesChanged: @escaping () -> Void) {
             self.onCookiesChanged = onCookiesChanged
         }
 
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            preferences: WKWebpagePreferences,
+            decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+        ) {
+            preferences.preferredContentMode = lastDesktopMode ? .desktop : .mobile
             if let url = navigationAction.request.url {
                 let scheme = (url.scheme ?? "").lowercased()
-                let host = (url.host ?? "").lowercased()
-                if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
-                    decisionHandler(.cancel)
+                if scheme != "http" && scheme != "https" && scheme != "about" {
+                    decisionHandler(.cancel, preferences)
                     return
                 }
+                let host = (url.host ?? "").lowercased()
                 if host.contains("apps.apple.com") || host.contains("itunes.apple.com") {
-                    decisionHandler(.cancel)
+                    decisionHandler(.cancel, preferences)
                     return
                 }
             }
-            decisionHandler(.allow)
+            decisionHandler(.allow, preferences)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if lastDesktopMode {
+                let js = """
+                (function(){
+                  var m = document.querySelector('meta[name="viewport"]');
+                  if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head && document.head.appendChild(m); }
+                  if (m) { m.content = 'width=1180, initial-scale=0.33, minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes'; }
+                })();
+                """
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
             onCookiesChanged()
         }
     }
@@ -1606,7 +1658,7 @@ struct DouyinBrowserView: View {
     @State private var showSavedTypesManager: Bool = false
     @State private var showDouyinLoginSheet: Bool = false
     @State private var isDouyinLoggedIn: Bool = false
-    @State private var douyinLoginDesktopMode: Bool = false
+    @State private var douyinLoginDesktopMode: Bool = true
     @State private var saveTypeLabelDraft: String = ""
     @State private var saveTypeQueryDraft: String = ""
     @State private var saveTypePlatformDraft: String = "all"
@@ -2478,7 +2530,7 @@ struct DouyinBrowserView: View {
                     Button {
                         douyinLoginDesktopMode.toggle()
                     } label: {
-                        Text(douyinLoginDesktopMode ? "Bản Mobile" : "Bản PC/QR")
+                        Text(douyinLoginDesktopMode ? "Đổi sang Mobile" : "Mở Mã QR (PC)")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
@@ -2493,13 +2545,14 @@ struct DouyinBrowserView: View {
 
                 DouyinLoginWebView(
                     urlString: douyinLoginDesktopMode
-                        ? "https://www.douyin.com/user/self?from_tab_name=main"
+                        ? "https://creator.douyin.com/"
                         : "https://www.douyin.com/user/self",
                     desktopMode: douyinLoginDesktopMode,
                     onCookiesChanged: {
                         refreshDouyinLoginStatus()
                     }
                 )
+                .id(douyinLoginDesktopMode ? "dy_login_qr_pc" : "dy_login_mobile")
             }
             .navigationTitle("Tài Khoản Douyin")
             .navigationBarTitleDisplayMode(.inline)

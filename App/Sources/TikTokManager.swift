@@ -919,6 +919,13 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
                 return (upURL, pubID)
             }
             let errMsg = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
+            if errMsg.lowercased().contains("spam_risk_too_many_pending_share") {
+                throw NSError(
+                    domain: "TikTok",
+                    code: code,
+                    userInfo: [NSLocalizedDescriptionKey: "TikTok giới hạn tối đa 5 video đang chờ trong Hộp thư/24h. Mở app TikTok (Hộp thư → Thông báo hệ thống) đăng/xóa bớt video cũ, hoặc dùng nút 'Đăng TikTok (Outro)' bên trên để đăng ngay không giới hạn."]
+                )
+            }
             throw NSError(domain: "TikTok", code: code, userInfo: [NSLocalizedDescriptionKey: errMsg])
         }
 
