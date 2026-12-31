@@ -37,7 +37,13 @@ struct SavedVideoType: Identifiable, Codable, Hashable {
     var label: String
     var zhQuery: String
     var platformRaw: String = "all" // "all" | "douyin" | "bilibili"
+    var videoURL: String? = nil     // Lưu luôn link trang video để ấn lại mở đúng video cũ!
     var createdAt: Date = Date()
+
+    var hasVideoURL: Bool {
+        guard let u = videoURL?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return u.hasPrefix("http://") || u.hasPrefix("https://")
+    }
 }
 
 final class SavedVideoTypeStore: ObservableObject {
@@ -65,20 +71,40 @@ final class SavedVideoTypeStore: ObservableObject {
         }
     }
 
-    func add(label: String, zhQuery: String, platformRaw: String = "all") {
+    func add(label: String, zhQuery: String, platformRaw: String = "all", videoURL: String? = nil) {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanQuery = zhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanQuery.isEmpty else { return }
-        let finalLabel = cleanLabel.isEmpty ? String(cleanQuery.prefix(28)) : cleanLabel
-        if let idx = items.firstIndex(where: { $0.zhQuery.lowercased() == cleanQuery.lowercased() && $0.platformRaw == platformRaw }) {
+        let cleanURL = videoURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validURL = (cleanURL?.hasPrefix("http") == true) ? cleanURL : nil
+        guard !cleanQuery.isEmpty || validURL != nil else { return }
+        let finalLabel = cleanLabel.isEmpty ? String((cleanQuery.isEmpty ? (validURL ?? "Video đã lưu") : cleanQuery).prefix(28)) : cleanLabel
+        let dupIdx = items.firstIndex { item in
+            if let v = validURL, let ev = item.videoURL, !v.isEmpty, ev.lowercased() == v.lowercased() {
+                return true
+            }
+            if validURL == nil && !item.hasVideoURL && !cleanQuery.isEmpty {
+                return item.zhQuery.lowercased() == cleanQuery.lowercased() && item.platformRaw == platformRaw
+            }
+            return false
+        }
+        if let idx = dupIdx {
             items[idx].label = finalLabel
+            items[idx].zhQuery = cleanQuery
+            items[idx].platformRaw = platformRaw
+            items[idx].videoURL = validURL
             items[idx].createdAt = Date()
             let updated = items.remove(at: idx)
             items.insert(updated, at: 0)
         } else {
-            items.insert(SavedVideoType(label: finalLabel, zhQuery: cleanQuery, platformRaw: platformRaw), at: 0)
+            items.insert(SavedVideoType(label: finalLabel, zhQuery: cleanQuery, platformRaw: platformRaw, videoURL: validURL), at: 0)
         }
         persist()
+    }
+
+    func containsURL(_ url: String) -> Bool {
+        let u = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard u.hasPrefix("http") else { return false }
+        return items.contains { ($0.videoURL ?? "").lowercased() == u }
     }
 
     func remove(id: UUID) {
@@ -1401,6 +1427,7 @@ struct DouyinBrowserView: View {
     @State private var saveTypeLabelDraft: String = ""
     @State private var saveTypeQueryDraft: String = ""
     @State private var saveTypePlatformDraft: String = "all"
+    @State private var saveTypeURLDraft: String = ""
 
     private let topics: [DouyinTopicChip] = [
         DouyinTopicChip(label: "Hàn Bối Tháp / Chibi", zhQuery: "沙雕动画 合集"),
@@ -1506,7 +1533,7 @@ struct DouyinBrowserView: View {
                             openSaveVideoTypeSheetFromCurrentContext()
                         } label: {
                             let activeQ = currentSavableQuery()
-                            let isSaved = savedTypesStore.contains(query: activeQ)
+                            let isSaved = savedTypesStore.containsURL(web.currentPageURL) || savedTypesStore.contains(query: activeQ)
                             Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundColor(isSaved ? .yellow : .primary)
@@ -1587,23 +1614,30 @@ struct DouyinBrowserView: View {
                                     runSavedVideoType(saved)
                                 } label: {
                                     HStack(spacing: 4) {
-                                        Image(systemName: "star.fill")
-                                            .font(.system(size: 9))
+                                        Image(systemName: saved.hasVideoURL ? "play.circle.fill" : "star.fill")
+                                            .font(.system(size: 10))
                                         Text(saved.label)
                                             .font(.caption.weight(.semibold))
                                             .lineLimit(1)
                                     }
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
-                                    .background(Color.orange.opacity(0.20))
-                                    .foregroundColor(.orange)
+                                    .background(saved.hasVideoURL ? Color.pink.opacity(0.22) : Color.orange.opacity(0.20))
+                                    .foregroundColor(saved.hasVideoURL ? .pink : .orange)
                                     .clipShape(Capsule())
                                 }
                                 .contextMenu {
+                                    if saved.hasVideoURL && !saved.zhQuery.isEmpty {
+                                        Button {
+                                            runSavedVideoType(saved, forceKeywordSearch: true)
+                                        } label: {
+                                            Label("Tìm theo từ khóa", systemImage: "magnifyingglass")
+                                        }
+                                    }
                                     Button(role: .destructive) {
                                         savedTypesStore.remove(id: saved.id)
                                     } label: {
-                                        Label("Xóa dạng đã lưu", systemImage: "trash")
+                                        Label("Xóa mục đã lưu", systemImage: "trash")
                                     }
                                 }
                             }
@@ -2120,31 +2154,70 @@ struct DouyinBrowserView: View {
         return cleaned
     }
 
+    private func currentSavableVideoURL() -> String {
+        let page = web.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard page.hasPrefix("http://") || page.hasPrefix("https://") else { return "" }
+        if page.contains("/video/") || page.contains("modal_id=") || page.contains("b23.tv") || page.contains("v.douyin.com") || page.contains("iesdouyin.com") {
+            return page
+        }
+        return ""
+    }
+
     private func openSaveVideoTypeSheetFromCurrentContext() {
         let lastZh = lastBuiltZhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let typed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackTitle = (platform == .bilibili && !inlineBiliTitle.isEmpty) ? extractVideoGenreKeyword(from: inlineBiliTitle) : ""
+        let curVideoURL = currentSavableVideoURL()
+        let activeTitle = (platform == .bilibili && !inlineBiliTitle.isEmpty) ? inlineBiliTitle : web.detectedTitle
+        let fallbackTitle = !activeTitle.isEmpty ? extractVideoGenreKeyword(from: activeTitle) : ""
         saveTypeQueryDraft = !typed.isEmpty ? typed : (!lastZh.isEmpty ? lastZh : fallbackTitle)
-        saveTypeLabelDraft = !typed.isEmpty ? String(typed.prefix(24)) : (!lastZh.isEmpty ? String(lastZh.prefix(24)) : fallbackTitle)
+        saveTypeLabelDraft = (!curVideoURL.isEmpty && !fallbackTitle.isEmpty)
+            ? fallbackTitle
+            : (!typed.isEmpty ? String(typed.prefix(24)) : (!lastZh.isEmpty ? String(lastZh.prefix(24)) : fallbackTitle))
         saveTypePlatformDraft = (platform == .douyin) ? "douyin" : "bilibili"
+        saveTypeURLDraft = curVideoURL
         showSaveTypeSheet = true
     }
 
     private func openSaveVideoTypeSheetFromVideoTitle(_ title: String) {
         let kw = extractVideoGenreKeyword(from: title)
         let lastZh = lastBuiltZhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let curPage = biliWeb.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
         saveTypeQueryDraft = !lastZh.isEmpty ? lastZh : kw
         saveTypeLabelDraft = !kw.isEmpty ? kw : String(saveTypeQueryDraft.prefix(24))
         saveTypePlatformDraft = (platform == .douyin) ? "douyin" : "bilibili"
+        saveTypeURLDraft = (curPage.hasPrefix("http://") || curPage.hasPrefix("https://")) ? curPage : ""
         showSaveTypeSheet = true
     }
 
-    private func runSavedVideoType(_ saved: SavedVideoType) {
+    private func runSavedVideoType(_ saved: SavedVideoType, forceKeywordSearch: Bool = false) {
         if saved.platformRaw == "douyin" {
             platform = .douyin
         } else if saved.platformRaw == "bilibili" {
             platform = .bilibili
         }
+
+        // Nếu có lưu link video cũ (và không chọn tìm từ khóa), nhảy thẳng lại đúng trang xem video đó!
+        if !forceKeywordSearch,
+           let rawURL = saved.videoURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawURL.hasPrefix("http") {
+            let isBili = rawURL.contains("bilibili.com") || rawURL.contains("b23.tv")
+            if isBili {
+                platform = .bilibili
+                if let r = rawURL.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
+                    let bv = String(rawURL[r])
+                    playBilibiliByID(bvid: bv, title: saved.label, pushHistory: true)
+                } else {
+                    closeInlineBiliPlayer(navigateBackIfVideo: false)
+                    biliWeb.loadURL(rawURL)
+                }
+            } else {
+                platform = .douyin
+                douyinWeb.loadURL(rawURL)
+            }
+            downloadMessage = "▶️ Đã mở lại video đã lưu: \(saved.label)"
+            return
+        }
+
         searchText = saved.zhQuery
         let hasCJK = saved.zhQuery.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         if hasCJK {
@@ -2160,10 +2233,16 @@ struct DouyinBrowserView: View {
                 Section(header: Text("Tên gợi nhớ (hiển thị trên nút)")) {
                     TextField("VD: Quái đàm hài, Ngôn tình 2D...", text: $saveTypeLabelDraft)
                 }
-                Section(header: Text("Từ khóa tìm kiếm (tiếng Trung hoặc Việt)")) {
+                Section(header: Text("Link video đã lưu (ấn lại mở đúng video này)")) {
+                    TextField("Tự động điền khi đang xem video (hoặc dán link)", text: $saveTypeURLDraft)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                }
+                Section(header: Text("Từ khóa tìm kiếm kèm theo")) {
                     TextField("VD: 沙雕动画 规则怪谈 合集", text: $saveTypeQueryDraft)
                 }
-                Section(header: Text("Tìm mặc định trên")) {
+                Section(header: Text("Nền tảng")) {
                     Picker("Nền tảng", selection: $saveTypePlatformDraft) {
                         Text("Tất cả").tag("all")
                         Text("Douyin").tag("douyin")
@@ -2176,22 +2255,26 @@ struct DouyinBrowserView: View {
                         savedTypesStore.add(
                             label: saveTypeLabelDraft,
                             zhQuery: saveTypeQueryDraft,
-                            platformRaw: saveTypePlatformDraft
+                            platformRaw: saveTypePlatformDraft,
+                            videoURL: saveTypeURLDraft
                         )
                         showSaveTypeSheet = false
-                        downloadMessage = "⭐ Đã lưu dạng video: \(saveTypeLabelDraft.isEmpty ? saveTypeQueryDraft : saveTypeLabelDraft)"
+                        let hasLink = saveTypeURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("http")
+                        downloadMessage = hasLink
+                            ? "▶️ Đã lưu video & link: \(saveTypeLabelDraft.isEmpty ? saveTypeQueryDraft : saveTypeLabelDraft)"
+                            : "⭐ Đã lưu dạng video: \(saveTypeLabelDraft.isEmpty ? saveTypeQueryDraft : saveTypeLabelDraft)"
                     } label: {
                         HStack {
                             Spacer()
-                            Label("Lưu dạng video này", systemImage: "bookmark.fill")
+                            Label(saveTypeURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("http") ? "Lưu video & từ khóa này" : "Lưu dạng video này", systemImage: "bookmark.fill")
                                 .font(.headline)
                             Spacer()
                         }
                     }
-                    .disabled(saveTypeQueryDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(saveTypeQueryDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !saveTypeURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("http"))
                 }
             }
-            .navigationTitle("Lưu dạng video")
+            .navigationTitle("Lưu video / Dạng video")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -2210,9 +2293,9 @@ struct DouyinBrowserView: View {
                         Image(systemName: "bookmark.slash")
                             .font(.largeTitle)
                             .foregroundColor(.secondary)
-                        Text("Chưa lưu dạng video nào.")
+                        Text("Chưa lưu video hoặc dạng nào.")
                             .font(.headline)
-                        Text("Gõ từ khóa hoặc mở video bạn thích, rồi bấm biểu tượng dấu trang (🔖) để lưu lại tìm nhanh về sau.")
+                        Text("Đang xem video hay tìm kiếm, bấm dấu trang (🔖) để lưu luôn link video và từ khóa — sau ấn lại mở ngay trang xem video cũ.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -2221,7 +2304,7 @@ struct DouyinBrowserView: View {
                             showSavedTypesManager = false
                             openSaveVideoTypeSheetFromCurrentContext()
                         } label: {
-                            Label("Thêm dạng video mới", systemImage: "plus.circle.fill")
+                            Label("Thêm mục mới", systemImage: "plus.circle.fill")
                                 .font(.headline)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 10)
@@ -2239,25 +2322,57 @@ struct DouyinBrowserView: View {
                                 runSavedVideoType(saved)
                             } label: {
                                 HStack(spacing: 10) {
-                                    Image(systemName: "star.fill")
-                                        .foregroundColor(.orange)
+                                    Image(systemName: saved.hasVideoURL ? "play.circle.fill" : "star.fill")
+                                        .font(.title3)
+                                        .foregroundColor(saved.hasVideoURL ? .pink : .orange)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(saved.label)
                                             .font(.subheadline.weight(.bold))
                                             .foregroundColor(.primary)
-                                        Text(saved.zhQuery)
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
                                             .lineLimit(1)
+                                        if saved.hasVideoURL {
+                                            Text(saved.videoURL ?? "")
+                                                .font(.caption2)
+                                                .foregroundColor(.cyan)
+                                                .lineLimit(1)
+                                        }
+                                        if !saved.zhQuery.isEmpty {
+                                            Text(saved.zhQuery)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
                                     }
                                     Spacer()
-                                    Text(saved.platformRaw == "douyin" ? "Douyin" : (saved.platformRaw == "bilibili" ? "Bili" : "Tất cả"))
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(Color(UIColor.tertiarySystemBackground))
-                                        .foregroundColor(saved.platformRaw == "douyin" ? .cyan : (saved.platformRaw == "bilibili" ? .pink : .yellow))
-                                        .clipShape(Capsule())
+                                    VStack(alignment: .trailing, spacing: 3) {
+                                        Text(saved.platformRaw == "douyin" ? "Douyin" : (saved.platformRaw == "bilibili" ? "Bili" : "Tất cả"))
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color(UIColor.tertiarySystemBackground))
+                                            .foregroundColor(saved.platformRaw == "douyin" ? .cyan : (saved.platformRaw == "bilibili" ? .pink : .yellow))
+                                            .clipShape(Capsule())
+                                        if saved.hasVideoURL {
+                                            Text("Mở video")
+                                                .font(.system(size: 9, weight: .semibold))
+                                                .foregroundColor(.pink)
+                                        }
+                                    }
+                                }
+                            }
+                            .contextMenu {
+                                if saved.hasVideoURL && !saved.zhQuery.isEmpty {
+                                    Button {
+                                        showSavedTypesManager = false
+                                        runSavedVideoType(saved, forceKeywordSearch: true)
+                                    } label: {
+                                        Label("Tìm theo từ khóa", systemImage: "magnifyingglass")
+                                    }
+                                }
+                                Button(role: .destructive) {
+                                    savedTypesStore.remove(id: saved.id)
+                                } label: {
+                                    Label("Xóa mục này", systemImage: "trash")
                                 }
                             }
                         }
@@ -2268,7 +2383,7 @@ struct DouyinBrowserView: View {
                     }
                 }
             }
-            .navigationTitle("Dạng video đã lưu (\(savedTypesStore.items.count))")
+            .navigationTitle("Đã lưu (\(savedTypesStore.items.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {

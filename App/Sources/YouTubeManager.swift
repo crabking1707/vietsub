@@ -819,6 +819,18 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             let normImg = UIGraphicsImageRenderer(size: targetSz, format: normFmt).image { _ in
                 customImg.draw(in: CGRect(x: (targetSz.width - drawW) / 2, y: (targetSz.height - drawH) / 2, width: drawW, height: drawH))
             }
+            // Khi người dùng nhập ảnh bìa có sẵn từ Thư viện Ảnh (và không bấm tạo lại bằng AI),
+            // giữ nguyên 100% ảnh gốc chuẩn 1280x720 — KHÔNG vẽ đè chữ/nhãn lên làm bị chồng!
+            if !forceAIEnhance {
+                if let jpgData = normImg.jpegData(compressionQuality: 0.92) {
+                    try? jpgData.write(to: outputURL, options: .atomic)
+                    return ThumbnailGenerationResult(
+                        url: outputURL,
+                        usedAI: false,
+                        statusMessage: "Đã giữ nguyên ảnh gốc từ Thư viện (không chèn chữ đè)."
+                    )
+                }
+            }
             bestCG = normImg.cgImage
         }
 
