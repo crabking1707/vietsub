@@ -5950,8 +5950,8 @@ final class VideoProcessingEngine: ObservableObject {
         let stripBottomY = max(0, renderSize.height * (1.0 - blurTopRatio - blurHeightRatio) - 10)
         let stripH = min(renderSize.height - stripBottomY, renderSize.height * blurHeightRatio + 20)
         let stripRect = CGRect(x: 0, y: stripBottomY, width: renderSize.width, height: stripH)
-        let pillMaskCI = Self.makePillMaskCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio).cropped(to: stripRect)
-        let watermarkCI = watermarkText.isEmpty ? nil : Self.makeWatermarkCIImage(size: renderSize, text: watermarkText, xRatio: watermarkXRatio, yRatio: watermarkYRatio)
+        let pillMaskCI = await Self.makePillMaskCIImage(size: renderSize, topRatio: blurTopRatio, heightRatio: blurHeightRatio).cropped(to: stripRect)
+        let watermarkCI = watermarkText.isEmpty ? nil : await Self.makeWatermarkCIImage(size: renderSize, text: watermarkText, xRatio: watermarkXRatio, yRatio: watermarkYRatio)
 
         try await Task.detached(priority: .userInitiated) {
             let ciOpts: [CIContextOption: Any] = [
