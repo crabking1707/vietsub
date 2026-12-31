@@ -5486,108 +5486,178 @@ final class VideoProcessingEngine: ObservableObject {
         workDir: URL,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async throws {
-        guard let renderURL = URL(string: serverURL + "/render") else {
+        guard let initURL = URL(string: serverURL + "/init") else {
             throw NSError(domain: "LaptopRender", code: 1, userInfo: [NSLocalizedDescriptionKey: "Địa chỉ Laptop không hợp lệ."])
         }
 
-        // Write SRT file locally
+        // Dedicated high-throughput LAN URLSession (zero cache, 6 parallel sockets, no cookie overhead)
+        let lanCfg = URLSessionConfiguration.ephemeral
+        lanCfg.httpMaximumConnectionsPerHost = 6
+        lanCfg.timeoutIntervalForRequest = 120
+        lanCfg.timeoutIntervalForResource = 1800
+        lanCfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        lanCfg.urlCache = nil
+        lanCfg.httpShouldSetCookies = false
+        lanCfg.httpCookieStorage = nil
+        let lanSession = URLSession(configuration: lanCfg)
+        defer { lanSession.finishTasksAndInvalidate() }
+
+        // Build SRT text in memory (tiny, < 500 KB even for 5,000 lines)
         var srtLines: [String] = []
+        srtLines.reserveCapacity(segments.count)
         for (idx, seg) in segments.enumerated() {
             let txt = (seg.vietnameseText.isEmpty ? seg.sourceText : seg.vietnameseText).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !txt.isEmpty else { continue }
             srtLines.append("\(idx + 1)\n\(formatSRTTimestamp(seg.start)) --> \(formatSRTTimestamp(seg.end))\n\(txt)\n")
         }
-        let srtData = srtLines.joined(separator: "\n").data(using: .utf8) ?? Data()
+        let srtText = srtLines.joined(separator: "\n")
 
-        let cfgDict: [String: Any] = [
-            "watermarkText": watermarkText,
-            "watermarkXRatio": watermarkXRatio,
-            "watermarkYRatio": watermarkYRatio,
-            "bgmVolume": Double(bgmVolume),
-            "blurTopRatio": blurTopRatio,
-            "blurHeightRatio": blurHeightRatio,
-            "targetVideoSpeed": targetVideoSpeed,
-            "useFullHD": useFullHD,
-            "voice": voice,
-            "speechRate": Double(speechRate)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: videoURL.path)
+        let fileSize = (fileAttrs[.size] as? Int64) ?? 0
+        guard fileSize > 0 else {
+            throw NSError(domain: "LaptopRender", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không đọc được dung lượng video gốc."])
+        }
+
+        // 1. Instant /init (sends config + SRT text in <50ms, pre-allocates input.mp4 on laptop)
+        let chunkSize: Int64 = 8 * 1024 * 1024 // 8 MB per parallel chunk
+        let totalParts = Int((fileSize + chunkSize - 1) / chunkSize)
+        let initPayload: [String: Any] = [
+            "filename": videoURL.lastPathComponent,
+            "file_size": fileSize,
+            "total_parts": totalParts,
+            "srt": srtText,
+            "config": [
+                "watermarkText": watermarkText,
+                "watermarkXRatio": watermarkXRatio,
+                "watermarkYRatio": watermarkYRatio,
+                "bgmVolume": Double(bgmVolume),
+                "blurTopRatio": blurTopRatio,
+                "blurHeightRatio": blurHeightRatio,
+                "targetVideoSpeed": targetVideoSpeed,
+                "useFullHD": useFullHD,
+                "voice": voice,
+                "speechRate": Double(speechRate)
+            ]
         ]
-        let cfgData = try JSONSerialization.data(withJSONObject: cfgDict)
+        var initReq = URLRequest(url: initURL)
+        initReq.httpMethod = "POST"
+        initReq.timeoutInterval = 30
+        initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
 
-        // Build streaming multipart/form-data body on disk so large 720MB-2GB videos never spike iPhone RAM
-        let boundary = "CuaVietsubBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let bodyFileURL = workDir.appendingPathComponent("laptop_upload_\(UUID().uuidString.prefix(6)).multipart")
-        defer { try? FileManager.default.removeItem(at: bodyFileURL) }
-
-        FileManager.default.createFile(atPath: bodyFileURL.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: bodyFileURL)
-        func writeStr(_ s: String) {
-            if let d = s.data(using: .utf8) { fh.write(d) }
-        }
-        // config field
-        writeStr("--\(boundary)\r\nContent-Disposition: form-data; name=\"config\"\r\nContent-Type: application/json\r\n\r\n")
-        fh.write(cfgData)
-        writeStr("\r\n")
-        // srt file
-        writeStr("--\(boundary)\r\nContent-Disposition: form-data; name=\"srt\"; filename=\"vietsub.srt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
-        fh.write(srtData)
-        writeStr("\r\n")
-        // video file (streamed in 4MB chunks)
-        writeStr("--\(boundary)\r\nContent-Disposition: form-data; name=\"video\"; filename=\"\(videoURL.lastPathComponent)\"\r\nContent-Type: video/mp4\r\n\r\n")
-        let reader = try FileHandle(forReadingFrom: videoURL)
-        defer { try? reader.close() }
-        while true {
-            let chunk = reader.readData(ofLength: 4 * 1024 * 1024)
-            if chunk.isEmpty { break }
-            fh.write(chunk)
-        }
-        writeStr("\r\n--\(boundary)--\r\n")
-        try fh.close()
-
-        var req = URLRequest(url: renderURL)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 600
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-
-        onProgress(0.08, "💻 Đang tải video & SRT lên Laptop qua Wi-Fi...")
-        let (respData, resp) = try await URLSession.shared.upload(for: req, fromFile: bodyFileURL)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
-              let jobID = json["job_id"] as? String, !jobID.isEmpty else {
-            let msg = String(data: respData, encoding: .utf8) ?? "Không nhận được job_id từ Laptop."
+        onProgress(0.03, "⚡ Đang kết nối Laptop (chế độ đẩy 4 luồng siêu tốc)...")
+        let (initData, initResp) = try await lanSession.data(for: initReq)
+        guard let initHTTP = initResp as? HTTPURLResponse, (200...299).contains(initHTTP.statusCode),
+              let initJSON = try? JSONSerialization.jsonObject(with: initData) as? [String: Any],
+              let jobID = initJSON["job_id"] as? String, !jobID.isEmpty else {
+            let msg = String(data: initData, encoding: .utf8) ?? "Laptop chưa hỗ trợ /init — hãy cập nhật Laptop Server v3."
             throw NSError(domain: "LaptopRender", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
         }
 
-        // Poll /status/<job_id>
-        guard let statusURL = URL(string: serverURL + "/status/" + jobID),
-              let downloadURL = URL(string: serverURL + "/download/" + jobID) else {
-            throw NSError(domain: "LaptopRender", code: 3, userInfo: [NSLocalizedDescriptionKey: "URL trạng thái Laptop không hợp lệ."])
+        // 2. Parallel 4-stream raw binary chunk upload straight from videoURL (ZERO temp file copy on iPhone!)
+        let uploadStart = Date()
+        let maxConcurrency = 4
+        var uploadedBytes: Int64 = 0
+        var nextPart = 0
+
+        try await withThrowingTaskGroup(of: Int64.self) { group in
+            func enqueue(_ partIdx: Int) {
+                let offset = Int64(partIdx) * chunkSize
+                let length = Int(min(chunkSize, fileSize - offset))
+                group.addTask {
+                    try Task.checkCancellation()
+                    let fh = try FileHandle(forReadingFrom: videoURL)
+                    defer { try? fh.close() }
+                    try fh.seek(toOffset: UInt64(offset))
+                    let data = fh.readData(ofLength: length)
+                    guard let partURL = URL(string: "\(serverURL)/upload_chunk/\(jobID)/\(partIdx)?offset=\(offset)") else {
+                        throw NSError(domain: "LaptopRender", code: 3, userInfo: [NSLocalizedDescriptionKey: "URL upload_chunk không hợp lệ."])
+                    }
+                    var lastErr: Error?
+                    for attempt in 0..<3 {
+                        try Task.checkCancellation()
+                        var req = URLRequest(url: partURL)
+                        req.httpMethod = "PUT"
+                        req.timeoutInterval = 120
+                        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                        do {
+                            let (_, resp) = try await lanSession.upload(for: req, from: data)
+                            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                                return Int64(data.count)
+                            }
+                            lastErr = NSError(domain: "LaptopRender", code: 4, userInfo: [NSLocalizedDescriptionKey: "Lỗi gửi mảnh \(partIdx + 1)/\(totalParts)."])
+                        } catch {
+                            lastErr = error
+                        }
+                        if attempt < 2 {
+                            try? await Task.sleep(nanoseconds: 400_000_000)
+                        }
+                    }
+                    throw lastErr ?? NSError(domain: "LaptopRender", code: 4, userInfo: [NSLocalizedDescriptionKey: "Mất kết nối Wi-Fi khi đẩy video sang Laptop."])
+                }
+            }
+
+            while nextPart < min(maxConcurrency, totalParts) {
+                enqueue(nextPart)
+                nextPart += 1
+            }
+
+            while let bytesSent = try await group.next() {
+                uploadedBytes += bytesSent
+                let frac = min(1.0, Double(uploadedBytes) / Double(fileSize))
+                let elapsed = max(0.2, Date().timeIntervalSince(uploadStart))
+                let mbps = (Double(uploadedBytes) / 1_048_576.0) / elapsed
+                let pct = Int((frac * 100.0).rounded())
+                onProgress(0.04 + frac * 0.16, String(format: "⚡ Đang đẩy video sang Laptop (4 luồng): %d%% • %.1f MB/s", pct, mbps))
+                if nextPart < totalParts {
+                    enqueue(nextPart)
+                    nextPart += 1
+                }
+            }
         }
 
+        // 3. Trigger /start/<job_id>
+        guard let startURL = URL(string: serverURL + "/start/" + jobID),
+              let statusURL = URL(string: serverURL + "/status/" + jobID),
+              let downloadURL = URL(string: serverURL + "/download/" + jobID) else {
+            throw NSError(domain: "LaptopRender", code: 5, userInfo: [NSLocalizedDescriptionKey: "URL điều khiển Laptop không hợp lệ."])
+        }
+        var startReq = URLRequest(url: startURL)
+        startReq.httpMethod = "POST"
+        startReq.timeoutInterval = 30
+        let (stData, stResp) = try await lanSession.data(for: startReq)
+        guard let stHTTP = stResp as? HTTPURLResponse, (200...299).contains(stHTTP.statusCode) else {
+            let msg = String(data: stData, encoding: .utf8) ?? "Không thể khởi chạy render trên Laptop."
+            throw NSError(domain: "LaptopRender", code: 6, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+
+        // 4. Poll /status/<job_id>
         while true {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 2_000_000_000)
             var sReq = URLRequest(url: statusURL)
             sReq.timeoutInterval = 15
-            let (sData, _) = try await URLSession.shared.data(for: sReq)
+            let (sData, _) = try await lanSession.data(for: sReq)
             guard let sObj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] else { continue }
             let st = (sObj["status"] as? String) ?? "running"
             let pVal = (sObj["progress"] as? Double) ?? 0.2
             let msg = (sObj["message"] as? String) ?? "Laptop đang dựng video..."
-            onProgress(0.10 + max(0, min(1, pVal)) * 0.80, "💻 \(msg)")
+            onProgress(0.20 + max(0, min(1, pVal)) * 0.72, "💻 \(msg)")
             if st == "done" {
                 break
             } else if st == "error" {
                 let errTxt = (sObj["error"] as? String) ?? "Laptop báo lỗi khi xuất video."
-                throw NSError(domain: "LaptopRender", code: 4, userInfo: [NSLocalizedDescriptionKey: errTxt])
+                throw NSError(domain: "LaptopRender", code: 7, userInfo: [NSLocalizedDescriptionKey: errTxt])
             }
         }
 
-        onProgress(0.92, "💻 Đang nhận file MP4 hoàn chỉnh từ Laptop về iPhone...")
+        // 5. Download finished MP4 over LAN
+        onProgress(0.93, "⚡ Đang tải file MP4 hoàn chỉnh từ Laptop về iPhone...")
         var dReq = URLRequest(url: downloadURL)
-        dReq.timeoutInterval = 600
-        let (tmpFile, dResp) = try await URLSession.shared.download(for: dReq)
+        dReq.timeoutInterval = 1200
+        let (tmpFile, dResp) = try await lanSession.download(for: dReq)
         guard let dHTTP = dResp as? HTTPURLResponse, (200...299).contains(dHTTP.statusCode) else {
-            throw NSError(domain: "LaptopRender", code: 5, userInfo: [NSLocalizedDescriptionKey: "Không tải được file MP4 từ Laptop."])
+            throw NSError(domain: "LaptopRender", code: 8, userInfo: [NSLocalizedDescriptionKey: "Không tải được file MP4 từ Laptop."])
         }
         try? FileManager.default.removeItem(at: outputURL)
         try FileManager.default.moveItem(at: tmpFile, to: outputURL)
