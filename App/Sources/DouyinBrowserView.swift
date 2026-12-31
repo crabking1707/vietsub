@@ -176,14 +176,42 @@ final class DouyinWebController: NSObject, ObservableObject, WKScriptMessageHand
 
     func fetchCookieHeader(for urlString: String) async -> String {
         guard let wv = webView, let targetHost = URL(string: urlString)?.host?.lowercased() else { return "" }
+        let isBili = targetHost.contains("bilibili") || targetHost.contains("bilivideo")
+        let isDouyin = targetHost.contains("douyin") || targetHost.contains("iesdouyin")
         return await withCheckedContinuation { cont in
             DispatchQueue.main.async {
                 wv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                    let matched = cookies.filter { c in
+                    var byName: [String: HTTPCookie] = [:]
+                    for c in cookies {
                         let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                        return targetHost.hasSuffix(dom) || dom.contains("douyin") || dom.contains("bilibili")
+                        let ok: Bool
+                        if isBili {
+                            ok = dom.contains("bilibili.com") || dom.contains("bilivideo.com") || targetHost.hasSuffix(dom)
+                        } else if isDouyin {
+                            ok = dom.contains("douyin") || dom.contains("iesdouyin") || targetHost.hasSuffix(dom)
+                        } else {
+                            ok = targetHost.hasSuffix(dom)
+                        }
+                        guard ok, !c.name.isEmpty, !c.value.isEmpty else { continue }
+                        if let existing = byName[c.name] {
+                            // Prefer root domain cookie (e.g. .bilibili.com) or newer expiry
+                            let newIsRoot = c.domain.lowercased() == ".bilibili.com"
+                            let oldIsRoot = existing.domain.lowercased() == ".bilibili.com"
+                            if newIsRoot && !oldIsRoot {
+                                byName[c.name] = c
+                            } else if newIsRoot == oldIsRoot {
+                                let newExp = c.expiresDate ?? Date.distantFuture
+                                let oldExp = existing.expiresDate ?? Date.distantPast
+                                if newExp >= oldExp { byName[c.name] = c }
+                            }
+                        } else {
+                            byName[c.name] = c
+                        }
                     }
-                    let header = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                    let header = byName.values
+                        .sorted { $0.name < $1.name }
+                        .map { "\($0.name)=\($0.value)" }
+                        .joined(separator: "; ")
                     cont.resume(returning: header)
                 }
             }
@@ -1078,6 +1106,8 @@ private final class BiliLocalDASHProxy {
         var upstreamReq = URLRequest(url: spec.upstreamURL)
         // Bilibili CDN frequently rejects HEAD with 403; translate HEAD -> GET Range: bytes=0-0 and return real Content-Length
         upstreamReq.httpMethod = "GET"
+        upstreamReq.httpShouldHandleCookies = false
+        upstreamReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         upstreamReq.timeoutInterval = 30
         for (k, v) in spec.headers {
             upstreamReq.setValue(v, forHTTPHeaderField: k)
@@ -1113,6 +1143,9 @@ private final class BiliProxyRelay: NSObject, URLSessionDataDelegate, URLSession
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 3600
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         self.session = s
         conn.stateUpdateHandler = { [weak self] st in
@@ -1288,11 +1321,19 @@ private actor BiliWBISigner {
             return cachedMixinKey
         }
         guard let url = URL(string: "https://api.bilibili.com/x/web-interface/nav") else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let sess = URLSession(configuration: cfg)
+        defer { sess.finishTasksAndInvalidate() }
         var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpShouldHandleCookies = false
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
         if !cookieHeader.isEmpty { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        guard let (data, _) = try? await sess.data(for: req),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any],
               let wbiImg = d["wbi_img"] as? [String: Any],
@@ -2944,9 +2985,10 @@ struct DouyinBrowserView: View {
                         if d.isFinite && d > 1 { actualLoadedDuration = d }
                     }
                 }
-                // Ưu tiên 3: MP4 đơn đầy đủ thời lượng
+                // Ưu tiên 3: MP4 đơn đầy đủ thời lượng (qua proxy cục bộ để giữ nguyên Cookie SESSDATA + Referer qua 302 redirect)
                 if readyItem == nil, let fullMP4 = stream.directMP4URLs.first, let url = URL(string: fullMP4) {
-                    let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                    let playURL = BiliLocalDASHProxy.shared.registerSingle(mediaURL: url, contentType: "video/mp4", ext: "mp4", headers: headers) ?? url
+                    let asset = AVURLAsset(url: playURL, options: playURL == url ? ["AVURLAssetHTTPHeaderFieldsKey": headers] : nil)
                     readyItem = AVPlayerItem(asset: asset)
                     detectedURLForUI = fullMP4
                 }
@@ -3539,14 +3581,25 @@ struct DouyinBrowserView: View {
         guard let viewURL = URL(string: "https://api.bilibili.com/x/web-interface/view?\(queryParam)") else {
             throw NSError(domain: "Bilibili", code: 2, userInfo: [NSLocalizedDescriptionKey: "URL API Bilibili không hợp lệ."])
         }
+        // Dùng URLSession riêng tắt httpCookieStorage & cache để Cookie SESSDATA từ WKWebView LUÔN được gửi chính xác (không bị URLSession.shared ghi đè hay dính cache 5:50 cũ!)
+        let biliCfg = URLSessionConfiguration.ephemeral
+        biliCfg.httpShouldSetCookies = false
+        biliCfg.httpCookieStorage = nil
+        biliCfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        biliCfg.urlCache = nil
+        let biliSession = URLSession(configuration: biliCfg)
+        defer { biliSession.finishTasksAndInvalidate() }
+
         var viewReq = URLRequest(url: viewURL)
         viewReq.timeoutInterval = 18
+        viewReq.httpShouldHandleCookies = false
+        viewReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         viewReq.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         viewReq.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
         viewReq.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
         if !enrichedCookie.isEmpty { viewReq.setValue(enrichedCookie, forHTTPHeaderField: "Cookie") }
 
-        let (viewData, _) = try await URLSession.shared.data(for: viewReq)
+        let (viewData, _) = try await biliSession.data(for: viewReq)
         guard let vJson = try JSONSerialization.jsonObject(with: viewData) as? [String: Any],
               let d = vJson["data"] as? [String: Any] else {
             throw NSError(domain: "Bilibili", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không lấy được thông tin video Bilibili Trung Quốc."])
@@ -3577,11 +3630,13 @@ struct DouyinBrowserView: View {
             guard let playAPI = URL(string: urlStr) else { return nil }
             var req = URLRequest(url: playAPI)
             req.timeoutInterval = 18
+            req.httpShouldHandleCookies = false
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             req.setValue(referer, forHTTPHeaderField: "Referer")
             req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
             if !enrichedCookie.isEmpty { req.setValue(enrichedCookie, forHTTPHeaderField: "Cookie") }
-            guard let (data, _) = try? await URLSession.shared.data(for: req),
+            guard let (data, _) = try? await biliSession.data(for: req),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let code = json["code"] as? Int, code == 0,
                   let pd = json["data"] as? [String: Any] else { return nil }
@@ -3594,10 +3649,12 @@ struct DouyinBrowserView: View {
             guard let htmlURL = URL(string: "https://www.bilibili.com/video/\(resolvedBvid)/\(pSuffix)") else { return nil }
             var req = URLRequest(url: htmlURL)
             req.timeoutInterval = 18
+            req.httpShouldHandleCookies = false
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
             req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
             if !enrichedCookie.isEmpty { req.setValue(enrichedCookie, forHTTPHeaderField: "Cookie") }
-            guard let (data, _) = try? await URLSession.shared.data(for: req),
+            guard let (data, _) = try? await biliSession.data(for: req),
                   let html = String(data: data, encoding: .utf8) else { return nil }
             let marker = "window.__playinfo__="
             guard let mRange = html.range(of: marker) else { return nil }
@@ -3681,6 +3738,41 @@ struct DouyinBrowserView: View {
                 }
             } else {
                 bestResult = candidate
+            }
+        }
+
+        // BƯỚC 0: WBI-signed PC MP4 gộp (fnval=1, platform=pc, high_quality=1, qn=80) — không dùng platform=html5 nên không bị cắt 5:50, iOS AVPlayer phát trực tiếp đủ 100%!
+        var wbiMP4Params: [String: String] = [
+            "cid": String(resolvedCid),
+            "qn": "80",
+            "fnval": "1",
+            "fnver": "0",
+            "fourk": "0",
+            "high_quality": "1",
+            "platform": "pc"
+        ]
+        if !resolvedBvid.isEmpty { wbiMP4Params["bvid"] = resolvedBvid }
+        else if let a = aid { wbiMP4Params["avid"] = a }
+        if let signedMP4Q = await BiliWBISigner.shared.signedQuery(params: wbiMP4Params, cookieHeader: enrichedCookie),
+           let pd = await queryPlayAPI("https://api.bilibili.com/x/player/wbi/playurl?\(signedMP4Q)", userAgent: desktopUA) {
+            let durlInfo = extractAllDurlSegments(pd)
+            if !durlInfo.segments.isEmpty {
+                let cand = BiliStreamResult(
+                    title: title,
+                    expectedDurationSec: expectedDurSec,
+                    resolvedDurationSec: durlInfo.totalSec,
+                    directMP4URLs: durlInfo.segments.count == 1 ? durlInfo.segments[0].urls : [],
+                    durlSegments: durlInfo.segments,
+                    dashVideoURLs: [],
+                    dashAudioURLs: [],
+                    fallbackMP4URLs: durlInfo.segments[0].urls,
+                    isPreviewTruncated: (minFullSec > 0 && durlInfo.totalSec > 1 && durlInfo.totalSec < minFullSec),
+                    sourceLabel: durlInfo.segments.count > 1 ? "WBI-PC-MP4(\(durlInfo.segments.count))" : "WBI-PC-MP4"
+                )
+                consider(cand)
+                if minFullSec == 0 || durlInfo.totalSec >= minFullSec {
+                    return cand
+                }
             }
         }
 
@@ -3779,10 +3871,10 @@ struct DouyinBrowserView: View {
 
         // BƯỚC 3: Thử API MP4 / FLV đa đoạn (GIỮ NGUYÊN TẤT CẢ các đoạn durl[0..N], không bao giờ bỏ đoạn!)
         let multiEndpoints: [(String, String, String)] = [
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&try_look=1", desktopUA, "PC-MP4"),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=0&try_look=1", desktopUA, "PC-FLV"),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua, "H5-720p"),
-            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=32&fnval=1&platform=html5", ua, "H5-480p")
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=80&fnval=1&high_quality=1&platform=pc", desktopUA, "PC-MP4-80"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&high_quality=1&platform=pc&try_look=1", desktopUA, "PC-MP4-64"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=0&platform=pc&try_look=1", desktopUA, "PC-FLV"),
+            ("https://api.bilibili.com/x/player/playurl?\(playParam)&cid=\(resolvedCid)&qn=64&fnval=1&platform=html5&high_quality=1", ua, "H5-720p")
         ]
         for (epURL, epUA, label) in multiEndpoints {
             if let pd = await queryPlayAPI(epURL, userAgent: epUA) {
