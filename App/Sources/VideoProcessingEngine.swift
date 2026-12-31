@@ -568,9 +568,9 @@ final class VideoProcessingEngine: ObservableObject {
                                     // Tự trích riêng đoạn [chunkStart, chunkStart + chunkDur] sang MP4 phẳng rồi dựng lại (không cần tải lại video)
                                     if isCursorError {
                                         await MainActor.run {
-                                            self.statusDetail = "Đang làm phẳng đoạn \(chunkIndex + 1)/\(totalChunks) để sửa lỗi con trỏ mẫu..."
+                                            self.statusDetail = "Đang làm phẳng đoạn \(chunkIdx + 1)/\(totalChunks) để sửa lỗi con trỏ mẫu..."
                                         }
-                                        let flatURL = chunkDir.appendingPathComponent("flat_src_\(chunkIndex).mp4")
+                                        let flatURL = chunkDir.appendingPathComponent("flat_src_\(chunkIdx).mp4")
                                         defer { try? FileManager.default.removeItem(at: flatURL) }
                                         let cleanURL = try await self.sanitizeChunkToFlatMP4(
                                             sourceURL: videoURL,
@@ -639,9 +639,9 @@ final class VideoProcessingEngine: ObservableObject {
                                         } catch {
                                             if Task.isCancelled { throw CancellationError() }
                                             await MainActor.run {
-                                                self.statusDetail = "Đang làm phẳng đoạn \(chunkIndex + 1)/\(totalChunks) để thử lại an toàn..."
+                                                self.statusDetail = "Đang làm phẳng đoạn \(chunkIdx + 1)/\(totalChunks) để thử lại an toàn..."
                                             }
-                                            let flatURL = chunkDir.appendingPathComponent("flat_retry_\(chunkIndex).mp4")
+                                            let flatURL = chunkDir.appendingPathComponent("flat_retry_\(chunkIdx).mp4")
                                             defer { try? FileManager.default.removeItem(at: flatURL) }
                                             let cleanURL = try await self.sanitizeChunkToFlatMP4(
                                                 sourceURL: videoURL,
