@@ -1490,6 +1490,78 @@ private struct BiliThumbImage: View {
     }
 }
 
+private struct DouyinLoginWebView: UIViewRepresentable {
+    let urlString: String
+    let desktopMode: Bool
+    let onCookiesChanged: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCookiesChanged: onCookiesChanged)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = context.coordinator
+        wv.allowsBackForwardNavigationGestures = true
+        wv.customUserAgent = desktopMode
+            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+            : "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        context.coordinator.lastLoadedURL = urlString
+        context.coordinator.lastDesktopMode = desktopMode
+        if let u = URL(string: urlString) {
+            wv.load(URLRequest(url: u))
+        }
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.lastDesktopMode != desktopMode || context.coordinator.lastLoadedURL != urlString {
+            context.coordinator.lastDesktopMode = desktopMode
+            context.coordinator.lastLoadedURL = urlString
+            uiView.customUserAgent = desktopMode
+                ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+                : "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+            if let u = URL(string: urlString) {
+                uiView.load(URLRequest(url: u))
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onCookiesChanged: () -> Void
+        var lastLoadedURL: String = ""
+        var lastDesktopMode: Bool = false
+
+        init(onCookiesChanged: @escaping () -> Void) {
+            self.onCookiesChanged = onCookiesChanged
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let url = navigationAction.request.url {
+                let scheme = (url.scheme ?? "").lowercased()
+                let host = (url.host ?? "").lowercased()
+                if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+                    decisionHandler(.cancel)
+                    return
+                }
+                if host.contains("apps.apple.com") || host.contains("itunes.apple.com") {
+                    decisionHandler(.cancel)
+                    return
+                }
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            onCookiesChanged()
+        }
+    }
+}
+
 struct DouyinBrowserView: View {
     @EnvironmentObject var storage: FileStorageManager
     @EnvironmentObject var settings: AppSettings
@@ -1532,6 +1604,9 @@ struct DouyinBrowserView: View {
     @StateObject private var savedTypesStore = SavedVideoTypeStore.shared
     @State private var showSaveTypeSheet: Bool = false
     @State private var showSavedTypesManager: Bool = false
+    @State private var showDouyinLoginSheet: Bool = false
+    @State private var isDouyinLoggedIn: Bool = false
+    @State private var douyinLoginDesktopMode: Bool = false
     @State private var saveTypeLabelDraft: String = ""
     @State private var saveTypeQueryDraft: String = ""
     @State private var saveTypePlatformDraft: String = "all"
@@ -1614,6 +1689,26 @@ struct DouyinBrowserView: View {
                                 .padding(8)
                                 .background(Color(UIColor.tertiarySystemBackground))
                                 .clipShape(Circle())
+                        }
+
+                        if platform == .douyin {
+                            Button {
+                                showDouyinLoginSheet = true
+                                refreshDouyinLoginStatus()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isDouyinLoggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle.badge.plus")
+                                        .font(.caption.weight(.bold))
+                                    Text(isDouyinLoggedIn ? "Đã ĐN" : "Đăng nhập")
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 8)
+                                .background(isDouyinLoggedIn ? Color.green.opacity(0.22) : Color.cyan.opacity(0.22))
+                                .foregroundColor(isDouyinLoggedIn ? .green : .cyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
                         }
 
                         HStack(spacing: 6) {
@@ -1966,6 +2061,12 @@ struct DouyinBrowserView: View {
                 if newPlatform != .bilibili {
                     inlineBiliPlayer?.pause()
                 }
+                if newPlatform == .douyin {
+                    refreshDouyinLoginStatus()
+                }
+            }
+            .onAppear {
+                refreshDouyinLoginStatus()
             }
             .onDisappear {
                 inlineBiliLoadTask?.cancel()
@@ -1982,6 +2083,14 @@ struct DouyinBrowserView: View {
             }
             .sheet(isPresented: $showSavedTypesManager) {
                 savedVideoTypesManagerSheet
+            }
+            .sheet(isPresented: $showDouyinLoginSheet, onDismiss: {
+                refreshDouyinLoginStatus()
+                if platform == .douyin {
+                    douyinWeb.webView?.reload()
+                }
+            }) {
+                douyinLoginSheetView
             }
             .sheet(isPresented: $showNativePreviewPlayer, onDismiss: {
                 nativePreviewPlayer?.pause()
@@ -2300,11 +2409,20 @@ struct DouyinBrowserView: View {
     private func openSaveVideoTypeSheetFromVideoTitle(_ title: String) {
         let kw = extractVideoGenreKeyword(from: title)
         let lastZh = lastBuiltZhQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeBV = inlineBiliHistory.last?.bvid.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let curPage = biliWeb.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactBiliURL: String
+        if !activeBV.isEmpty {
+            exactBiliURL = "https://www.bilibili.com/video/\(activeBV)/"
+        } else if curPage.contains("bilibili.com/video/") || curPage.contains("b23.tv/") {
+            exactBiliURL = curPage
+        } else {
+            exactBiliURL = ""
+        }
         saveTypeQueryDraft = !lastZh.isEmpty ? lastZh : kw
         saveTypeLabelDraft = !kw.isEmpty ? kw : String(saveTypeQueryDraft.prefix(24))
         saveTypePlatformDraft = (platform == .douyin) ? "douyin" : "bilibili"
-        saveTypeURLDraft = (curPage.hasPrefix("http://") || curPage.hasPrefix("https://")) ? curPage : ""
+        saveTypeURLDraft = exactBiliURL
         showSaveTypeSheet = true
     }
 
@@ -2343,6 +2461,105 @@ struct DouyinBrowserView: View {
             openPlatformSearch(zhQuery: saved.zhQuery)
         } else {
             performSearch()
+        }
+    }
+
+    private var douyinLoginSheetView: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: isDouyinLoggedIn ? "checkmark.circle.fill" : "person.crop.circle")
+                        .foregroundColor(isDouyinLoggedIn ? .green : .cyan)
+                    Text(isDouyinLoggedIn ? "Đã đăng nhập tài khoản Douyin" : "Đăng nhập Douyin (SĐT / QR) — tự đồng bộ với trình duyệt")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(isDouyinLoggedIn ? .green : .secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        douyinLoginDesktopMode.toggle()
+                    } label: {
+                        Text(douyinLoginDesktopMode ? "Bản Mobile" : "Bản PC/QR")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.cyan.opacity(0.18))
+                            .foregroundColor(.cyan)
+                            .clipShape(Capsule())
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(UIColor.secondarySystemBackground))
+
+                DouyinLoginWebView(
+                    urlString: douyinLoginDesktopMode
+                        ? "https://www.douyin.com/user/self?from_tab_name=main"
+                        : "https://www.douyin.com/user/self",
+                    desktopMode: douyinLoginDesktopMode,
+                    onCookiesChanged: {
+                        refreshDouyinLoginStatus()
+                    }
+                )
+            }
+            .navigationTitle("Tài Khoản Douyin")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if isDouyinLoggedIn {
+                        Button("Đăng xuất") {
+                            logoutDouyinAccount()
+                        }
+                        .foregroundColor(.red)
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Xong") {
+                        refreshDouyinLoginStatus()
+                        showDouyinLoginSheet = false
+                    }
+                    .font(.headline)
+                }
+            }
+        }
+    }
+
+    private func refreshDouyinLoginStatus() {
+        let store = douyinWeb.webView?.configuration.websiteDataStore.httpCookieStore ?? WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { cookies in
+            let loggedIn = cookies.contains { c in
+                let dom = c.domain.lowercased()
+                guard dom.contains("douyin.com") || dom.contains("iesdouyin.com") else { return false }
+                let n = c.name.lowercased()
+                if (n == "sessionid" || n == "sessionid_ss" || n == "sid_tt" || n == "uid_tt") && !c.value.isEmpty {
+                    return true
+                }
+                if n == "passport_auth_status" && !c.value.isEmpty && c.value != "0" {
+                    return true
+                }
+                return false
+            }
+            DispatchQueue.main.async {
+                self.isDouyinLoggedIn = loggedIn
+            }
+        }
+    }
+
+    private func logoutDouyinAccount() {
+        let store = douyinWeb.webView?.configuration.websiteDataStore.httpCookieStore ?? WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { cookies in
+            let group = DispatchGroup()
+            for c in cookies {
+                let dom = c.domain.lowercased()
+                if dom.contains("douyin.com") || dom.contains("iesdouyin.com") {
+                    group.enter()
+                    store.delete(c) { group.leave() }
+                }
+            }
+            group.notify(queue: .main) {
+                self.isDouyinLoggedIn = false
+                self.downloadMessage = "Đã đăng xuất tài khoản Douyin."
+                self.douyinWeb.webView?.reload()
+            }
         }
     }
 
