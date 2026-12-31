@@ -388,7 +388,7 @@ final class VideoProcessingEngine: ObservableObject {
                     // FAST PATH C: ON-DEVICE ULTRA-TURBO (Single Dedicated HW H.264 720p 30fps
                     //              + Separate-Asset Background Prefetch -> Zero VideoToolbox Stall!)
                     // =========================================================================
-                    let effectiveChunkMins = chunkMinutes
+                    let effectiveChunkMins = (totalDuration > 3600) ? min(chunkMinutes, 5) : chunkMinutes
                     let chunkLen = Double(effectiveChunkMins * 60)
                     let totalChunks = max(1, Int(ceil(totalDuration / chunkLen)))
                     var exportedChunkURLs: [URL] = []
@@ -556,13 +556,34 @@ final class VideoProcessingEngine: ObservableObject {
                                 } catch {
                                     if Task.isCancelled { throw CancellationError() }
                                     let nsErr = error as NSError
-                                    // Nếu chế độ Turbo thất bại/kẹt cả 2 cách -> thử lại 1 lần với turboFastRender: false hoặc tốc độ an toàn
-                                    if turboRenderMode {
-                                        let safeAsset = AVURLAsset(url: videoURL)
-                                        return try await self.renderChunkTurbo(
-                                            sourceAsset: safeAsset,
+                                    let errMsg = nsErr.localizedDescription.lowercased()
+                                    let sampleCursorCodes: Set<Int> = [-11873, -11821, -11800, -11841, -11820, -16830, -12780]
+                                    let isCursorError = errMsg.contains("con trỏ")
+                                        || errMsg.contains("sample cursor")
+                                        || errMsg.contains("cursor")
+                                        || sampleCursorCodes.contains(nsErr.code)
+                                        || nsErr.domain == "CoreMediaErrorDomain"
+
+                                    // Nếu video gốc dài / Bilibili fMP4 lỗi "Con trỏ mẫu không hợp lệ":
+                                    // Tự trích riêng đoạn [chunkStart, chunkStart + chunkDur] sang MP4 phẳng rồi dựng lại (không cần tải lại video)
+                                    if isCursorError {
+                                        await MainActor.run {
+                                            self.statusDetail = "Đang làm phẳng đoạn \(chunkIndex + 1)/\(totalChunks) để sửa lỗi con trỏ mẫu..."
+                                        }
+                                        let flatURL = chunkDir.appendingPathComponent("flat_src_\(chunkIndex).mp4")
+                                        defer { try? FileManager.default.removeItem(at: flatURL) }
+                                        let cleanURL = try await self.sanitizeChunkToFlatMP4(
+                                            sourceURL: videoURL,
                                             chunkStart: chunkStart,
                                             chunkDuration: chunkDur,
+                                            outputURL: flatURL
+                                        )
+                                        let flatAsset = AVURLAsset(url: cleanURL)
+                                        let flatDur = max(0.5, (try? await flatAsset.load(.duration).seconds) ?? chunkDur)
+                                        return try await self.renderChunkTurbo(
+                                            sourceAsset: flatAsset,
+                                            chunkStart: 0.0,
+                                            chunkDuration: min(chunkDur, flatDur),
                                             segments: translated,
                                             chunkDir: chunkDir,
                                             outputURL: chunkOutURL,
@@ -574,7 +595,7 @@ final class VideoProcessingEngine: ObservableObject {
                                             blurHeightRatio: blurHeightRatio,
                                             useFullHD: useFullHD,
                                             slowDownVideoToMatchVoice: false,
-                                            uniformSlowSpeed: (slowDownVideo && nsErr.code == -11841) ? 0.78 : (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
+                                            uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
                                             customMusicURLs: customMusicURLs,
                                             customMusicVolume: customMusicVolume,
                                             musicGlobalOffset: globalOutputCursor,
@@ -582,6 +603,78 @@ final class VideoProcessingEngine: ObservableObject {
                                         ) { frac in
                                             Task { @MainActor in
                                                 self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                            }
+                                        }
+                                    }
+
+                                    // Nếu chế độ Turbo thất bại/kẹt cả 2 cách -> thử lại 1 lần với turboFastRender: false hoặc tốc độ an toàn
+                                    if turboRenderMode {
+                                        do {
+                                            let safeAsset = AVURLAsset(url: videoURL)
+                                            return try await self.renderChunkTurbo(
+                                                sourceAsset: safeAsset,
+                                                chunkStart: chunkStart,
+                                                chunkDuration: chunkDur,
+                                                segments: translated,
+                                                chunkDir: chunkDir,
+                                                outputURL: chunkOutURL,
+                                                watermarkText: showWatermark ? watermarkText : "",
+                                                watermarkXRatio: watermarkXRatio,
+                                                watermarkYRatio: watermarkYRatio,
+                                                bgmVolume: bgmVolume,
+                                                blurTopRatio: blurTopRatio,
+                                                blurHeightRatio: blurHeightRatio,
+                                                useFullHD: useFullHD,
+                                                slowDownVideoToMatchVoice: false,
+                                                uniformSlowSpeed: (slowDownVideo && nsErr.code == -11841) ? 0.78 : (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
+                                                customMusicURLs: customMusicURLs,
+                                                customMusicVolume: customMusicVolume,
+                                                musicGlobalOffset: globalOutputCursor,
+                                                turboFastRender: false
+                                            ) { frac in
+                                                Task { @MainActor in
+                                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                                }
+                                            }
+                                        } catch {
+                                            if Task.isCancelled { throw CancellationError() }
+                                            await MainActor.run {
+                                                self.statusDetail = "Đang làm phẳng đoạn \(chunkIndex + 1)/\(totalChunks) để thử lại an toàn..."
+                                            }
+                                            let flatURL = chunkDir.appendingPathComponent("flat_retry_\(chunkIndex).mp4")
+                                            defer { try? FileManager.default.removeItem(at: flatURL) }
+                                            let cleanURL = try await self.sanitizeChunkToFlatMP4(
+                                                sourceURL: videoURL,
+                                                chunkStart: chunkStart,
+                                                chunkDuration: chunkDur,
+                                                outputURL: flatURL
+                                            )
+                                            let flatAsset = AVURLAsset(url: cleanURL)
+                                            let flatDur = max(0.5, (try? await flatAsset.load(.duration).seconds) ?? chunkDur)
+                                            return try await self.renderChunkTurbo(
+                                                sourceAsset: flatAsset,
+                                                chunkStart: 0.0,
+                                                chunkDuration: min(chunkDur, flatDur),
+                                                segments: translated,
+                                                chunkDir: chunkDir,
+                                                outputURL: chunkOutURL,
+                                                watermarkText: showWatermark ? watermarkText : "",
+                                                watermarkXRatio: watermarkXRatio,
+                                                watermarkYRatio: watermarkYRatio,
+                                                bgmVolume: bgmVolume,
+                                                blurTopRatio: blurTopRatio,
+                                                blurHeightRatio: blurHeightRatio,
+                                                useFullHD: useFullHD,
+                                                slowDownVideoToMatchVoice: false,
+                                                uniformSlowSpeed: (targetVideoSpeed < 0.99 ? targetVideoSpeed : nil),
+                                                customMusicURLs: customMusicURLs,
+                                                customMusicVolume: customMusicVolume,
+                                                musicGlobalOffset: globalOutputCursor,
+                                                turboFastRender: false
+                                            ) { frac in
+                                                Task { @MainActor in
+                                                    self.progress = max(self.progress, baseProgress * 0.94 + chunkWeight * (0.64 + frac * 0.36))
+                                                }
                                             }
                                         }
                                     } else if slowDownVideo && (nsErr.code == -11841 || nsErr.domain == AVFoundationErrorDomain) {
@@ -3901,12 +3994,18 @@ final class VideoProcessingEngine: ObservableObject {
                 ? (uniformSlowSpeed ?? 1.0)
                 : 1.0
             let stretchMult = 1.0 / speedFactor
-            let timeRange = CMTimeRange(
-                start: CMTime(seconds: chunkStart, preferredTimescale: 600),
-                duration: CMTime(seconds: chunkDuration, preferredTimescale: 600)
+            let rawTimeRange = CMTimeRange(
+                start: CMTime(seconds: max(0.0, chunkStart), preferredTimescale: 600),
+                duration: CMTime(seconds: max(0.1, chunkDuration), preferredTimescale: 600)
             )
+            let vTrackRange = srcVideoTrack.timeRange
+            let clampedVStart = max(rawTimeRange.start, max(.zero, vTrackRange.start))
+            let clampedVEnd = min(rawTimeRange.end, vTrackRange.end)
+            let timeRange = (clampedVEnd > clampedVStart)
+                ? CMTimeRange(start: clampedVStart, duration: CMTimeSubtract(clampedVEnd, clampedVStart))
+                : rawTimeRange
             try compVideoTrack.insertTimeRange(timeRange, of: srcVideoTrack, at: .zero)
-            let scaledChunkDur = chunkDuration * stretchMult
+            let scaledChunkDur = max(0.1, timeRange.duration.seconds) * stretchMult
             if stretchMult > 1.01 {
                 let insertedV = compVideoTrack.timeRange.duration
                 if insertedV.seconds > 0.1 {
@@ -3917,7 +4016,13 @@ final class VideoProcessingEngine: ObservableObject {
                 }
             }
             if let sa = srcAudioTrack, let bgm = compBGMTrack {
-                try? bgm.insertTimeRange(timeRange, of: sa, at: .zero)
+                let aTrackRange = sa.timeRange
+                let clampedAStart = max(timeRange.start, max(.zero, aTrackRange.start))
+                let clampedAEnd = min(timeRange.end, aTrackRange.end)
+                if clampedAEnd > clampedAStart {
+                    let audioTimeRange = CMTimeRange(start: clampedAStart, duration: CMTimeSubtract(clampedAEnd, clampedAStart))
+                    try? bgm.insertTimeRange(audioTimeRange, of: sa, at: .zero)
+                }
                 if stretchMult > 1.01 {
                     let insertedA = bgm.timeRange.duration
                     if insertedA.seconds > 0.1 {
@@ -5302,6 +5407,49 @@ final class VideoProcessingEngine: ObservableObject {
         return nil
     }
 
+    // MARK: - Flatten Fragmented Long Video Chunk (Fixes "Invalid sample cursor" / "Con trỏ mẫu không hợp lệ")
+    private func sanitizeChunkToFlatMP4(
+        sourceURL: URL,
+        chunkStart: Double,
+        chunkDuration: Double,
+        outputURL: URL
+    ) async throws -> URL {
+        try? FileManager.default.removeItem(at: outputURL)
+        let asset = AVURLAsset(url: sourceURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let totalDur = (try? await asset.load(.duration).seconds) ?? (chunkStart + chunkDuration)
+        let safeStart = max(0.0, min(chunkStart, max(0.0, totalDur - 0.5)))
+        let safeDur = max(0.5, min(chunkDuration, max(0.5, totalDur - safeStart)))
+        let exportRange = CMTimeRange(
+            start: CMTime(seconds: safeStart, preferredTimescale: 600),
+            duration: CMTime(seconds: safeDur, preferredTimescale: 600)
+        )
+
+        let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetHighestQuality, AVAssetExportPresetMediumQuality]
+        var lastError: Error?
+        for preset in presets {
+            try? FileManager.default.removeItem(at: outputURL)
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: preset) else { continue }
+            exporter.outputURL = outputURL
+            exporter.outputFileType = .mp4
+            exporter.timeRange = exportRange
+            exporter.shouldOptimizeForNetworkUse = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                exporter.exportAsynchronously { cont.resume() }
+            }
+            if exporter.status == .completed {
+                let sz = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? Int64) ?? 0
+                if sz > 10_000 { return outputURL }
+            } else {
+                lastError = exporter.error
+            }
+        }
+        throw lastError ?? NSError(
+            domain: "CuaVietsub",
+            code: 33,
+            userInfo: [NSLocalizedDescriptionKey: "Không thể làm phẳng đoạn video dài để sửa lỗi con trỏ mẫu."]
+        )
+    }
+
     // MARK: - Instant Zero-Reencode Passthrough Merge
     private func mergeChunksPassthrough(chunkURLs: [URL], outputURL: URL) async throws {
         let comp = AVMutableComposition()
@@ -5313,14 +5461,26 @@ final class VideoProcessingEngine: ObservableObject {
         for url in chunkURLs {
             let asset = AVURLAsset(url: url)
             let dur = try await asset.load(.duration)
-            let range = CMTimeRange(start: .zero, duration: dur)
-            if let sv = try await asset.loadTracks(withMediaType: .video).first {
-                try vTrack.insertTimeRange(range, of: sv, at: cursor)
+            let svOpt = try await asset.loadTracks(withMediaType: .video).first
+            var insertedDur = dur
+            if let sv = svOpt {
+                let vr = (try? await sv.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: dur)
+                let vStart = max(.zero, vr.start)
+                let vDur = max(.zero, min(dur, vr.duration))
+                if vDur > .zero {
+                    try vTrack.insertTimeRange(CMTimeRange(start: vStart, duration: vDur), of: sv, at: cursor)
+                    insertedDur = vDur
+                }
             }
             if let sa = try await asset.loadTracks(withMediaType: .audio).first {
-                try aTrack.insertTimeRange(range, of: sa, at: cursor)
+                let ar = (try? await sa.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: insertedDur)
+                let aStart = max(.zero, ar.start)
+                let aDur = max(.zero, min(insertedDur, ar.duration))
+                if aDur > .zero {
+                    try? aTrack.insertTimeRange(CMTimeRange(start: aStart, duration: aDur), of: sa, at: cursor)
+                }
             }
-            cursor = CMTimeAdd(cursor, dur)
+            cursor = CMTimeAdd(cursor, insertedDur)
         }
         guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
             throw NSError(domain: "CuaVietsub", code: 31, userInfo: [NSLocalizedDescriptionKey: "Không thể ghép các đoạn video."])
