@@ -796,7 +796,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         aiPrompt: String = "",
         cloudflareToken: String = "",
         cloudflareAccountID: String = "",
-        forceAIEnhance: Bool = false
+        forceAIEnhance: Bool = false,
+        pinnedFrameTime: Double? = nil
     ) async -> ThumbnailGenerationResult {
         let isTuTienRed = (styleRaw == ThumbnailStyle.tuTienRed.rawValue)
         let isMangaMulti = (styleRaw == ThumbnailStyle.mangaMultiGlow.rawValue)
@@ -843,7 +844,17 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         gen.requestedTimeToleranceAfter = CMTime(seconds: 0.6, preferredTimescale: 600)
 
         if bestCG == nil {
-            if frameOffsetSeed > 0 {
+            if let pinSec = pinnedFrameTime, pinSec.isFinite {
+                let clamped = min(max(0.0, pinSec), max(0.0, dur - 0.05))
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+                bestCG = try? gen.copyCGImage(at: CMTime(seconds: clamped, preferredTimescale: 600), actualTime: nil)
+                if bestCG == nil {
+                    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.8, preferredTimescale: 600)
+                    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.8, preferredTimescale: 600)
+                    bestCG = try? gen.copyCGImage(at: CMTime(seconds: clamped, preferredTimescale: 600), actualTime: nil)
+                }
+            } else if frameOffsetSeed > 0 {
                 let scenePool: [Double] = [0.06, 0.14, 0.22, 0.30, 0.38, 0.46, 0.54, 0.62, 0.70, 0.78, 0.86, 0.92]
                 let frac = scenePool[(frameOffsetSeed - 1) % scenePool.count]
                 let sec = min(max(0.8, dur * frac), max(0.8, dur - 0.8))

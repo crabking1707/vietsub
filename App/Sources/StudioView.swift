@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AVKit
+import AVFoundation
 import Vision
 
 struct StudioView: View {
@@ -25,6 +26,11 @@ struct StudioView: View {
     @State private var thumbUsedRealAI: Bool = false
     @State private var thumbFrameSeed: Int = 0
     @State private var customThumbPhoto: UIImage? = nil
+    @State private var videoDurationSeconds: Double = 0.0
+    @State private var thumbScrubSeconds: Double = 0.0
+    @State private var pinnedThumbTime: Double? = nil
+    @State private var isScrubbingThumb: Bool = false
+    @State private var thumbScrubTask: Task<Void, Never>? = nil
     @State private var showThumbPhotoPicker = false
     @State private var showPlayer = false
     @State private var showShare = false
@@ -716,7 +722,8 @@ struct StudioView: View {
             }
             .sheet(isPresented: $showThumbPreview) {
                 NavigationView {
-                    VStack(spacing: 14) {
+                    ScrollView {
+                    VStack(spacing: 12) {
                         ZStack {
                             if let img = previewThumbImage {
                                 Image(uiImage: img)
@@ -740,6 +747,93 @@ struct StudioView: View {
                             }
                         }
 
+                        // Interactive Video Timeline Scrubber: drag to any second to capture thumbnail live!
+                        if selectedVideoURL != nil {
+                            let maxDur = max(1.0, videoDurationSeconds)
+                            VStack(spacing: 6) {
+                                HStack {
+                                    Label("Kéo tiến trình video chọn ảnh bìa", systemImage: "film")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(.cyan)
+                                    Spacer()
+                                    Text("\(Self.formatThumbClock(thumbScrubSeconds)) / \(Self.formatThumbClock(maxDur))")
+                                        .font(.caption.monospacedDigit().weight(.bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.cyan.opacity(0.20))
+                                        .clipShape(Capsule())
+                                }
+
+                                Slider(
+                                    value: $thumbScrubSeconds,
+                                    in: 0.0...maxDur,
+                                    onEditingChanged: { editing in
+                                        isScrubbingThumb = editing
+                                        if !editing {
+                                            commitScrubbedThumbnail(at: thumbScrubSeconds, rawOnly: false)
+                                        }
+                                    }
+                                )
+                                .tint(.cyan)
+                                .onChange(of: thumbScrubSeconds) { newSec in
+                                    if isScrubbingThumb {
+                                        scrubLiveVideoFrame(at: newSec)
+                                    }
+                                }
+
+                                HStack(spacing: 8) {
+                                    Button {
+                                        let nextSec = max(0.0, thumbScrubSeconds - 1.0)
+                                        thumbScrubSeconds = nextSec
+                                        commitScrubbedThumbnail(at: nextSec, rawOnly: false)
+                                    } label: {
+                                        Text("-1s")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(UIColor.tertiarySystemBackground))
+                                            .foregroundColor(.primary)
+                                            .clipShape(Capsule())
+                                    }
+                                    .disabled(isGeneratingPreviewThumb)
+
+                                    Button {
+                                        let nextSec = min(maxDur, thumbScrubSeconds + 1.0)
+                                        thumbScrubSeconds = nextSec
+                                        commitScrubbedThumbnail(at: nextSec, rawOnly: false)
+                                    } label: {
+                                        Text("+1s")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(UIColor.tertiarySystemBackground))
+                                            .foregroundColor(.primary)
+                                            .clipShape(Capsule())
+                                    }
+                                    .disabled(isGeneratingPreviewThumb)
+
+                                    Spacer()
+
+                                    Button {
+                                        commitScrubbedThumbnail(at: thumbScrubSeconds, rawOnly: true)
+                                    } label: {
+                                        Label("Lấy khung gốc (không chữ)", systemImage: "photo")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.orange.opacity(0.20))
+                                            .foregroundColor(.orange)
+                                            .clipShape(Capsule())
+                                    }
+                                    .disabled(isGeneratingPreviewThumb)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(UIColor.secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
                         if !thumbAIStatusText.isEmpty {
                             Text(thumbAIStatusText)
                                 .font(.caption.weight(.semibold))
@@ -758,6 +852,9 @@ struct StudioView: View {
                                 ForEach(ThumbnailStyle.allCases) { st in
                                     let active = (settings.thumbnailStyle == st.rawValue)
                                     Button {
+                                        if pinnedThumbTime != nil {
+                                            customThumbPhoto = nil
+                                        }
                                         settings.thumbnailStyle = st.rawValue
                                         generateLiveThumbnailPreview(openSheet: false)
                                     } label: {
@@ -829,6 +926,7 @@ struct StudioView: View {
                         HStack(spacing: 10) {
                             Button {
                                 customThumbPhoto = nil
+                                pinnedThumbTime = nil
                                 thumbFrameSeed += 1
                                 generateLiveThumbnailPreview(openSheet: false)
                             } label: {
@@ -857,6 +955,9 @@ struct StudioView: View {
                         }
 
                         Button {
+                            if let finalImg = previewThumbImage, (pinnedThumbTime != nil || thumbUsedRealAI) {
+                                customThumbPhoto = finalImg
+                            }
                             showThumbPreview = false
                         } label: {
                             Label("Dùng ảnh bìa này", systemImage: "checkmark.circle.fill")
@@ -872,9 +973,9 @@ struct StudioView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
-                        Spacer()
                     }
                     .padding(16)
+                    }
                     .navigationTitle("Xem & Đổi Thumbnail")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -882,8 +983,21 @@ struct StudioView: View {
                             Button("Đóng") { showThumbPreview = false }
                         }
                     }
+                    .onAppear {
+                        if videoDurationSeconds <= 0.1, let u = selectedVideoURL {
+                            Task {
+                                let d = (try? await AVURLAsset(url: u).load(.duration).seconds) ?? 0
+                                if d.isFinite && d > 0.5 {
+                                    await MainActor.run {
+                                        self.videoDurationSeconds = d
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .sheet(isPresented: $showThumbPhotoPicker) {
                         ImagePhotoPicker { pickedImg in
+                            pinnedThumbTime = nil
                             customThumbPhoto = pickedImg
                             generateLiveThumbnailPreview(openSheet: false)
                         }
@@ -1039,6 +1153,11 @@ struct StudioView: View {
         thumbFrameSeed = 0
         customThumbPhoto = nil
         previewThumbImage = nil
+        videoDurationSeconds = 0.0
+        thumbScrubSeconds = 0.0
+        pinnedThumbTime = nil
+        isScrubbingThumb = false
+        thumbScrubTask?.cancel()
         Task {
             let asset = AVURLAsset(url: url)
             let dur = (try? await asset.load(.duration).seconds) ?? 0
@@ -1051,6 +1170,7 @@ struct StudioView: View {
             let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
             await MainActor.run {
                 self.videoThumbnail = thumb
+                self.videoDurationSeconds = dur.isFinite ? max(0.0, dur) : 0.0
                 self.videoDurationText = durStr
                 self.videoSizeText = sizeStr
                 let curTitle = self.settings.youtubeSeriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1364,6 +1484,7 @@ struct StudioView: View {
         let style = settings.thumbnailStyle
         let seed = thumbFrameSeed
         let customBg = customThumbPhoto
+        let pinnedTime = pinnedThumbTime
         let aiPrompt = settings.aiThumbnailPrompt
 
         Task {
@@ -1381,7 +1502,8 @@ struct StudioView: View {
                 aiPrompt: aiPrompt,
                 cloudflareToken: settings.cloudflareAPIToken,
                 cloudflareAccountID: settings.cloudflareAccountID,
-                forceAIEnhance: forceAIEnhance
+                forceAIEnhance: forceAIEnhance,
+                pinnedFrameTime: pinnedTime
             )
             let img = res.url.flatMap { UIImage(contentsOfFile: $0.path) }
             try? FileManager.default.removeItem(at: outURL)
@@ -1396,6 +1518,95 @@ struct StudioView: View {
                     }
                 }
             }
+        }
+    }
+
+    private static func formatThumbClock(_ sec: Double) -> String {
+        let total = max(0, Int(sec.isFinite ? sec : 0))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    private func scrubLiveVideoFrame(at seconds: Double) {
+        guard let url = selectedVideoURL else { return }
+        thumbScrubTask?.cancel()
+        thumbScrubTask = Task {
+            try? await Task.sleep(nanoseconds: 55_000_000)
+            if Task.isCancelled { return }
+            let img: UIImage? = await Task.detached(priority: .userInitiated) {
+                let asset = AVURLAsset(url: url)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 854, height: 480)
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+                let cmTime = CMTime(seconds: max(0.0, seconds), preferredTimescale: 600)
+                guard let cg = try? gen.copyCGImage(at: cmTime, actualTime: nil) else { return nil }
+                return UIImage(cgImage: cg)
+            }.value
+            if Task.isCancelled { return }
+            if let img {
+                await MainActor.run {
+                    if self.isScrubbingThumb {
+                        self.previewThumbImage = img
+                    }
+                }
+            }
+        }
+    }
+
+    private func commitScrubbedThumbnail(at seconds: Double, rawOnly: Bool) {
+        guard let url = selectedVideoURL else { return }
+        thumbScrubTask?.cancel()
+        let clampedSec = max(0.0, min(seconds, max(0.0, videoDurationSeconds - 0.05)))
+        pinnedThumbTime = clampedSec
+        if rawOnly {
+            isGeneratingPreviewThumb = true
+            Task {
+                let img: UIImage? = await Task.detached(priority: .userInitiated) {
+                    let asset = AVURLAsset(url: url)
+                    let gen = AVAssetImageGenerator(asset: asset)
+                    gen.appliesPreferredTrackTransform = true
+                    gen.maximumSize = CGSize(width: 1280, height: 720)
+                    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.06, preferredTimescale: 600)
+                    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.06, preferredTimescale: 600)
+                    let cmTime = CMTime(seconds: clampedSec, preferredTimescale: 600)
+                    var cg = try? gen.copyCGImage(at: cmTime, actualTime: nil)
+                    if cg == nil {
+                        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.8, preferredTimescale: 600)
+                        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.8, preferredTimescale: 600)
+                        cg = try? gen.copyCGImage(at: cmTime, actualTime: nil)
+                    }
+                    guard let finalCG = cg else { return nil }
+                    let fmt = UIGraphicsImageRendererFormat()
+                    fmt.scale = 1
+                    let target = CGSize(width: 1280, height: 720)
+                    let rawImg = UIImage(cgImage: finalCG)
+                    let sc = max(target.width / max(1, rawImg.size.width), target.height / max(1, rawImg.size.height))
+                    let dw = rawImg.size.width * sc
+                    let dh = rawImg.size.height * sc
+                    return UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
+                        rawImg.draw(in: CGRect(x: (target.width - dw) / 2, y: (target.height - dh) / 2, width: dw, height: dh))
+                    }
+                }.value
+                await MainActor.run {
+                    self.isGeneratingPreviewThumb = false
+                    if let img {
+                        self.customThumbPhoto = img
+                        self.previewThumbImage = img
+                        self.thumbUsedRealAI = false
+                        self.thumbAIStatusText = "Đã lấy khung hình gốc tại \(Self.formatThumbClock(clampedSec)) (1280×720, không chữ)."
+                    }
+                }
+            }
+        } else {
+            customThumbPhoto = nil
+            generateLiveThumbnailPreview(openSheet: false)
         }
     }
 
