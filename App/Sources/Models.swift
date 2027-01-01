@@ -288,6 +288,7 @@ final class AppSettings: ObservableObject {
 
     // YouTube Auto-Publish (Official Google OAuth 2.0 — never stores passwords!)
     @AppStorage("autoUploadYouTube") var autoUploadYouTube: Bool = true
+    @AppStorage("autoUploadYouTubeShorts_v1") var autoUploadYouTubeShorts: Bool = false
     @AppStorage("youtubeOAuthClientID") var youtubeOAuthClientID: String = "525660306074-igoq14001guqdrcrjjmpt67m3r43b9j1.apps.googleusercontent.com"
     @AppStorage("youtubePrivacyStatus") var youtubePrivacyStatus: String = "public"
     @AppStorage("youtubeEpisode") var youtubeEpisode: String = "1-21"

@@ -241,6 +241,7 @@ final class VideoProcessingEngine: ObservableObject {
         let targetVideoSpeed: Double = slowDownVideo ? max(0.5, min(1.0, settings.defaultVideoSpeed)) : 1.0
         let hasImportedSRT = !(importedSRTSegments?.isEmpty ?? true)
         let autoYT = settings.autoUploadYouTube
+        let autoYTShorts = settings.autoUploadYouTubeShorts
         let ytClientID = settings.youtubeOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let ytPrivacy = settings.youtubePrivacyStatus
         let ytEpisode = settings.youtubeEpisode
@@ -908,7 +909,7 @@ final class VideoProcessingEngine: ObservableObject {
                 var sharedMeta: YouTubeMetadata? = nil
                 var sharedThumbURL: URL? = nil
 
-                if autoYT || autoTikTok || autoFacebook {
+                if autoYT || autoYTShorts || autoTikTok || autoFacebook {
                     stage = .publishingYouTube
                     statusDetail = "Đang phân tích video & tạo Mô tả chuẩn đề xuất YouTube + Thumbnail 1280x720..."
                     let meta = await YouTubeManager.generateMetadata(
@@ -969,6 +970,64 @@ final class VideoProcessingEngine: ObservableObject {
                         statusParts.append("Đã tạo Thumbnail (các kênh YT đang tắt)")
                     } else {
                         statusParts.append("Đã tạo Thumbnail YouTube")
+                    }
+                }
+
+                if autoYTShorts {
+                    stage = .publishingYouTube
+                    let activeChannels = YouTubeManager.shared.enabledAccounts
+                    let finalDur = max(globalOutputCursor, totalDuration)
+                    statusDetail = "🎬 Đang chọn đoạn 30 giây hay nhất cho YouTube Shorts..."
+                    let pick = await YouTubeManager.pickBestShortsStartTime(
+                        totalDuration: finalDur,
+                        segments: allGlobalSegments,
+                        clipDuration: 30.0,
+                        geminiAPIKey: geminiKey
+                    )
+                    let shortsURL = FileStorageManager.shared.uniqueOutputURL(baseName: "\(baseName)_YTShorts_30s", ext: "mp4", in: .completed)
+                    do {
+                        statusDetail = "✂️ Đang cắt & đóng tỉ lệ 5.8 inch (9:19.5 • full 16:9) YouTube Shorts (30 giây)..."
+                        let builtShortsURL = try await YouTubeManager.buildShortsVerticalVideo(
+                            sourceVideoURL: finalVideoURL,
+                            startTime: pick.startTime,
+                            clipDuration: 30.0,
+                            outputURL: shortsURL
+                        )
+                        statusDetail = "✨ Đang tự tạo tiêu đề, mô tả & #hashtag cho YouTube Shorts..."
+                        let shortsMeta = await YouTubeManager.generateShortsMetadata(
+                            baseTitle: sharedMeta?.title ?? baseName,
+                            excerpt: pick.excerpt,
+                            watermarkText: watermarkText,
+                            episodeInput: ytEpisode,
+                            seriesTitleInput: ytSeriesTitle,
+                            geminiAPIKey: geminiKey
+                        )
+                        if !activeChannels.isEmpty && !ytClientID.isEmpty {
+                            statusDetail = "🚀 Đang đăng YouTube Shorts (\(ytPrivacy) • có thẻ AI) lên \(activeChannels.count) kênh..."
+                            let shortsResults = await YouTubeManager.shared.uploadAndPublishToEnabledChannels(
+                                videoURL: builtShortsURL,
+                                thumbnailURL: nil,
+                                metadata: shortsMeta,
+                                privacyStatus: ytPrivacy,
+                                clientID: ytClientID,
+                                onChannelStatus: { msg in
+                                    Task { @MainActor in
+                                        self.statusDetail = "Shorts • " + msg
+                                    }
+                                }
+                            )
+                            for res in shortsResults {
+                                if let link = res.url {
+                                    statusParts.append("Shorts [\(res.channelTitle)]: \(link)")
+                                } else if let err = res.error {
+                                    statusParts.append("Lỗi Shorts [\(res.channelTitle)]: \(err)")
+                                }
+                            }
+                        } else {
+                            statusParts.append("Đã tạo video Shorts 30s (chưa bật kênh YouTube)")
+                        }
+                    } catch {
+                        statusParts.append("Lỗi tạo Shorts 30s: \(error.localizedDescription)")
                     }
                 }
 

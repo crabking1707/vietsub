@@ -249,6 +249,14 @@ struct SettingsView: View {
                     Toggle("Tự tạo Thumbnail & đăng YouTube khi xong", isOn: $settings.autoUploadYouTube)
                         .tint(.red)
 
+                    Toggle("Tự cắt đoạn hay nhất 30s & đăng YouTube Shorts", isOn: $settings.autoUploadYouTubeShorts)
+                        .tint(.pink)
+                    if settings.autoUploadYouTubeShorts {
+                        Text("Tự chọn 30 giây cao trào nhất (tỉ lệ 5.8 inch chuẩn CapCut • giữ full 16:9), tự viết tiêu đề + mô tả + #shorts, đăng theo chế độ xuất bản YouTube và vẫn gắn thẻ nội dung AI.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Google OAuth iOS Client ID")
                             .font(.caption)

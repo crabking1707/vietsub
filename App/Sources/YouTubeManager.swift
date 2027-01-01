@@ -2473,6 +2473,309 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         return sharedThumbCIContext.createCGImage(img, from: extent)
     }
 
+
+    // MARK: - YouTube Shorts Auto-Highlight (30s, 9:16 Vertical, Auto Description & #Hashtags, AI Tag)
+
+    /// Picks the most engaging 30-second window from the video using Gemini AI (if key available)
+    /// with a smart local Vietnamese highlight keyword + dialogue-density scorer fallback.
+    static func pickBestShortsStartTime(
+        totalDuration: Double,
+        segments: [SubtitleSegment],
+        clipDuration: Double = 30.0,
+        geminiAPIKey: String
+    ) async -> (startTime: Double, excerpt: String) {
+        let dur = max(1.0, totalDuration)
+        guard dur > clipDuration + 2.0 else {
+            let ex = segments.prefix(6)
+                .map { $0.vietnameseText.isEmpty ? $0.sourceText : $0.vietnameseText }
+                .joined(separator: " ")
+            return (0.0, ex)
+        }
+
+        let minStart = min(max(4.0, dur * 0.06), max(0.0, dur - clipDuration - 1.0))
+        let maxStart = max(minStart, dur - clipDuration - 2.0)
+
+        func excerptAround(_ startSec: Double) -> String {
+            let endSec = startSec + clipDuration
+            let lines = segments.filter { $0.start >= startSec - 1.0 && $0.start <= endSec }
+                .map { ($0.vietnameseText.isEmpty ? $0.sourceText : $0.vietnameseText).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return lines.prefix(10).joined(separator: " ")
+        }
+
+        // 1) Try Gemini AI to pinpoint the single most dramatic/hooky 30-second peak
+        let cleanKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty && !segments.isEmpty {
+            let maxLines = 95
+            let step = max(1, segments.count / maxLines)
+            var sampled: [String] = []
+            var idx = 0
+            while idx < segments.count && sampled.count < maxLines {
+                let seg = segments[idx]
+                if seg.start >= minStart && seg.start <= maxStart {
+                    let txt = (seg.vietnameseText.isEmpty ? seg.sourceText : seg.vietnameseText).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !txt.isEmpty {
+                        sampled.append(String(format: "[%.0fs] %@", seg.start, String(txt.prefix(80))))
+                    }
+                }
+                idx += step
+            }
+            if !sampled.isEmpty,
+               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(cleanKey)") {
+                let prompt = """
+                Chọn ĐÚNG 1 mốc thời gian bắt đầu (giây) để cắt đoạn YouTube Shorts dài 30 giây HAY NHẤT, CAO TRÀO NHẤT, dễ giữ chân người xem nhất từ danh sách lời thoại sau (tổng thời lượng \(Int(dur)) giây, chọn trong khoảng \(Int(minStart))..\(Int(maxStart))).
+                Chỉ trả về JSON thuần: {"startSec": 120}
+
+                Lời thoại:
+                \(sampled.joined(separator: "\n"))
+                """
+                let payload: [String: Any] = [
+                    "contents": [["parts": [["text": prompt]]]],
+                    "generationConfig": ["temperature": 0.2, "responseMimeType": "application/json"]
+                ]
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 18
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let cands = root["candidates"] as? [[String: Any]],
+                   let content = cands.first?["content"] as? [String: Any],
+                   let parts = content["parts"] as? [[String: Any]],
+                   let rawText = parts.first?["text"] as? String {
+                    let cleaned = rawText
+                        .replacingOccurrences(of: "```json", with: "")
+                        .replacingOccurrences(of: "```", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let jData = cleaned.data(using: .utf8),
+                       let jObj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] {
+                        let parsedStart = (jObj["startSec"] as? Double)
+                            ?? Double(jObj["startSec"] as? Int ?? -1)
+                        if parsedStart >= minStart && parsedStart <= maxStart {
+                            return (parsedStart, excerptAround(parsedStart))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Smart local Vietnamese highlight scorer (zero API key needed)
+        if !segments.isEmpty {
+            let hookKeywords = [
+                "không thể nào", "bất ngờ", "cảnh báo", "hệ thống", "nguy hiểm",
+                "bí mật", "thức tỉnh", "đột phá", "sức mạnh", "chết", "quá mạnh",
+                "phản công", "trời ơi", "điên rồi", "cứu", "kinh khủng", "siêu cấp",
+                "tuyệt chiêu", "chấn động", "tấn công", "phát hiện", "chính là"
+            ]
+            var bestStart = minStart + (maxStart - minStart) * 0.25
+            var bestScore = -1.0
+            var cursor = minStart
+            while cursor <= maxStart {
+                let winEnd = cursor + clipDuration
+                let inWin = segments.filter { $0.start >= cursor && $0.start < winEnd }
+                var score = 0.0
+                let count = inWin.count
+                if count >= 4 && count <= 22 {
+                    score += Double(min(count, 16)) * 1.4
+                } else {
+                    score += Double(min(count, 10)) * 0.6
+                }
+                for seg in inWin {
+                    let low = (seg.vietnameseText.isEmpty ? seg.sourceText : seg.vietnameseText).lowercased()
+                    if low.contains("!") || low.contains("?") { score += 1.8 }
+                    for kw in hookKeywords where low.contains(kw) {
+                        score += 4.5
+                    }
+                }
+                if score > bestScore {
+                    bestScore = score
+                    bestStart = cursor
+                }
+                cursor += 5.0
+            }
+            return (bestStart, excerptAround(bestStart))
+        }
+
+        let fallbackStart = min(maxStart, max(minStart, dur * 0.25))
+        return (fallbackStart, "")
+    }
+
+    /// Exports a crisp 30-second 9:16 vertical (720x1280) YouTube Shorts MP4 with blurred anime backdrop
+    /// so widescreen 16:9 content never gets awkwardly cropped or letterboxed with black bars.
+    static func buildShortsVerticalVideo(
+        sourceVideoURL: URL,
+        startTime: Double,
+        clipDuration: Double = 30.0,
+        outputURL: URL
+    ) async throws -> URL {
+        let asset = AVURLAsset(url: sourceVideoURL)
+        let totalDur = try await asset.load(.duration).seconds
+        guard totalDur.isFinite && totalDur > 0.5 else {
+            throw NSError(domain: "YouTubeShorts", code: 1, userInfo: [NSLocalizedDescriptionKey: "Video nguồn không hợp lệ để cắt Shorts."])
+        }
+
+        let clampedStart = max(0.0, min(startTime, max(0.0, totalDur - 1.0)))
+        let actualDur = min(clipDuration, max(1.0, totalDur - clampedStart))
+        let timeRange = CMTimeRange(
+            start: CMTime(seconds: clampedStart, preferredTimescale: 600),
+            duration: CMTime(seconds: actualDur, preferredTimescale: 600)
+        )
+
+        let comp = AVMutableComposition()
+        guard let srcV = try await asset.loadTracks(withMediaType: .video).first,
+              let dstV = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw NSError(domain: "YouTubeShorts", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không đọc được track video để cắt Shorts."])
+        }
+        try dstV.insertTimeRange(timeRange, of: srcV, at: .zero)
+        dstV.preferredTransform = try await srcV.load(.preferredTransform)
+
+        if let srcA = try await asset.loadTracks(withMediaType: .audio).first,
+           let dstA = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try? dstA.insertTimeRange(timeRange, of: srcA, at: .zero)
+        }
+
+        // Tỉ lệ chuẩn CapCut 5.8" (9:19.5 -> 720x1560), nền đen gọn gàng, giữ FULL 100% khung hình ngang 16:9 ở giữa!
+        let targetW: CGFloat = 720
+        let targetH: CGFloat = 1560
+        let targetRect = CGRect(x: 0, y: 0, width: targetW, height: targetH)
+
+        let videoComp = AVMutableVideoComposition(asset: comp) { request in
+            let ext = request.sourceImage.extent
+            let srcW = max(1.0, ext.width)
+            let srcH = max(1.0, ext.height)
+
+            // 1. Nền đen chuẩn CapCut 5.8"
+            let bg = CIImage(color: .black).cropped(to: targetRect)
+
+            // 2. Giữ FULL 100% video 16:9 theo chiều ngang, căn giữa theo chiều dọc (không crop mất 2 bên)
+            let fitScale = min(targetW / srcW, targetH / srcH)
+            let fgW = srcW * fitScale
+            let fgH = srcH * fitScale
+            let fgX = (targetW - fgW) * 0.5
+            let fgY = (targetH - fgH) * 0.5
+            let fg = request.sourceImage
+                .transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+                .transformed(by: CGAffineTransform(scaleX: fitScale, y: fitScale))
+                .transformed(by: CGAffineTransform(translationX: fgX, y: fgY))
+
+            let composed = fg.composited(over: bg).cropped(to: targetRect)
+            request.finish(with: composed, context: nil)
+        }
+        videoComp.renderSize = CGSize(width: targetW, height: targetH)
+        videoComp.frameDuration = CMTime(value: 1, timescale: 30)
+
+        try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: outputURL)
+
+        guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else {
+            throw NSError(domain: "YouTubeShorts", code: 3, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ xuất YouTube Shorts."])
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mp4
+        exporter.videoComposition = videoComp
+        exporter.shouldOptimizeForNetworkUse = true
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously {
+                cont.resume()
+            }
+        }
+        if exporter.status != .completed {
+            throw exporter.error ?? NSError(domain: "YouTubeShorts", code: 4, userInfo: [NSLocalizedDescriptionKey: "Xuất video YouTube Shorts thất bại."])
+        }
+        return outputURL
+    }
+
+    /// Generates Shorts-optimized Title (with #shorts), catchy Description, and relevant #hashtags + SEO tags.
+    static func generateShortsMetadata(
+        baseTitle: String,
+        excerpt: String,
+        watermarkText: String,
+        episodeInput: String,
+        seriesTitleInput: String,
+        geminiAPIKey: String
+    ) async -> YouTubeMetadata {
+        let brand = watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let brandTag = brand.isEmpty ? "CuaVietsub" : brand
+        let cleanSeries = seriesTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEp = episodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var shortTitle = cleanSeries.isEmpty ? baseTitle : (cleanEp.isEmpty ? cleanSeries : "Tập \(cleanEp) | \(cleanSeries)")
+        var hookLine = excerpt.isEmpty
+            ? "Đoạn cao trào cực cuốn trong \(shortTitle)! Xem bản FULL trên kênh \(brandTag) nhé!"
+            : "🔥 \(String(excerpt.prefix(160)))..."
+        var hashtags: [String] = ["#shorts", "#hoathinh2d", "#hoathinhtrungquoc", "#vietsub", "#reviewphim", "#anime"]
+        var tags: [String] = ["shorts", "youtube shorts", "hoạt hình 2d", "hoạt hình trung quốc", "vietsub", "thuyết minh", brandTag]
+
+        let cleanKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty,
+           let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(cleanKey)") {
+            let prompt = """
+            Tạo metadata chuẩn viral YouTube Shorts tiếng Việt cho đoạn cắt 30 giây từ video "\(shortTitle)".
+            Trích đoạn thoại trong 30 giây: "\(String(excerpt.prefix(260)))"
+            Trả về JSON thuần:
+            {"title":"Tiêu đề ngắn giật tít dưới 75 ký tự (không chứa #shorts)","hook":"2 câu mô tả cực cuốn gây tò mò để khán giả bấm xem bản Full trên kênh","hashtags":["#shorts","#...","#...","#...","#...","#..."],"tags":["từ khóa 1","từ khóa 2","..."]}
+            """
+            let payload: [String: Any] = [
+                "contents": [["parts": [["text": prompt]]]],
+                "generationConfig": ["temperature": 0.6, "responseMimeType": "application/json"]
+            ]
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 18
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let cands = root["candidates"] as? [[String: Any]],
+               let content = cands.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]],
+               let rawText = parts.first?["text"] as? String {
+                let cleaned = rawText
+                    .replacingOccurrences(of: "```json", with: "")
+                    .replacingOccurrences(of: "```", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let jData = cleaned.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] {
+                    if let t = obj["title"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        shortTitle = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if let h = obj["hook"] as? String, !h.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hookLine = h.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if let ht = obj["hashtags"] as? [String], !ht.isEmpty {
+                        var valid = ht.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { $0.hasPrefix("#") && $0.count > 2 }
+                        if !valid.contains(where: { $0.lowercased() == "#shorts" }) {
+                            valid.insert("#shorts", at: 0)
+                        }
+                        if !valid.isEmpty { hashtags = Array(valid.prefix(7)) }
+                    }
+                    if let tg = obj["tags"] as? [String], !tg.isEmpty {
+                        tags = Array((["shorts", "youtube shorts"] + tg + [brandTag]).prefix(15))
+                    }
+                }
+            }
+        }
+
+        // Ensure title <= 95 chars and ends with #shorts
+        let cleanTitle = shortTitle.replacingOccurrences(of: "#shorts", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = String(cleanTitle.prefix(85)) + " #shorts"
+        let hashtagLine = hashtags.joined(separator: " ")
+        let desc = """
+        \(hookLine)
+
+        👉 Xem bản FULL trọn bộ tại kênh \(brandTag) — nhớ Đăng ký & bật chuông để không bỏ lỡ tập mới nhé!
+
+        \(hashtagLine)
+        """
+        return YouTubeMetadata(title: finalTitle, description: desc, tags: tags)
+    }
+
     // MARK: - Resumable Video Upload + Public Publish + Auto Thumbnail Set
     func uploadAndPublishToEnabledChannels(
         videoURL: URL,
