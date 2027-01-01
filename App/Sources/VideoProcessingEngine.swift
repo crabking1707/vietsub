@@ -318,7 +318,10 @@ final class VideoProcessingEngine: ObservableObject {
                 // =========================================================================
                 if useLaptopRender {
                     var activeLaptopURL = cleanLaptopURL
-                    var laptopOnline = !activeLaptopURL.isEmpty && (await Self.isLaptopServerReachable(serverURL: activeLaptopURL))
+                    var laptopOnline = false
+                    if !activeLaptopURL.isEmpty {
+                        laptopOnline = await Self.isLaptopServerReachable(serverURL: activeLaptopURL)
+                    }
                     if !laptopOnline {
                         statusDetail = "🔍 Đang tự tìm Laptop qua Wi-Fi (kiểu LocalSend)..."
                         if let found = await Self.discoverLaptopViaLocalSendUDP(timeoutSeconds: 2.6) {
