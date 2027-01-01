@@ -189,14 +189,14 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
 
 
 enum GeminiEndpointRouter {
-    /// Active Gemini text/multimodal models ordered from fastest/newest to legacy fallback (2027+).
+    /// Active Gemini text/multimodal models ordered from newest/fastest (Gemini Helium) to fallback (2027+).
     static let preferredTextModels: [String] = [
+        "gemini-helium",
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash"
+        "gemini-2.5-flash-lite"
     ]
-    static let primaryTextModel: String = "gemini-3.5-flash-lite"
+    static let primaryTextModel: String = "gemini-helium"
 
     /// Tries candidate models and endpoints (Vertex AI Express + Google AI Studio) with automatic 404 fallback.
     static func postGenerateContent(
@@ -252,10 +252,10 @@ enum GeminiEndpointRouter {
         }
         var urls: [URL] = []
         if cleaned.hasPrefix("AQ.") {
-            if let u1 = URL(string: "https://aiplatform.googleapis.com/v1/publishers/google/models/\(model):generateContent?key=\(encoded)") {
+            if let u1 = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(encoded)") {
                 urls.append(u1)
             }
-            if let u2 = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(encoded)") {
+            if let u2 = URL(string: "https://aiplatform.googleapis.com/v1/publishers/google/models/\(model):generateContent?key=\(encoded)") {
                 urls.append(u2)
             }
         } else {
