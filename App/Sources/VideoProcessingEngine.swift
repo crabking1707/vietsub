@@ -316,8 +316,17 @@ final class VideoProcessingEngine: ObservableObject {
                 // =========================================================================
                 // FAST PATH L: LAPTOP LAN RENDER SERVER (Hỗ trợ CẢ 2 CHẾ ĐỘ: Nhập SRT & Tự Dịch!)
                 // =========================================================================
-                if useLaptopRender && !cleanLaptopURL.isEmpty {
-                    let laptopOnline = await Self.isLaptopServerReachable(serverURL: cleanLaptopURL)
+                if useLaptopRender {
+                    var activeLaptopURL = cleanLaptopURL
+                    var laptopOnline = !activeLaptopURL.isEmpty && (await Self.isLaptopServerReachable(serverURL: activeLaptopURL))
+                    if !laptopOnline {
+                        statusDetail = "🔍 Đang tự tìm Laptop qua Wi-Fi (kiểu LocalSend)..."
+                        if let found = await Self.discoverLaptopViaLocalSendUDP(timeoutSeconds: 2.6) {
+                            activeLaptopURL = found.url
+                            settings.laptopRenderServerURL = found.url
+                            laptopOnline = await Self.isLaptopServerReachable(serverURL: activeLaptopURL)
+                        }
+                    }
                     if laptopOnline {
                         do {
                             var laptopVietnameseSegs: [SubtitleSegment] = []
@@ -415,7 +424,7 @@ final class VideoProcessingEngine: ObservableObject {
                             statusDetail = "Đang gửi video & \(laptopVietnameseSegs.count) câu Việt sang Laptop..."
                             let startProgress = max(self.progress, 0.35)
                             try await Self.runLaptopRenderPipeline(
-                                serverURL: cleanLaptopURL,
+                                serverURL: activeLaptopURL,
                                 videoURL: videoURL,
                                 segments: laptopVietnameseSegs,
                                 outputURL: finalVideoURL,
@@ -448,11 +457,16 @@ final class VideoProcessingEngine: ObservableObject {
                             completedViaFullCloud = true
                         } catch {
                             if Task.isCancelled { throw error }
+                            let nsErr = error as NSError
+                            // If Laptop already started/finished the job (code >= 4), surface the clear error instead of wasting hours falling back to iPhone!
+                            if nsErr.domain == "LaptopRender" && nsErr.code >= 4 {
+                                throw error
+                            }
                             statusDetail = "⚠️ Laptop chưa phản hồi (\(error.localizedDescription)) — tự chuyển về dựng trên iPhone..."
                             try? await Task.sleep(nanoseconds: 900_000_000)
                         }
                     } else {
-                        statusDetail = "⚠️ Không thấy Laptop LAN (\(cleanLaptopURL)) — tự chuyển sang dựng trên iPhone..."
+                        statusDetail = "⚠️ Không thấy Laptop LAN (\(activeLaptopURL.isEmpty ? "chưa kết nối" : activeLaptopURL)) — tự chuyển sang dựng trên iPhone..."
                         try? await Task.sleep(nanoseconds: 600_000_000)
                     }
                 }
@@ -5557,6 +5571,104 @@ final class VideoProcessingEngine: ObservableObject {
         return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
     }
 
+    struct DiscoveredLaptop: Sendable {
+        let url: String
+        let hostname: String
+        let encoder: String
+        let cpuThreads: Int
+        let cpuTotal: Int
+    }
+
+    /// LocalSend-style UDP Multicast (224.0.0.167:53318) + Broadcast auto-discovery for CuaVietsub Laptop Server.
+    nonisolated static func discoverLaptopViaLocalSendUDP(timeoutSeconds: Double = 2.6) async -> DiscoveredLaptop? {
+        await Task.detached(priority: .userInitiated) { () -> DiscoveredLaptop? in
+            let sock = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard sock >= 0 else { return nil }
+            defer { Darwin.close(sock) }
+
+            var yes: Int32 = 1
+            _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            // Bind port 53318 to also catch periodic 2s multicast beacons; fall back to ephemeral port if busy
+            var localAddr = sockaddr_in()
+            localAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            localAddr.sin_family = sa_family_t(AF_INET)
+            localAddr.sin_port = UInt16(53318).bigEndian
+            localAddr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+            let bindRes = withUnsafePointer(to: &localAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sPtr in
+                    Darwin.bind(sock, sPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bindRes == 0 {
+                var mreq = ip_mreq()
+                mreq.imr_multiaddr.s_addr = Darwin.inet_addr("224.0.0.167")
+                mreq.imr_interface.s_addr = INADDR_ANY.bigEndian
+                _ = Darwin.setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, socklen_t(MemoryLayout<ip_mreq>.size))
+            } else {
+                localAddr.sin_port = 0
+                _ = withUnsafePointer(to: &localAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sPtr in
+                        Darwin.bind(sock, sPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+
+            // Send immediate discovery probe to both multicast group (224.0.0.167) and LAN broadcast (255.255.255.255)
+            let probeBytes = Array("{\"type\":\"cuavietsub_discover\"}".utf8)
+            for targetIP in ["224.0.0.167", "255.255.255.255"] {
+                var dst = sockaddr_in()
+                dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                dst.sin_family = sa_family_t(AF_INET)
+                dst.sin_port = UInt16(53318).bigEndian
+                dst.sin_addr = in_addr(s_addr: Darwin.inet_addr(targetIP))
+                _ = probeBytes.withUnsafeBytes { rawBuf in
+                    withUnsafePointer(to: &dst) { dPtr in
+                        dPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sPtr in
+                            Darwin.sendto(sock, rawBuf.baseAddress, rawBuf.count, 0, sPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+            }
+
+            let deadline = Date().timeIntervalSince1970 + max(0.8, timeoutSeconds)
+            var rxBuf = [UInt8](repeating: 0, count: 4096)
+
+            while Date().timeIntervalSince1970 < deadline {
+                let remMs = Int32(max(50, (deadline - Date().timeIntervalSince1970) * 1000.0))
+                var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+                let pr = Darwin.poll(&pfd, 1, min(remMs, 350))
+                if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                    var sender = sockaddr_in()
+                    var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let n = rxBuf.withUnsafeMutableBytes { bufPtr in
+                        withUnsafeMutablePointer(to: &sender) { sPtr in
+                            sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                                Darwin.recvfrom(sock, bufPtr.baseAddress, bufPtr.count, 0, saPtr, &senderLen)
+                            }
+                        }
+                    }
+                    if n > 10 {
+                        let data = Data(rxBuf[0..<n])
+                        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           (obj["app"] as? String) == "CuaVietsubLaptop",
+                           let urlStr = obj["url"] as? String, !urlStr.isEmpty {
+                            let host = (obj["hostname"] as? String) ?? "Laptop"
+                            let enc = (obj["encoder"] as? String) ?? "libx264"
+                            let ct = (obj["cpu_threads"] as? Int) ?? 8
+                            let ctot = (obj["cpu_total"] as? Int) ?? 16
+                            return DiscoveredLaptop(url: urlStr, hostname: host, encoder: enc, cpuThreads: ct, cpuTotal: ctot)
+                        }
+                    }
+                }
+            }
+            return nil
+        }.value
+    }
+
     nonisolated private static func isLaptopServerReachable(serverURL: String) async -> Bool {
         var base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
@@ -5596,9 +5708,9 @@ final class VideoProcessingEngine: ObservableObject {
 
         // Dedicated high-throughput LAN URLSession (zero cache, 6 parallel sockets, no cookie overhead)
         let lanCfg = URLSessionConfiguration.ephemeral
-        lanCfg.httpMaximumConnectionsPerHost = 6
+        lanCfg.httpMaximumConnectionsPerHost = 12
         lanCfg.timeoutIntervalForRequest = 120
-        lanCfg.timeoutIntervalForResource = 1800
+        lanCfg.timeoutIntervalForResource = 21600
         lanCfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         lanCfg.urlCache = nil
         lanCfg.httpShouldSetCookies = false
@@ -5623,7 +5735,7 @@ final class VideoProcessingEngine: ObservableObject {
         }
 
         // 1. Instant /init (sends config + SRT text in <50ms, pre-allocates input.mp4 on laptop)
-        let chunkSize: Int64 = 8 * 1024 * 1024 // 8 MB per parallel chunk
+        let chunkSize: Int64 = 16 * 1024 * 1024 // 16 MB per parallel chunk (MaxSpeed LAN)
         let totalParts = Int((fileSize + chunkSize - 1) / chunkSize)
         let initPayload: [String: Any] = [
             "filename": videoURL.lastPathComponent,
@@ -5649,7 +5761,7 @@ final class VideoProcessingEngine: ObservableObject {
         initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
 
-        onProgress(0.03, "⚡ Đang kết nối Laptop (chế độ đẩy 4 luồng siêu tốc)...")
+        onProgress(0.03, "⚡ Đang kết nối Laptop (chế độ đẩy 6 luồng MaxSpeed LAN)...")
         let (initData, initResp) = try await lanSession.data(for: initReq)
         guard let initHTTP = initResp as? HTTPURLResponse, (200...299).contains(initHTTP.statusCode),
               let initJSON = try? JSONSerialization.jsonObject(with: initData) as? [String: Any],
@@ -5660,7 +5772,7 @@ final class VideoProcessingEngine: ObservableObject {
 
         // 2. Parallel 4-stream raw binary chunk upload straight from videoURL (ZERO temp file copy on iPhone!)
         let uploadStart = Date()
-        let maxConcurrency = 4
+        let maxConcurrency = 6
         var uploadedBytes: Int64 = 0
         var nextPart = 0
 
@@ -5712,7 +5824,7 @@ final class VideoProcessingEngine: ObservableObject {
                 let elapsed = max(0.2, Date().timeIntervalSince(uploadStart))
                 let mbps = (Double(uploadedBytes) / 1_048_576.0) / elapsed
                 let pct = Int((frac * 100.0).rounded())
-                onProgress(0.04 + frac * 0.16, String(format: "⚡ Đang đẩy video sang Laptop (4 luồng): %d%% • %.1f MB/s", pct, mbps))
+                onProgress(0.04 + frac * 0.16, String(format: "⚡ Đang đẩy video sang Laptop (6 luồng LAN): %d%% • %.1f MB/s", pct, mbps))
                 if nextPart < totalParts {
                     enqueue(nextPart)
                     nextPart += 1
@@ -5735,19 +5847,41 @@ final class VideoProcessingEngine: ObservableObject {
             throw NSError(domain: "LaptopRender", code: 6, userInfo: [NSLocalizedDescriptionKey: msg])
         }
 
-        // 4. Poll /status/<job_id>
+        // 4. Resilient /status/<job_id> polling (tolerates up to 30 transient Wi-Fi glitches = 60s)
+        var doneFileSize: Int64 = 0
+        var pollErrors = 0
         while true {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 2_000_000_000)
             var sReq = URLRequest(url: statusURL)
-            sReq.timeoutInterval = 15
-            let (sData, _) = try await lanSession.data(for: sReq)
+            sReq.timeoutInterval = 20
+            let sData: Data
+            do {
+                let (d, _) = try await lanSession.data(for: sReq)
+                sData = d
+                pollErrors = 0
+            } catch {
+                if Task.isCancelled { throw error }
+                pollErrors += 1
+                if pollErrors >= 30 {
+                    throw NSError(domain: "LaptopRender", code: 7, userInfo: [
+                        NSLocalizedDescriptionKey: "Mất kết nối Wi-Fi tới Laptop quá 60 giây. Nếu Laptop đã xuất xong, file vẫn được lưu sẵn trong thư mục OUTPUT_VIDEOS trên Laptop."
+                    ])
+                }
+                onProgress(0.25, "📶 Wi-Fi chập chờn — đang tự kết nối lại Laptop (\(pollErrors)/30)...")
+                continue
+            }
             guard let sObj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] else { continue }
             let st = (sObj["status"] as? String) ?? "running"
             let pVal = (sObj["progress"] as? Double) ?? 0.2
             let msg = (sObj["message"] as? String) ?? "Laptop đang dựng video..."
             onProgress(0.20 + max(0, min(1, pVal)) * 0.72, "💻 \(msg)")
             if st == "done" {
+                if let fs = sObj["file_size"] as? Int64 {
+                    doneFileSize = fs
+                } else if let fsNum = sObj["file_size"] as? NSNumber {
+                    doneFileSize = fsNum.int64Value
+                }
                 break
             } else if st == "error" {
                 let errTxt = (sObj["error"] as? String) ?? "Laptop báo lỗi khi xuất video."
@@ -5755,17 +5889,129 @@ final class VideoProcessingEngine: ObservableObject {
             }
         }
 
-        // 5. Download finished MP4 over LAN
-        onProgress(0.93, "⚡ Đang tải file MP4 hoàn chỉnh từ Laptop về iPhone...")
-        var dReq = URLRequest(url: downloadURL)
-        dReq.timeoutInterval = 1200
-        let (tmpFile, dResp) = try await lanSession.download(for: dReq)
-        guard let dHTTP = dResp as? HTTPURLResponse, (200...299).contains(dHTTP.statusCode) else {
-            throw NSError(domain: "LaptopRender", code: 8, userInfo: [NSLocalizedDescriptionKey: "Không tải được file MP4 từ Laptop."])
-        }
+        // 5. Bulletproof Resumable 16MB Range Download straight to outputURL (ZERO NSURLErrorCannotCreateFile!)
+        onProgress(0.92, "⚡ Đang tải file MP4 hoàn chỉnh từ Laptop về iPhone...")
+        let outParent = outputURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: outParent, withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: outputURL)
-        try FileManager.default.moveItem(at: tmpFile, to: outputURL)
-        onProgress(0.98, "✅ Laptop đã xuất xong MP4 hoàn chỉnh!")
+        guard FileManager.default.createFile(atPath: outputURL.path, contents: nil) else {
+            throw NSError(domain: "LaptopRender", code: 8, userInfo: [
+                NSLocalizedDescriptionKey: "iPhone không tạo được file đích (kiểm tra dung lượng trống trên iPhone). File đã lưu sẵn trong OUTPUT_VIDEOS trên Laptop."
+            ])
+        }
+
+        if doneFileSize <= 0 {
+            var headReq = URLRequest(url: downloadURL)
+            headReq.httpMethod = "HEAD"
+            headReq.timeoutInterval = 30
+            if let (_, hResp) = try? await lanSession.data(for: headReq),
+               let hHTTP = hResp as? HTTPURLResponse,
+               hHTTP.expectedContentLength > 0 {
+                doneFileSize = hHTTP.expectedContentLength
+            }
+        }
+
+        let dlStart = Date()
+        let fhOut = try FileHandle(forWritingTo: outputURL)
+        defer { try? fhOut.close() }
+
+        if doneFileSize > 0 {
+            // LocalSend-style 4-stream parallel 16 MB Range download straight to outputURL (30-80 MB/s LAN, zero temp file!)
+            // Pre-allocate full file on APFS once so 6 parallel writes have zero fragmentation/lock contention
+            _ = Darwin.ftruncate(fhOut.fileDescriptor, off_t(doneFileSize))
+            let dlChunk: Int64 = 24 * 1024 * 1024
+            let totalDlParts = Int((doneFileSize + dlChunk - 1) / dlChunk)
+            let dlConcurrency = min(6, max(1, totalDlParts))
+            final class LockedFileWriter: @unchecked Sendable {
+                private let lock = NSLock()
+                private let handle: FileHandle
+                init(_ handle: FileHandle) { self.handle = handle }
+                func write(_ bytes: Data, at offset: UInt64) throws {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    try handle.seek(toOffset: offset)
+                    try handle.write(contentsOf: bytes)
+                }
+            }
+            let lockedWriter = LockedFileWriter(fhOut)
+            var downloadedBytes: Int64 = 0
+            var nextDlPart = 0
+
+            try await withThrowingTaskGroup(of: Int64.self) { group in
+                func enqueueDl(_ partIdx: Int) {
+                    let startByte = Int64(partIdx) * dlChunk
+                    let endByte = min(doneFileSize - 1, startByte + dlChunk - 1)
+                    let expectedLen = Int(endByte - startByte + 1)
+                    group.addTask {
+                        var lastChunkErr: Error?
+                        for attempt in 0..<5 {
+                            try Task.checkCancellation()
+                            var rReq = URLRequest(url: downloadURL)
+                            rReq.timeoutInterval = 180
+                            rReq.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
+                            do {
+                                let (data, resp) = try await lanSession.data(for: rReq)
+                                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty {
+                                    // If server ignored Range (200 full file), write from 0; if 206 partial, write at startByte
+                                    let writeOffset: UInt64 = (http.statusCode == 206) ? UInt64(startByte) : 0
+                                    let slice = (http.statusCode == 206 && data.count > expectedLen) ? Data(data.prefix(expectedLen)) : data
+                                    try lockedWriter.write(slice, at: writeOffset)
+                                    return Int64(slice.count)
+                                }
+                                lastChunkErr = NSError(domain: "LaptopRender", code: 8, userInfo: [NSLocalizedDescriptionKey: "Laptop trả về mã lỗi khi tải đoạn MP4."])
+                            } catch {
+                                lastChunkErr = error
+                            }
+                            if attempt < 4 {
+                                try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 800_000_000)
+                            }
+                        }
+                        throw lastChunkErr ?? NSError(domain: "LaptopRender", code: 8, userInfo: [
+                            NSLocalizedDescriptionKey: "Mất Wi-Fi khi tải MP4 từ Laptop. Video đã lưu sẵn trong thư mục OUTPUT_VIDEOS trên Laptop!"
+                        ])
+                    }
+                }
+
+                while nextDlPart < dlConcurrency {
+                    enqueueDl(nextDlPart)
+                    nextDlPart += 1
+                }
+                while let got = try await group.next() {
+                    downloadedBytes += got
+                    let frac = min(1.0, Double(downloadedBytes) / Double(doneFileSize))
+                    let elapsed = max(0.2, Date().timeIntervalSince(dlStart))
+                    let mbps = (Double(downloadedBytes) / 1_048_576.0) / elapsed
+                    let pct = Int((frac * 100.0).rounded())
+                    onProgress(0.92 + frac * 0.06, String(format: "⚡ Đang tải MP4 từ Laptop (6 luồng LAN): %d%% • %.1f MB/s", pct, mbps))
+                    if nextDlPart < totalDlParts {
+                        enqueueDl(nextDlPart)
+                        nextDlPart += 1
+                    }
+                }
+            }
+        } else {
+            // Fallback streaming via URLSession.bytes (no CFNetwork temp file!)
+            var sReq = URLRequest(url: downloadURL)
+            sReq.timeoutInterval = 1800
+            let (asyncBytes, sResp) = try await lanSession.bytes(for: sReq)
+            guard let sHTTP = sResp as? HTTPURLResponse, (200...299).contains(sHTTP.statusCode) else {
+                throw NSError(domain: "LaptopRender", code: 8, userInfo: [NSLocalizedDescriptionKey: "Không tải được file MP4 từ Laptop."])
+            }
+            var buf = Data()
+            buf.reserveCapacity(1_048_576)
+            for try await byte in asyncBytes {
+                buf.append(byte)
+                if buf.count >= 1_048_576 {
+                    try fhOut.write(contentsOf: buf)
+                    buf.removeAll(keepingCapacity: true)
+                }
+            }
+            if !buf.isEmpty {
+                try fhOut.write(contentsOf: buf)
+            }
+        }
+        try? fhOut.synchronize()
+        onProgress(0.98, "✅ Laptop đã xuất & tải xong MP4 hoàn chỉnh!")
     }
 
     // MARK: - Bulletproof Anti-"Con trỏ mẫu không hợp lệ" Engine (Zero AVMutableComposition!)

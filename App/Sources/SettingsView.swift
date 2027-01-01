@@ -1009,6 +1009,19 @@ struct SettingsView: View {
                     }
 
                     Button {
+                        scanLaptopViaLocalSend()
+                    } label: {
+                        HStack {
+                            Image(systemName: isCheckingLaptop ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right")
+                                .foregroundColor(.green)
+                            Text(isCheckingLaptop ? "Đang dò tìm Laptop trong Wi-Fi..." : "Tự tìm Laptop qua Wi-Fi (kiểu LocalSend)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.green)
+                        }
+                    }
+                    .disabled(isCheckingLaptop)
+
+                    Button {
                         checkLaptopRenderServer()
                     } label: {
                         HStack {
@@ -1025,6 +1038,28 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundColor(laptopOnline ? .green : .orange)
                     }
+                }
+            }
+        }
+    }
+
+    private func scanLaptopViaLocalSend() {
+        isCheckingLaptop = true
+        laptopCheckStatus = "🔍 Đang quét Laptop trong mạng Wi-Fi (kiểu LocalSend)..."
+        laptopOnline = false
+        Task {
+            if let found = await VideoProcessingEngine.discoverLaptopViaLocalSendUDP(timeoutSeconds: 2.8) {
+                await MainActor.run {
+                    settings.laptopRenderServerURL = found.url
+                    isCheckingLaptop = false
+                    laptopOnline = true
+                    laptopCheckStatus = "✅ Đã tự tìm thấy \(found.hostname) (\(found.url)) • \(found.cpuThreads)/\(found.cpuTotal) luồng!"
+                }
+            } else {
+                await MainActor.run {
+                    isCheckingLaptop = false
+                    laptopOnline = false
+                    laptopCheckStatus = "⚠️ Chưa thấy tín hiệu Laptop. Hãy chắc chắn đã mở start_server.bat (v13) và cùng Wi-Fi."
                 }
             }
         }
