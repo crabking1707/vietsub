@@ -975,7 +975,7 @@ struct SettingsView: View {
     private var laptopRenderSection: some View {
         Section(
             header: Text("💻 Render Bước 4 bằng Laptop (Wi-Fi LAN)"),
-            footer: Text("Khi bật, iPhone sẽ gửi video gốc + SRT Việt qua Wi-Fi nội bộ sang laptop (script CuaVietsub Laptop Server) để dùng CPU/GPU laptop xuất MP4 nhanh hơn nhiều. Nếu tắt hoặc mất kết nối, app tự động quay lại xuất trên iPhone.")
+            footer: Text("Khi bật, hỗ trợ CẢ 2 CHẾ ĐỘ (nhập SRT sẵn lẫn tự quét/dịch không cần SRT): iPhone đẩy toàn bộ bước lồng tiếng 16 luồng & xuất FFmpeg CPU/GPU sang laptop qua Wi-Fi nội bộ. Nếu laptop tắt hoặc mất kết nối, app tự động quay lại xuất trên iPhone.")
         ) {
             Toggle("Dùng CPU/GPU Laptop xuất video", isOn: $settings.useLaptopRenderServer)
                 .tint(.cyan)

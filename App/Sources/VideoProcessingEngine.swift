@@ -314,43 +314,140 @@ final class VideoProcessingEngine: ObservableObject {
                 var completedViaFullCloud = false
 
                 // =========================================================================
-                // FAST PATH L: LAPTOP LAN RENDER SERVER (Bước 4 qua Wi-Fi -> CPU/GPU Laptop!)
+                // FAST PATH L: LAPTOP LAN RENDER SERVER (Hỗ trợ CẢ 2 CHẾ ĐỘ: Nhập SRT & Tự Dịch!)
                 // =========================================================================
-                if useLaptopRender && !cleanLaptopURL.isEmpty, hasImportedSRT, let srtSegs = importedSRTSegments, !srtSegs.isEmpty {
-                    do {
-                        stage = .rendering
-                        currentChunkInfo = "💻 Đang xuất Bước 4 bằng Laptop (LAN Wi-Fi)"
-                        statusDetail = "Đang gửi video & SRT Việt sang Laptop..."
-                        progress = 0.05
-                        try await Self.runLaptopRenderPipeline(
-                            serverURL: cleanLaptopURL,
-                            videoURL: videoURL,
-                            segments: srtSegs,
-                            outputURL: finalVideoURL,
-                            watermarkText: showWatermark ? watermarkText : "",
-                            watermarkXRatio: watermarkXRatio,
-                            watermarkYRatio: watermarkYRatio,
-                            bgmVolume: bgmVolume,
-                            blurTopRatio: blurTopRatio,
-                            blurHeightRatio: blurHeightRatio,
-                            targetVideoSpeed: targetVideoSpeed,
-                            useFullHD: useFullHD,
-                            voice: reviewNeuralVoice,
-                            speechRate: speechRate,
-                            workDir: jobTempDir
-                        ) { pFrac, pMsg in
-                            Task { @MainActor in
-                                self.stage = .rendering
-                                self.progress = max(self.progress, min(0.97, pFrac))
-                                self.statusDetail = pMsg
+                if useLaptopRender && !cleanLaptopURL.isEmpty {
+                    let laptopOnline = await Self.isLaptopServerReachable(serverURL: cleanLaptopURL)
+                    if laptopOnline {
+                        do {
+                            var laptopVietnameseSegs: [SubtitleSegment] = []
+
+                            if hasImportedSRT, let srtSegs = importedSRTSegments, !srtSegs.isEmpty {
+                                if importedSRTIsVietnamese {
+                                    laptopVietnameseSegs = srtSegs
+                                } else {
+                                    stage = .translating
+                                    currentChunkInfo = "💻 Chế độ Laptop: Đang dịch SRT Trung sang Việt..."
+                                    statusDetail = "✨ AI đang dịch \(srtSegs.count) câu từ SRT gốc trước khi gửi Laptop..."
+                                    progress = 0.05
+                                    var tr = try await Self.translateSegmentsTurbo(
+                                        srtSegs,
+                                        sourceLang: sourceLang,
+                                        geminiAPIKey: geminiKey,
+                                        aiStyle: aiStyle,
+                                        aiPronouns: aiPronouns,
+                                        tightDuration: aiTightDuration,
+                                        antiRepeat: aiAntiRepeat
+                                    ) { frac in
+                                        Task { @MainActor in
+                                            self.progress = max(self.progress, 0.05 + frac * 0.25)
+                                        }
+                                    }
+                                    tr = Self.deduplicateTranslatedSegments(tr)
+                                    tr = Self.splitLongTranslatedSegments(tr)
+                                    laptopVietnameseSegs = tr
+                                }
+                            } else {
+                                // Chế độ không có SRT: iPhone chỉ quét chữ/chép lời + AI dịch (nhẹ, không render),
+                                // sau đó đẩy toàn bộ lồng tiếng 16 luồng + xuất FFmpeg GPU sang Laptop!
+                                let prepChunkMins = (totalDuration > 3600) ? min(chunkMinutes, 5) : chunkMinutes
+                                let prepChunkLen = Double(prepChunkMins * 60)
+                                let prepTotalChunks = max(1, Int(ceil(totalDuration / prepChunkLen)))
+                                let prepAsset = AVURLAsset(url: videoURL)
+                                for cIdx in 0..<prepTotalChunks {
+                                    try Task.checkCancellation()
+                                    let cStart = Double(cIdx) * prepChunkLen
+                                    let cEnd = min(totalDuration, cStart + prepChunkLen)
+                                    let cDur = cEnd - cStart
+                                    currentChunkInfo = "💻 Chuẩn bị phụ đề cho Laptop (đoạn \(cIdx + 1)/\(prepTotalChunks))"
+                                    let cDir = jobTempDir.appendingPathComponent("laptop_prep_\(cIdx)", isDirectory: true)
+                                    try? FileManager.default.createDirectory(at: cDir, withIntermediateDirectories: true)
+                                    let chunkTranslated = try await self.prepareChunkData(
+                                        asset: prepAsset,
+                                        idx: cIdx,
+                                        totalChunks: prepTotalChunks,
+                                        cStart: cStart,
+                                        cDur: cDur,
+                                        cDir: cDir,
+                                        prebuiltSegments: nil,
+                                        importedSRTSegments: nil,
+                                        importedSRTIsVietnamese: false,
+                                        recogMode: recogMode,
+                                        sourceLang: sourceLang,
+                                        blurTopRatio: blurTopRatio,
+                                        blurHeightRatio: blurHeightRatio,
+                                        turboRenderMode: turboRenderMode,
+                                        geminiKey: geminiKey,
+                                        aiStyle: aiStyle,
+                                        aiPronouns: aiPronouns,
+                                        aiTightDuration: aiTightDuration,
+                                        aiAntiRepeat: aiAntiRepeat,
+                                        speechRate: speechRate,
+                                        voiceId: voiceId,
+                                        useEdgeDirect: false,
+                                        voiceEngineMode: voiceEngineMode,
+                                        useReviewServer: false,
+                                        cleanVoiceServerURL: "",
+                                        reviewNeuralVoice: reviewNeuralVoice,
+                                        reviewPitchHz: reviewPitchHz,
+                                        useGeminiTTS: false,
+                                        geminiTTSVoice: geminiTTSVoice,
+                                        slowDownVideo: slowDownVideo,
+                                        ttsWorkers: 8,
+                                        reportUI: true,
+                                        skipTTS: true
+                                    )
+                                    for seg in chunkTranslated {
+                                        laptopVietnameseSegs.append(SubtitleSegment(
+                                            start: seg.start + cStart,
+                                            end: seg.end + cStart,
+                                            sourceText: seg.sourceText,
+                                            vietnameseText: seg.vietnameseText
+                                        ))
+                                    }
+                                    try? FileManager.default.removeItem(at: cDir)
+                                }
                             }
+
+                            try Task.checkCancellation()
+                            stage = .rendering
+                            currentChunkInfo = "💻 Đang xuất bằng CPU/GPU Laptop (LAN Wi-Fi)"
+                            statusDetail = "Đang gửi video & \(laptopVietnameseSegs.count) câu Việt sang Laptop..."
+                            let startProgress = max(self.progress, 0.35)
+                            try await Self.runLaptopRenderPipeline(
+                                serverURL: cleanLaptopURL,
+                                videoURL: videoURL,
+                                segments: laptopVietnameseSegs,
+                                outputURL: finalVideoURL,
+                                watermarkText: showWatermark ? watermarkText : "",
+                                watermarkXRatio: watermarkXRatio,
+                                watermarkYRatio: watermarkYRatio,
+                                bgmVolume: bgmVolume,
+                                blurTopRatio: blurTopRatio,
+                                blurHeightRatio: blurHeightRatio,
+                                targetVideoSpeed: targetVideoSpeed,
+                                useFullHD: useFullHD,
+                                voice: reviewNeuralVoice,
+                                speechRate: speechRate,
+                                workDir: jobTempDir
+                            ) { pFrac, pMsg in
+                                Task { @MainActor in
+                                    self.stage = .rendering
+                                    let mappedP = startProgress + pFrac * (0.97 - startProgress)
+                                    self.progress = max(self.progress, min(0.97, mappedP))
+                                    self.statusDetail = pMsg
+                                }
+                            }
+                            allGlobalSegments = laptopVietnameseSegs
+                            completedViaFullCloud = true
+                        } catch {
+                            if Task.isCancelled { throw error }
+                            statusDetail = "⚠️ Laptop chưa phản hồi (\(error.localizedDescription)) — tự chuyển về dựng trên iPhone..."
+                            try? await Task.sleep(nanoseconds: 900_000_000)
                         }
-                        allGlobalSegments = srtSegs
-                        completedViaFullCloud = true
-                    } catch {
-                        if Task.isCancelled { throw error }
-                        statusDetail = "⚠️ Laptop chưa phản hồi (\(error.localizedDescription)) — tự chuyển về dựng trên iPhone..."
-                        try? await Task.sleep(nanoseconds: 900_000_000)
+                    } else {
+                        statusDetail = "⚠️ Không thấy Laptop LAN (\(cleanLaptopURL)) — tự chuyển sang dựng trên iPhone..."
+                        try? await Task.sleep(nanoseconds: 600_000_000)
                     }
                 }
 
@@ -1027,7 +1124,8 @@ final class VideoProcessingEngine: ObservableObject {
         geminiTTSVoice: String,
         slowDownVideo: Bool,
         ttsWorkers: Int,
-        reportUI: Bool
+        reportUI: Bool,
+        skipTTS: Bool = false
     ) async throws -> [SubtitleSegment] {
         if let prebuilt = prebuiltSegments {
             let cEnd = cStart + cDur
@@ -1162,6 +1260,10 @@ final class VideoProcessingEngine: ObservableObject {
             translated = Self.deduplicateTranslatedSegments(translated)
             translated = Self.splitLongTranslatedSegments(translated)
             try Task.checkCancellation()
+        }
+
+        if skipTTS {
+            return translated
         }
 
         if reportUI {
@@ -5435,6 +5537,21 @@ final class VideoProcessingEngine: ObservableObject {
         let s = (totalMs % 60_000) / 1000
         let ms = totalMs % 1000
         return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
+    }
+
+    nonisolated private static func isLaptopServerReachable(serverURL: String) async -> Bool {
+        var base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard let url = URL(string: "\(base)/health") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            return (200...299).contains(code)
+        } catch {
+            return false
+        }
     }
 
     private static func runLaptopRenderPipeline(
