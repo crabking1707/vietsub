@@ -171,6 +171,18 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
             title: "Biển Hoa Remix — Châu Kiệt Luân",
             fileName: "BGM_BienHoa_Remix.m4a",
             isBundled: true
+        ),
+        BackgroundMusicTrack(
+            id: "bundled_anh_la_ai_da_lo_yeu",
+            title: "Anh Là Ai × Đã Lỡ Yêu Em Nhiều (Pegasus Mashup)",
+            fileName: "BGM_AnhLaAi_DaLoYeuEmNhieu.m4a",
+            isBundled: true
+        ),
+        BackgroundMusicTrack(
+            id: "bundled_day_bien",
+            title: "Đáy Biển (海底) — Nhất Chi Lựu Liên",
+            fileName: "BGM_DayBien_NhatChiLuuLien.m4a",
+            isBundled: true
         )
     ]
 }

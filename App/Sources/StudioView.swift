@@ -1629,7 +1629,7 @@ struct StudioView: View {
                         .foregroundColor(.secondary)
                 }
 
-                Section(header: Text("Nhạc Remix có sẵn (bấm để thêm/bỏ)")) {
+                Section(header: Text("Nhạc nền có sẵn (bấm để thêm/bỏ)")) {
                     ForEach(BackgroundMusicTrack.bundledPresets) { preset in
                         let isSelected = settings.selectedMusicTracks.contains(where: { $0.id == preset.id })
                         Button {
