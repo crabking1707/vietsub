@@ -14,6 +14,8 @@ struct SettingsView: View {
     @State private var previewPlayer: AVAudioPlayer? = nil
     @State private var showTikTokVoiceLogin: Bool = false
     @State private var geminiKeyDraft: String = ""
+    @State private var backupKeyDraft: String = ""
+    @State private var backupKeyStatus: String = "" 
     @State private var showGeminiKey: Bool = false
     @State private var isVerifyingGeminiKey: Bool = false
     @State private var isCheckingCloudGPU: Bool = false
@@ -650,9 +652,113 @@ struct SettingsView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundColor(geminiKeyValid ? .green : .orange)
                     } else if !settings.geminiAPIKey.isEmpty {
-                        Text("✅ Đã lưu Key (\(settings.geminiAPIKey.prefix(8))•••)")
+                        Text("✅ Đã lưu Key chính (\(settings.geminiAPIKey.prefix(8))•••)")
                             .font(.caption)
                             .foregroundColor(.green)
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Key dự phòng (tự chuyển khi Key chính hết lượt 429)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            let totalKeys = GeminiEndpointRouter.splitKeys(settings.allGeminiAPIKeys).count
+                            if totalKeys > 1 {
+                                Text("\(totalKeys) Key")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.18))
+                                    .foregroundColor(.green)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        ForEach(Array(settings.backupGeminiKeyList.enumerated()), id: \.offset) { idx, bKey in
+                            HStack(spacing: 8) {
+                                Image(systemName: "key.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.cyan)
+                                Text("Key #\(idx + 2): \(String(bKey.prefix(10)))•••\(String(bKey.suffix(4)))")
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    var list = settings.backupGeminiKeyList
+                                    if idx < list.count {
+                                        list.remove(at: idx)
+                                        settings.geminiBackupAPIKeys = list.joined(separator: "\n")
+                                        backupKeyStatus = "Đã xóa Key dự phòng #\(idx + 2)."
+                                    }
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundColor(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("Dán thêm API Key dự phòng (AIza... / AQ...)", text: $backupKeyDraft)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                                .textFieldStyle(.roundedBorder)
+
+                            Button {
+                                if let clip = UIPasteboard.general.string {
+                                    backupKeyDraft = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            } label: {
+                                Text("Dán")
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(Color.cyan.opacity(0.18))
+                                    .foregroundColor(.cyan)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                let newKeys = GeminiEndpointRouter.splitKeys(backupKeyDraft)
+                                guard !newKeys.isEmpty else {
+                                    backupKeyStatus = "⚠️ Bạn chưa dán Key dự phòng."
+                                    return
+                                }
+                                let existing = Set(GeminiEndpointRouter.splitKeys(settings.allGeminiAPIKeys))
+                                let toAdd = newKeys.filter { !existing.contains($0) }
+                                if toAdd.isEmpty {
+                                    backupKeyStatus = "Key này đã tồn tại trong danh sách."
+                                } else {
+                                    let updated = settings.backupGeminiKeyList + toAdd
+                                    settings.geminiBackupAPIKeys = updated.joined(separator: "\n")
+                                    backupKeyDraft = ""
+                                    backupKeyStatus = "✅ Đã thêm \(toAdd.count) Key dự phòng (tổng \(GeminiEndpointRouter.splitKeys(settings.allGeminiAPIKeys).count) Key xoay vòng)."
+                                }
+                            } label: {
+                                Text("+ Thêm")
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.green.opacity(0.22))
+                                    .foregroundColor(.green)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if !backupKeyStatus.isEmpty {
+                            Text(backupKeyStatus)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
 

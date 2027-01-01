@@ -226,7 +226,7 @@ final class VideoProcessingEngine: ObservableObject {
         let isLowRAM = ProcessInfo.processInfo.physicalMemory < 3_000_000_000
         let chunkMinutes = isLowRAM ? min(5, settings.chunkMinutes) : max(4, min(15, settings.chunkMinutes))
         let useFullHD = !isLowRAM && (settings.exportQuality == ExportResolution.fullHD.rawValue)
-        let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let geminiKey = settings.allGeminiAPIKeys
         let voiceId = settings.voiceIdentifier
         let voiceEngineMode = settings.voiceEngineMode
         let cleanVoiceServerURL: String = {
@@ -1332,7 +1332,13 @@ final class VideoProcessingEngine: ObservableObject {
                 aiStyle: aiStyle,
                 aiPronouns: aiPronouns,
                 tightDuration: aiTightDuration,
-                antiRepeat: aiAntiRepeat
+                antiRepeat: aiAntiRepeat,
+                onBatchStatus: { msg in
+                    guard reportUI else { return }
+                    Task { @MainActor in
+                        self.statusDetail = msg
+                    }
+                }
             ) { frac in
                 guard reportUI else { return }
                 Task { @MainActor in
@@ -2540,6 +2546,7 @@ final class VideoProcessingEngine: ObservableObject {
         aiPronouns: String = "",
         tightDuration: Bool = true,
         antiRepeat: Bool = true,
+        onBatchStatus: ((String) -> Void)? = nil,
         onProgress: @escaping (Double) -> Void
     ) async throws -> [SubtitleSegment] {
         guard !segments.isEmpty else { return [] }
@@ -2559,15 +2566,18 @@ final class VideoProcessingEngine: ObservableObject {
                 allLines: segments.map(\.sourceText),
                 apiKey: geminiAPIKey
             )
-            let batchSize = 25
+            let batchSize = 60
             let contextWindow = 4
             let totalBatches = max(1, Int(ceil(Double(output.count) / Double(batchSize))))
+            let keyCount = GeminiEndpointRouter.splitKeys(geminiAPIKey).count
 
             for b in 0..<totalBatches {
                 try Task.checkCancellation()
                 let lo = b * batchSize
                 let hi = min(output.count, lo + batchSize)
                 let batchSlice = Array(output[lo..<hi])
+                let keyHint = keyCount > 1 ? " • \(keyCount) Key" : ""
+                onBatchStatus?("✨ AI đang dịch lô \(b + 1)/\(totalBatches) (\(hi)/\(output.count) câu\(keyHint))...")
 
                 let ctxStart = max(0, lo - contextWindow)
                 let prevTranslated: [(orig: String, vi: String)] = (ctxStart..<lo).compactMap { idx in
@@ -2606,10 +2616,10 @@ final class VideoProcessingEngine: ObservableObject {
                         output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
                     }
                 }
-                // Tự động retry cho MỌI câu còn thiếu hoặc còn dính chữ Trung (kể cả khi cả lô 25 câu bị lỗi 429/JSON!)
+                // Chỉ retry bằng Gemini những câu THỰC SỰ còn trống hoặc còn dính chữ Hán (không gọi lặp khi fallback đã dịch sạch!)
                 let missingLocal = (0..<batchSlice.count).filter { localIdx in
                     let t = output[lo + localIdx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return translatedMap[lo + localIdx] == nil || t.isEmpty || Self.containsHanCharacters(t)
+                    return t.isEmpty || Self.containsHanCharacters(t)
                 }
                 if !missingLocal.isEmpty {
                     // Nếu cả lô bị lỗi (thường do Gemini 429), nghỉ 1.2s rồi chia nửa lô để retry chắc chắn thành công
@@ -2888,31 +2898,51 @@ final class VideoProcessingEngine: ObservableObject {
 
         let expectedIds = Set(batch.indices.map { baseIndex + $0 })
 
-        for model in models {
-            for url in GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey) {
-            var backoffNs: UInt64 = 1_000_000_000
-            for attempt in 0..<3 {
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 35
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = bodyData
+        let activeKeys = GeminiEndpointRouter.orderedActiveKeys(from: apiKey)
+        for activeKey in activeKeys {
+            var keyExhausted = false
+            for model in models {
+                if keyExhausted { break }
+                for url in GeminiEndpointRouter.generateContentURLsForSingleKey(model: model, singleKey: activeKey) {
+                if keyExhausted { break }
+                var backoffNs: UInt64 = 1_000_000_000
+                let maxAttempts = activeKeys.count > 1 ? 1 : 2
+                for attempt in 0..<maxAttempts {
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 24
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = bodyData
 
-                do {
-                    let (data, resp) = try await URLSession.shared.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    if code == 404 || code == 400 {
-                        // Model not available on this key -> immediately try next model
-                        break
-                    }
-                    if code == 429 || code >= 500 {
-                        if attempt < 2 {
-                            try? await Task.sleep(nanoseconds: backoffNs)
-                            backoffNs *= 2
-                            continue
+                    do {
+                        let (data, resp) = try await URLSession.shared.data(for: req)
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        if code == 404 || code == 400 {
+                            // Model not available on this key -> immediately try next model
+                            break
                         }
-                        break
-                    }
+                        if code == 429 || code == 403 {
+                            GeminiEndpointRouter.markRateLimited(activeKey)
+                            if activeKeys.count > 1 {
+                                // Immediately rotate to the next backup API key with 0s wait!
+                                keyExhausted = true
+                                break
+                            }
+                            if attempt + 1 < maxAttempts {
+                                try? await Task.sleep(nanoseconds: backoffNs)
+                                backoffNs *= 2
+                                continue
+                            }
+                            break
+                        }
+                        if code >= 500 {
+                            if attempt + 1 < maxAttempts {
+                                try? await Task.sleep(nanoseconds: backoffNs)
+                                backoffNs *= 2
+                                continue
+                            }
+                            break
+                        }
                     if (200...299).contains(code),
                        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let candidates = json["candidates"] as? [[String: Any]],
@@ -2935,19 +2965,20 @@ final class VideoProcessingEngine: ObservableObject {
                                     }
                                 }
                             }
-                            if resultMap.count == expectedIds.count || (attempt == 2 && resultMap.count >= max(1, expectedIds.count * 4 / 5)) {
+                            if resultMap.count == expectedIds.count || (attempt + 1 == maxAttempts && resultMap.count >= max(1, expectedIds.count * 4 / 5)) {
                                 return resultMap
                             }
                         }
                     }
                 } catch {
-                    if attempt < 2 {
+                    if attempt + 1 < maxAttempts {
                         try? await Task.sleep(nanoseconds: backoffNs)
                         backoffNs *= 2
                         continue
                     }
                 }
-            }
+                }
+                }
             }
         }
         return [:]

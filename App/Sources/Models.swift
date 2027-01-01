@@ -188,64 +188,121 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
 }
 
 
+final class GeminiKeyPool: @unchecked Sendable {
+    static let shared = GeminiKeyPool()
+    private let lock = NSLock()
+    private var rateLimitedUntil: [String: Date] = [:]
+
+    func markRateLimited(_ key: String, cooldownSeconds: TimeInterval = 65) {
+        lock.lock()
+        rateLimitedUntil[key] = Date().addingTimeInterval(cooldownSeconds)
+        lock.unlock()
+    }
+
+    func orderedKeys(from keys: [String]) -> [String] {
+        let now = Date()
+        lock.lock()
+        var ready: [String] = []
+        var cooled: [(key: String, until: Date)] = []
+        for k in keys {
+            if let until = rateLimitedUntil[k], until > now {
+                cooled.append((k, until))
+            } else {
+                ready.append(k)
+            }
+        }
+        lock.unlock()
+        let sortedCooled = cooled.sorted { $0.until < $1.until }.map(\.key)
+        return ready + sortedCooled
+    }
+}
+
 enum GeminiEndpointRouter {
-    /// Active Gemini text/multimodal models ordered from newest/fastest (Gemini Helium) to fallback (2027+).
+    /// Active Gemini text/multimodal models ordered by verified speed & Free Tier reliability (2027+).
     static let preferredTextModels: [String] = [
-        "gemini-helium",
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
         "gemini-2.5-flash-lite"
     ]
-    static let primaryTextModel: String = "gemini-helium"
+    static let primaryTextModel: String = "gemini-3.5-flash-lite"
 
-    /// Tries candidate models and endpoints (Vertex AI Express + Google AI Studio) with automatic 404 fallback.
+    /// Splits a single or multi-line/comma-separated Gemini API key string into clean unique keys.
+    static func splitKeys(_ raw: String) -> [String] {
+        let parts = raw.components(separatedBy: CharacterSet(charactersIn: "\n\r,;"))
+        var seen = Set<String>()
+        var result: [String] = []
+        for p in parts {
+            let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !seen.contains(trimmed) {
+                seen.insert(trimmed)
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    static func orderedActiveKeys(from raw: String) -> [String] {
+        return GeminiKeyPool.shared.orderedKeys(from: splitKeys(raw))
+    }
+
+    static func markRateLimited(_ key: String, cooldownSeconds: TimeInterval = 65) {
+        GeminiKeyPool.shared.markRateLimited(key, cooldownSeconds: cooldownSeconds)
+    }
+
+    /// Tries all available API keys + models + endpoints with automatic 429 key-failover and 404 model-fallback.
     static func postGenerateContent(
         models: [String] = preferredTextModels,
         apiKey: String,
         bodyData: Data?,
         timeoutInterval: TimeInterval = 18
     ) async -> (data: Data?, statusCode: Int, modelUsed: String?, surface: String?, errorMessage: String?) {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKey.isEmpty, let payload = bodyData else {
+        let keys = orderedActiveKeys(from: apiKey)
+        guard !keys.isEmpty, let payload = bodyData else {
             return (nil, 0, nil, nil, nil)
         }
         var lastCode = 0
         var lastErrorMessage: String? = nil
 
-        for model in models {
-            let urls = generateContentURLs(model: model, apiKey: cleanKey)
-            for url in urls {
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = timeoutInterval
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = payload
-                do {
-                    let (data, resp) = try await URLSession.shared.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    lastCode = code
-                    if (200...299).contains(code) {
-                        let surface = url.host?.contains("aiplatform") == true ? "Vertex AI Express" : "Google AI Studio"
-                        return (data, code, model, surface, nil)
+        for key in keys {
+            var keyExhausted = false
+            for model in models {
+                if keyExhausted { break }
+                let urls = generateContentURLsForSingleKey(model: model, singleKey: key)
+                for url in urls {
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = timeoutInterval
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = payload
+                    do {
+                        let (data, resp) = try await URLSession.shared.data(for: req)
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        lastCode = code
+                        if (200...299).contains(code) {
+                            let surface = url.host?.contains("aiplatform") == true ? "Vertex AI Express" : "Google AI Studio"
+                            return (data, code, model, surface, nil)
+                        }
+                        if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let errObj = j["error"] as? [String: Any],
+                           let msg = errObj["message"] as? String, !msg.isEmpty {
+                            lastErrorMessage = msg
+                        }
+                        if code == 429 || code == 403 {
+                            markRateLimited(key)
+                            keyExhausted = true
+                            break
+                        }
+                    } catch {
+                        if lastCode == 0 { lastCode = -1 }
                     }
-                    if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let errObj = j["error"] as? [String: Any],
-                       let msg = errObj["message"] as? String, !msg.isEmpty {
-                        lastErrorMessage = msg
-                    }
-                } catch {
-                    if lastCode == 0 { lastCode = -1 }
                 }
             }
         }
         return (nil, lastCode, nil, nil, lastErrorMessage)
     }
 
-    /// Returns candidate generateContent URLs for a model + API key.
-    /// Keys starting with "AQ." can belong to either Vertex AI Express Mode (aiplatform.googleapis.com)
-    /// or Google AI Studio (generativelanguage.googleapis.com), so we automatically support both.
-    static func generateContentURLs(model: String, apiKey: String) -> [URL] {
-        let cleaned = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func generateContentURLsForSingleKey(model: String, singleKey: String) -> [URL] {
+        let cleaned = singleKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty,
               let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return []
@@ -264,6 +321,14 @@ enum GeminiEndpointRouter {
             }
         }
         return urls
+    }
+
+    /// Returns candidate generateContent URLs using the highest-priority non-rate-limited API key.
+    static func generateContentURLs(model: String, apiKey: String) -> [URL] {
+        guard let activeKey = orderedActiveKeys(from: apiKey).first else {
+            return []
+        }
+        return generateContentURLsForSingleKey(model: model, singleKey: activeKey)
     }
 }
 
@@ -324,6 +389,20 @@ final class AppSettings: ObservableObject {
     @AppStorage("cloudflareAccountID_v1") var cloudflareAccountID: String = ""
     @AppStorage("aiAntiRepeat_v3") var aiAntiRepeat: Bool = true
     @AppStorage("geminiAPIKey") var geminiAPIKey: String = ""
+    @AppStorage("geminiBackupAPIKeys_v1") var geminiBackupAPIKeys: String = ""
+
+    var backupGeminiKeyList: [String] {
+        GeminiEndpointRouter.splitKeys(geminiBackupAPIKeys)
+    }
+
+    var allGeminiAPIKeys: String {
+        let combined = ([geminiAPIKey] + backupGeminiKeyList)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        let unique = combined.filter { seen.insert($0).inserted }
+        return unique.joined(separator: "\n")
+    }
     @AppStorage("voiceIdentifier") var voiceIdentifier: String = ""
 
     // Pro Vietnamese Review Storytelling Voice — Direct on iPhone by default (ZERO Colab!)
