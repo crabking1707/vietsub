@@ -437,7 +437,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         ]
 
         if !geminiAPIKey.isEmpty && (!timelineScript.isEmpty || videoURL != nil),
-           let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(geminiAPIKey)") {
+           let url = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: geminiAPIKey).first {
             let titleRule = manualTitle.isEmpty
                 ? "Tạo 1 tên truyện/tiêu đề chính thật cuốn hút (6 đến 10 từ, viết hoa chữ cái đầu, KHÔNG ghi chữ Tập hay tên kênh, ví dụ: 'Sinh Tồn Ký Túc Xá Cùng Hàn Beta')."
                 : "Giữ nguyên tên truyện chính là: '\(manualTitle)'."
@@ -2087,6 +2087,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
 
         let models = [
             "gemini-3.1-flash-image",
+            "gemini-3.1-flash-lite-image",
             "gemini-2.5-flash-image",
             "gemini-3-pro-image"
         ]
@@ -2520,8 +2521,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 }
                 idx += step
             }
-            if !sampled.isEmpty,
-               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(cleanKey)") {
+            if !sampled.isEmpty {
                 let prompt = """
                 Chọn ĐÚNG 1 mốc thời gian bắt đầu (giây) để cắt đoạn YouTube Shorts dài 30 giây HAY NHẤT, CAO TRÀO NHẤT, dễ giữ chân người xem nhất từ danh sách lời thoại sau (tổng thời lượng \(Int(dur)) giây, chọn trong khoảng \(Int(minStart))..\(Int(maxStart))).
                 Chỉ trả về JSON thuần: {"startSec": 120}
@@ -2533,13 +2533,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     "contents": [["parts": [["text": prompt]]]],
                     "generationConfig": ["temperature": 0.2, "responseMimeType": "application/json"]
                 ]
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 18
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
-                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                let bodyData = try? JSONSerialization.data(withJSONObject: payload)
+                let res = await GeminiEndpointRouter.postGenerateContent(apiKey: cleanKey, bodyData: bodyData, timeoutInterval: 18)
+                if let data = res.data,
                    let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let cands = root["candidates"] as? [[String: Any]],
                    let content = cands.first?["content"] as? [String: Any],
@@ -2710,8 +2706,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         var tags: [String] = ["shorts", "youtube shorts", "hoạt hình 2d", "hoạt hình trung quốc", "vietsub", "thuyết minh", brandTag]
 
         let cleanKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanKey.isEmpty,
-           let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(cleanKey)") {
+        if !cleanKey.isEmpty {
             let prompt = """
             Tạo metadata chuẩn viral YouTube Shorts tiếng Việt cho đoạn cắt 30 giây từ video "\(shortTitle)".
             Trích đoạn thoại trong 30 giây: "\(String(excerpt.prefix(260)))"
@@ -2722,13 +2717,9 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 "contents": [["parts": [["text": prompt]]]],
                 "generationConfig": ["temperature": 0.6, "responseMimeType": "application/json"]
             ]
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 18
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            let bodyData = try? JSONSerialization.data(withJSONObject: payload)
+            let res = await GeminiEndpointRouter.postGenerateContent(apiKey: cleanKey, bodyData: bodyData, timeoutInterval: 18)
+            if let data = res.data,
                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let cands = root["candidates"] as? [[String: Any]],
                let content = cands.first?["content"] as? [String: Any],

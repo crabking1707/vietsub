@@ -850,8 +850,8 @@ struct SettingsView: View {
         geminiKeyStatus = ""
 
         Task {
-            let candidateURLs = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: cleaned)
-            guard !candidateURLs.isEmpty else {
+            let checkURLs = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: cleaned)
+            guard !checkURLs.isEmpty else {
                 await MainActor.run {
                     self.isVerifyingGeminiKey = false
                     self.geminiKeyValid = false
@@ -864,41 +864,25 @@ struct SettingsView: View {
                 "generationConfig": ["maxOutputTokens": 4]
             ]
             let pingData = try? JSONSerialization.data(withJSONObject: pingBody)
-            var lastCode = 0
-            var verifiedSurface: String? = nil
+            let res = await GeminiEndpointRouter.postGenerateContent(
+                models: GeminiEndpointRouter.preferredTextModels,
+                apiKey: cleaned,
+                bodyData: pingData,
+                timeoutInterval: 14
+            )
 
-            for url in candidateURLs {
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 14
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = pingData
-                do {
-                    let (_, resp) = try await URLSession.shared.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    lastCode = code
-                    if (200...299).contains(code) {
-                        verifiedSurface = url.host?.contains("aiplatform") == true ? "Vertex AI Express" : "Google AI Studio"
-                        break
-                    }
-                } catch {
-                    lastCode = -1
-                }
-            }
-
-            let finalSurface = verifiedSurface
-            let finalCode = lastCode
             await MainActor.run {
                 self.isVerifyingGeminiKey = false
-                if let surface = finalSurface {
+                if let surface = res.surface, let model = res.modelUsed {
                     self.geminiKeyValid = true
-                    self.geminiKeyStatus = "✅ Đã lưu & xác nhận Key (\(surface)) hoạt động tốt!"
-                } else if finalCode == -1 {
+                    self.geminiKeyStatus = "✅ Đã lưu & xác nhận Key (\(surface) • \(model)) hoạt động tốt!"
+                } else if res.statusCode == -1 {
                     self.geminiKeyValid = true
                     self.geminiKeyStatus = "✅ Đã lưu Key (chưa kiểm tra được mạng lúc này)."
                 } else {
                     self.geminiKeyValid = false
-                    self.geminiKeyStatus = "⚠️ Đã lưu nhưng Key chưa đúng hoặc bị giới hạn (HTTP \(finalCode)). Kiểm tra lại trên Vertex AI / AI Studio."
+                    let detail = res.errorMessage.map { " — " + String($0.prefix(110)) } ?? ""
+                    self.geminiKeyStatus = "⚠️ Đã lưu nhưng Key lỗi (HTTP \(res.statusCode))\(detail)"
                 }
             }
         }

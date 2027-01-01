@@ -352,7 +352,7 @@ final class TikTokManager: NSObject, ObservableObject, ASWebAuthenticationPresen
         let candidates = segments.filter { $0.end >= safeMin && $0.end <= safeMax }
 
         if !geminiAPIKey.isEmpty && candidates.count >= 6,
-           let url = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: geminiAPIKey).first {
+           let url = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: geminiAPIKey).first {
             let step = max(1, candidates.count / 35)
             let sampled = stride(from: 0, to: candidates.count, by: step).map { idx -> String in
                 let s = candidates[idx]

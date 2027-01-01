@@ -2153,7 +2153,7 @@ final class VideoProcessingEngine: ObservableObject {
     ) async -> [(start: Double, end: Double, text: String)] {
         guard !apiKey.isEmpty, wavData.count > 1000, wavData.count < 16_000_000 else { return [] }
         let b64 = wavData.base64EncodedString()
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+        let models = GeminiEndpointRouter.preferredTextModels
         let prompt = """
         Chép lời thoại nguyên bản từ đoạn âm thanh (đã làm chậm 0.6×) bằng đúng ngôn ngữ gốc (\(sourceLang)).
         QUY TẮC BẮT BUỘC:
@@ -2799,7 +2799,7 @@ final class VideoProcessingEngine: ObservableObject {
         isGuZhenRen: Bool
     ) async -> [Int: String] {
         guard !batch.isEmpty else { return [:] }
-        let models = ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        let models = GeminiEndpointRouter.preferredTextModels
 
         let pronounRule = aiPronouns.isEmpty
             ? "- XƯNG HÔ: Chọn cách xưng hô tiếng Việt tự nhiên, nhất quán theo ngữ cảnh nhân vật (hiện đại/vlog: 'mình - các bạn', 'anh - em', 'mày - tao'; cổ trang/tu tiên: 'ta - ngươi', 'huynh - đệ', 'ký chủ')."
@@ -2956,7 +2956,7 @@ final class VideoProcessingEngine: ObservableObject {
     /// Pass 0: Fast full-script analysis to lock story genre, Hán-Việt character names (even OCR/ASR typos), and consistent pronoun pairs
     nonisolated private static func extractStoryGlossaryWithGemini(allLines: [String], apiKey: String) async -> String {
         guard !allLines.isEmpty,
-              let url = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: apiKey).first else {
+              let url = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: apiKey).first else {
             return ""
         }
         // Sample up to 90 evenly spaced lines covering start, middle, and end
@@ -3013,7 +3013,7 @@ final class VideoProcessingEngine: ObservableObject {
         isGuZhenRen: Bool
     ) async -> [SubtitleSegment] {
         guard !segments.isEmpty, !apiKey.isEmpty,
-              let url = GeminiEndpointRouter.generateContentURLs(model: "gemini-2.5-flash", apiKey: apiKey).first else {
+              let url = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: apiKey).first else {
             return segments
         }
 
@@ -3489,7 +3489,7 @@ final class VideoProcessingEngine: ObservableObject {
         sourceLang: String = "zh-CN",
         isGuZhenRen: Bool = false
     ) async -> [String] {
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+        let models = GeminiEndpointRouter.preferredTextModels
 
         let glossaryBlock = storyGlossary.isEmpty
             ? ""
@@ -3542,7 +3542,7 @@ final class VideoProcessingEngine: ObservableObject {
         ]
 
         for model in models {
-            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { continue }
+            guard let url = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey).first else { continue }
             for attempt in 0..<2 {
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"

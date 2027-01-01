@@ -189,6 +189,58 @@ struct BackgroundMusicTrack: Identifiable, Codable, Equatable {
 
 
 enum GeminiEndpointRouter {
+    /// Active Gemini text/multimodal models ordered from fastest/newest to legacy fallback (2027+).
+    static let preferredTextModels: [String] = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash"
+    ]
+    static let primaryTextModel: String = "gemini-3.5-flash-lite"
+
+    /// Tries candidate models and endpoints (Vertex AI Express + Google AI Studio) with automatic 404 fallback.
+    static func postGenerateContent(
+        models: [String] = preferredTextModels,
+        apiKey: String,
+        bodyData: Data?,
+        timeoutInterval: TimeInterval = 18
+    ) async -> (data: Data?, statusCode: Int, modelUsed: String?, surface: String?, errorMessage: String?) {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty, let payload = bodyData else {
+            return (nil, 0, nil, nil, nil)
+        }
+        var lastCode = 0
+        var lastErrorMessage: String? = nil
+
+        for model in models {
+            let urls = generateContentURLs(model: model, apiKey: cleanKey)
+            for url in urls {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = timeoutInterval
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = payload
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    lastCode = code
+                    if (200...299).contains(code) {
+                        let surface = url.host?.contains("aiplatform") == true ? "Vertex AI Express" : "Google AI Studio"
+                        return (data, code, model, surface, nil)
+                    }
+                    if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let errObj = j["error"] as? [String: Any],
+                       let msg = errObj["message"] as? String, !msg.isEmpty {
+                        lastErrorMessage = msg
+                    }
+                } catch {
+                    if lastCode == 0 { lastCode = -1 }
+                }
+            }
+        }
+        return (nil, lastCode, nil, nil, lastErrorMessage)
+    }
+
     /// Returns candidate generateContent URLs for a model + API key.
     /// Keys starting with "AQ." can belong to either Vertex AI Express Mode (aiplatform.googleapis.com)
     /// or Google AI Studio (generativelanguage.googleapis.com), so we automatically support both.

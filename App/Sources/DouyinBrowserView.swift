@@ -5159,7 +5159,7 @@ struct DouyinBrowserView: View {
                     "temperature": 0.2
                 ]
             ]
-            for model in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+            for model in GeminiEndpointRouter.preferredTextModels {
                 guard let url = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: trimmedKey).first else { continue }
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"

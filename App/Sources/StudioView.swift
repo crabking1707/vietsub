@@ -1284,7 +1284,7 @@ struct StudioView: View {
                     ]
                 ]
 
-                for model in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+                for model in GeminiEndpointRouter.preferredTextModels {
                     guard let endpoint = GeminiEndpointRouter.generateContentURLs(model: model, apiKey: apiKey).first else { continue }
                     var req = URLRequest(url: endpoint)
                     req.httpMethod = "POST"
