@@ -310,22 +310,32 @@ struct StudioView: View {
                                     .foregroundColor(.secondary)
 
                                 if !importedSRTSegments.isEmpty {
-                                    Text(importedSRTIsVietnamese ? "🇻🇳 Việt • \(importedSRTSegments.count) câu" : "🇨🇳 Trung • \(importedSRTSegments.count) câu")
+                                    Button {
+                                        importedSRTIsVietnamese.toggle()
+                                    } label: {
+                                        Text(importedSRTIsVietnamese ? "🇻🇳 Việt • \(importedSRTSegments.count) câu" : "🌍 Tự dịch • \(importedSRTSegments.count) câu")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background((importedSRTIsVietnamese ? Color.green : Color.orange).opacity(0.18))
+                                            .foregroundColor(importedSRTIsVietnamese ? .green : .orange)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                Button {
+                                    settings.slowDownVideoToMatchVoice.toggle()
+                                } label: {
+                                    Text(String(format: "%.1f×", settings.slowDownVideoToMatchVoice ? settings.defaultVideoSpeed : 1.0))
                                         .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
-                                        .background((importedSRTIsVietnamese ? Color.green : Color.orange).opacity(0.18))
-                                        .foregroundColor(importedSRTIsVietnamese ? .green : .orange)
-                                        .clipShape(Capsule())
-                                } else {
-                                    Text(String(format: "Tốc độ %.1f×", settings.slowDownVideoToMatchVoice ? settings.defaultVideoSpeed : 1.0))
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(Color.cyan.opacity(0.14))
-                                        .foregroundColor(.cyan)
+                                        .background((settings.slowDownVideoToMatchVoice ? Color.cyan : Color.gray).opacity(0.16))
+                                        .foregroundColor(settings.slowDownVideoToMatchVoice ? .cyan : .secondary)
                                         .clipShape(Capsule())
                                 }
+                                .buttonStyle(.plain)
 
                                 Spacer()
 
@@ -539,7 +549,7 @@ struct StudioView: View {
                                 Text(
                                     importedSRTSegments.isEmpty
                                     ? "Bắt Đầu Dịch & Lồng Tiếng"
-                                    : (importedSRTIsVietnamese ? "Lồng Tiếng & Ghép Đoạn (SRT Việt)" : "Dịch & Lồng Tiếng (SRT Trung)")
+                                    : (importedSRTIsVietnamese ? "Lồng Tiếng & Ghép Đoạn (SRT Việt)" : "Dịch & Lồng Tiếng (SRT Ngoại Ngữ → Việt)")
                                 )
                                     .font(.headline)
                             }

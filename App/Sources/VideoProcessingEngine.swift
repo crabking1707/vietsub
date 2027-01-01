@@ -427,7 +427,13 @@ final class VideoProcessingEngine: ObservableObject {
                                 blurHeightRatio: blurHeightRatio,
                                 targetVideoSpeed: targetVideoSpeed,
                                 useFullHD: useFullHD,
-                                voice: reviewNeuralVoice,
+                                voice: {
+                                    if reviewNeuralVoice.hasPrefix("vi-VN-") { return reviewNeuralVoice }
+                                    if reviewNeuralVoice.lowercased().contains("bv075") || reviewNeuralVoice.lowercased().contains("namminh") {
+                                        return "vi-VN-NamMinhNeural"
+                                    }
+                                    return "vi-VN-HoaiMyNeural"
+                                }(),
                                 speechRate: speechRate,
                                 workDir: jobTempDir
                             ) { pFrac, pMsg in
@@ -5062,8 +5068,10 @@ final class VideoProcessingEngine: ObservableObject {
         var rawItems: [(start: Double, end: Double, text: String)] = []
         rawItems.reserveCapacity(blocks.count)
 
-        var cjkLines = 0
+        var foreignScriptLines = 0
+        var vietDiacriticLines = 0
         var totalLines = 0
+        let vietDiacritics = CharacterSet(charactersIn: "ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵÀÁẢÃẠẰẮẲẴẶẦẤẨẪẬÈÉẺẼẸỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌỒỐỔỖỘỜỚỞỠỢÙÚỦŨỤỪỨỬỮỰỲÝỶỸỴ")
 
         for block in blocks {
             let lines = block
@@ -5086,20 +5094,30 @@ final class VideoProcessingEngine: ObservableObject {
             guard !cleaned.isEmpty else { continue }
 
             totalLines += 1
-            let hasCJK = cleaned.unicodeScalars.contains { scalar in
+            let hasForeignScript = cleaned.unicodeScalars.contains { scalar in
                 let v = scalar.value
-                return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+                return (0x4E00...0x9FFF).contains(v)   // CJK Unified (Trung)
+                    || (0x3400...0x4DBF).contains(v)   // CJK Extension A
+                    || (0xAC00...0xD7AF).contains(v)   // Hangul Syllables (Hàn)
+                    || (0x1100...0x11FF).contains(v)   // Hangul Jamo (Hàn)
+                    || (0x3130...0x318F).contains(v)   // Hangul Compat (Hàn)
+                    || (0x3040...0x30FF).contains(v)   // Hiragana & Katakana (Nhật)
             }
-            if hasCJK { cjkLines += 1 }
+            if hasForeignScript { foreignScriptLines += 1 }
+            if cleaned.unicodeScalars.contains(where: { vietDiacritics.contains($0) }) {
+                vietDiacriticLines += 1
+            }
             rawItems.append((start: st, end: max(st + 0.18, en), text: cleaned))
         }
 
         guard !rawItems.isEmpty else { return ([], false) }
         rawItems.sort { $0.start < $1.start }
 
-        // Nếu > 15% dòng chứa chữ Hán (CJK) -> SRT Tiếng Trung (tự động dịch); ngược lại -> SRT Tiếng Việt (chỉ lồng tiếng)
-        let isChinese = Double(cjkLines) / Double(max(1, totalLines)) > 0.15
-        let isVietnamese = !isChinese
+        // Chỉ coi là SRT Tiếng Việt khi có >= 15% dòng mang dấu tiếng Việt VÀ < 12% dòng chữ Trung/Hàn/Nhật.
+        // Nhờ đó SRT tiếng Hàn (han.srt), Trung, Nhật, Anh đều tự động dịch sang tiếng Việt trước khi lồng tiếng!
+        let foreignRatio = Double(foreignScriptLines) / Double(max(1, totalLines))
+        let vietRatio = Double(vietDiacriticLines) / Double(max(1, totalLines))
+        let isVietnamese = (vietRatio >= 0.15) && (foreignRatio < 0.12)
 
         let segments = rawItems.map { item in
             SubtitleSegment(
