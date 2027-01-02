@@ -2569,91 +2569,190 @@ final class VideoProcessingEngine: ObservableObject {
             let batchSize = 60
             let contextWindow = 4
             let totalBatches = max(1, Int(ceil(Double(output.count) / Double(batchSize))))
-            let keyCount = GeminiEndpointRouter.splitKeys(geminiAPIKey).count
+            let allKeys = GeminiEndpointRouter.splitKeys(geminiAPIKey)
+            let workerCount = max(1, min(allKeys.count, totalBatches))
 
-            for b in 0..<totalBatches {
-                try Task.checkCancellation()
-                let lo = b * batchSize
-                let hi = min(output.count, lo + batchSize)
-                let batchSlice = Array(output[lo..<hi])
-                let keyHint = keyCount > 1 ? " • \(keyCount) Key" : ""
-                onBatchStatus?("✨ AI đang dịch lô \(b + 1)/\(totalBatches) (\(hi)/\(output.count) câu\(keyHint))...")
+            if workerCount <= 1 {
+                for b in 0..<totalBatches {
+                    try Task.checkCancellation()
+                    let lo = b * batchSize
+                    let hi = min(output.count, lo + batchSize)
+                    let batchSlice = Array(output[lo..<hi])
+                    onBatchStatus?("✨ AI đang dịch lô \(b + 1)/\(totalBatches) (\(hi)/\(output.count) câu)...")
 
-                let ctxStart = max(0, lo - contextWindow)
-                let prevTranslated: [(orig: String, vi: String)] = (ctxStart..<lo).compactMap { idx in
-                    let vi = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !vi.isEmpty else { return nil }
-                    return (orig: output[idx].sourceText, vi: vi)
-                }
+                    let ctxStart = max(0, lo - contextWindow)
+                    let prevTranslated: [(orig: String, vi: String)] = (ctxStart..<lo).compactMap { idx in
+                        let vi = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !vi.isEmpty else { return nil }
+                        return (orig: output[idx].sourceText, vi: vi)
+                    }
 
-                let translatedMap = await Self.translateBatchCapCutAI(
-                    batch: batchSlice,
-                    baseIndex: lo,
-                    previousContext: prevTranslated,
-                    storyGlossary: storyGlossary,
-                    apiKey: geminiAPIKey,
-                    sourceLang: sourceLang,
-                    aiStyle: aiStyle,
-                    aiPronouns: aiPronouns,
-                    tightDuration: tightDuration,
-                    antiRepeat: antiRepeat,
-                    isGuZhenRen: isGuZhenRenContext
-                )
+                    let translatedMap = await Self.translateBatchCapCutAI(
+                        batch: batchSlice,
+                        baseIndex: lo,
+                        previousContext: prevTranslated,
+                        storyGlossary: storyGlossary,
+                        apiKey: geminiAPIKey,
+                        sourceLang: sourceLang,
+                        aiStyle: aiStyle,
+                        aiPronouns: aiPronouns,
+                        tightDuration: tightDuration,
+                        antiRepeat: antiRepeat,
+                        isGuZhenRen: isGuZhenRenContext
+                    )
 
-                for localIdx in 0..<batchSlice.count {
-                    let globalIdx = lo + localIdx
-                    let rawVi = translatedMap[globalIdx]
-                    if let vi = rawVi, !vi.isEmpty {
-                        var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
-                        cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
-                            cleaned.removeLast()
+                    for localIdx in 0..<batchSlice.count {
+                        let globalIdx = lo + localIdx
+                        let rawVi = translatedMap[globalIdx]
+                        if let vi = rawVi, !vi.isEmpty {
+                            var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
+                            cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
+                                cleaned.removeLast()
+                            }
+                            output[globalIdx].vietnameseText = cleaned
+                        } else {
+                            let norm = Self.normalizeChineseCharacterNames(batchSlice[localIdx].sourceText, isGuZhenRen: isGuZhenRenContext)
+                            let fallback = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
+                            output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
                         }
-                        output[globalIdx].vietnameseText = cleaned
-                    } else {
-                        let norm = Self.normalizeChineseCharacterNames(batchSlice[localIdx].sourceText, isGuZhenRen: isGuZhenRenContext)
-                        let fallback = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
-                        output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
                     }
-                }
-                // Chỉ retry bằng Gemini những câu THỰC SỰ còn trống hoặc còn dính chữ Hán (không gọi lặp khi fallback đã dịch sạch!)
-                let missingLocal = (0..<batchSlice.count).filter { localIdx in
-                    let t = output[lo + localIdx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return t.isEmpty || Self.containsHanCharacters(t)
-                }
-                if !missingLocal.isEmpty {
-                    // Nếu cả lô bị lỗi (thường do Gemini 429), nghỉ 1.2s rồi chia nửa lô để retry chắc chắn thành công
-                    if missingLocal.count == batchSlice.count {
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    let missingLocal = (0..<batchSlice.count).filter { localIdx in
+                        let t = output[lo + localIdx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return t.isEmpty || Self.containsHanCharacters(t)
                     }
-                    let chunkStep = missingLocal.count > 12 ? 12 : missingLocal.count
-                    for startOffset in stride(from: 0, to: missingLocal.count, by: chunkStep) {
-                        let subMissing = Array(missingLocal[startOffset..<min(missingLocal.count, startOffset + chunkStep)])
-                        let retrySlice = subMissing.map { batchSlice[$0] }
-                        let retryMap = await Self.translateBatchCapCutAI(
-                            batch: retrySlice,
-                            baseIndex: 0,
-                            previousContext: prevTranslated,
-                            storyGlossary: storyGlossary,
-                            apiKey: geminiAPIKey,
-                            sourceLang: sourceLang,
-                            aiStyle: aiStyle,
-                            aiPronouns: aiPronouns,
-                            tightDuration: tightDuration,
-                            antiRepeat: antiRepeat,
-                            isGuZhenRen: isGuZhenRenContext
-                        )
-                        for (rIdx, localIdx) in subMissing.enumerated() {
-                            if let vi = retryMap[rIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
+                    if !missingLocal.isEmpty {
+                        if missingLocal.count == batchSlice.count {
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        }
+                        let chunkStep = missingLocal.count > 12 ? 12 : missingLocal.count
+                        for startOffset in stride(from: 0, to: missingLocal.count, by: chunkStep) {
+                            let subMissing = Array(missingLocal[startOffset..<min(missingLocal.count, startOffset + chunkStep)])
+                            let retrySlice = subMissing.map { batchSlice[$0] }
+                            let retryMap = await Self.translateBatchCapCutAI(
+                                batch: retrySlice,
+                                baseIndex: 0,
+                                previousContext: prevTranslated,
+                                storyGlossary: storyGlossary,
+                                apiKey: geminiAPIKey,
+                                sourceLang: sourceLang,
+                                aiStyle: aiStyle,
+                                aiPronouns: aiPronouns,
+                                tightDuration: tightDuration,
+                                antiRepeat: antiRepeat,
+                                isGuZhenRen: isGuZhenRenContext
+                            )
+                            for (rIdx, localIdx) in subMissing.enumerated() {
+                                if let vi = retryMap[rIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
+                                    var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
+                                    cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
+                                    output[lo + localIdx].vietnameseText = cleaned
+                                }
+                            }
+                        }
+                    }
+                    onProgress(Double(b + 1) / Double(totalBatches) * 0.90)
+                }
+            } else {
+                // Song song N luồng = N API Key! Mọi luồng dùng chung storyGlossary (tên nhân vật, xưng hô, bối cảnh đã khóa ở Pass 0) + aiStyle + aiPronouns + 4 câu ngữ cảnh liền trước.
+                onBatchStatus?("⚡ AI đang dịch song song \(workerCount) luồng (\(allKeys.count) Key) • 0/\(totalBatches) lô...")
+                let frozenSource = output
+                var completedBatches = 0
+                var nextBatchIdx = 0
+
+                func rotatedKeyString(forWorker w: Int) -> String {
+                    guard !allKeys.isEmpty else { return geminiAPIKey }
+                    let idx = w % allKeys.count
+                    let rotated = Array(allKeys[idx...]) + Array(allKeys[..<idx])
+                    return rotated.joined(separator: "\n")
+                }
+
+                try await withThrowingTaskGroup(of: (Int, Int, Int, [Int: String]).self) { group in
+                    for w in 0..<workerCount {
+                        let bIdx = nextBatchIdx
+                        nextBatchIdx += 1
+                        let lo = bIdx * batchSize
+                        let hi = min(frozenSource.count, lo + batchSize)
+                        let batchSlice = Array(frozenSource[lo..<hi])
+                        let ctxStart = max(0, lo - contextWindow)
+                        let prevCtx: [(orig: String, vi: String)] = (ctxStart..<lo).map { idx in
+                            (orig: frozenSource[idx].sourceText, vi: "")
+                        }
+                        let workerKeyPool = rotatedKeyString(forWorker: w)
+                        group.addTask {
+                            try Task.checkCancellation()
+                            let map = await Self.translateBatchCapCutAI(
+                                batch: batchSlice,
+                                baseIndex: lo,
+                                previousContext: prevCtx,
+                                storyGlossary: storyGlossary,
+                                apiKey: workerKeyPool,
+                                sourceLang: sourceLang,
+                                aiStyle: aiStyle,
+                                aiPronouns: aiPronouns,
+                                tightDuration: tightDuration,
+                                antiRepeat: antiRepeat,
+                                isGuZhenRen: isGuZhenRenContext
+                            )
+                            return (w, lo, hi, map)
+                        }
+                    }
+
+                    for try await (workerSlot, lo, hi, translatedMap) in group {
+                        try Task.checkCancellation()
+                        for globalIdx in lo..<hi {
+                            if let vi = translatedMap[globalIdx], !vi.isEmpty {
                                 var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
                                 cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
-                                output[lo + localIdx].vietnameseText = cleaned
+                                if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
+                                    cleaned.removeLast()
+                                }
+                                output[globalIdx].vietnameseText = cleaned
+                            } else {
+                                let norm = Self.normalizeChineseCharacterNames(output[globalIdx].sourceText, isGuZhenRen: isGuZhenRenContext)
+                                let fallback = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
+                                output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
+                            }
+                        }
+                        completedBatches += 1
+                        let doneLines = min(output.count, completedBatches * batchSize)
+                        onBatchStatus?("⚡ AI dịch song song \(workerCount) luồng (\(allKeys.count) Key) • xong \(completedBatches)/\(totalBatches) lô (\(doneLines)/\(output.count) câu)...")
+                        onProgress(Double(completedBatches) / Double(totalBatches) * 0.90)
+
+                        if nextBatchIdx < totalBatches {
+                            let bIdx = nextBatchIdx
+                            nextBatchIdx += 1
+                            let nextLo = bIdx * batchSize
+                            let nextHi = min(frozenSource.count, nextLo + batchSize)
+                            let batchSlice = Array(frozenSource[nextLo..<nextHi])
+                            let ctxStart = max(0, nextLo - contextWindow)
+                            let prevCtx: [(orig: String, vi: String)] = (ctxStart..<nextLo).map { idx in
+                                let existingVi = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                return (orig: frozenSource[idx].sourceText, vi: existingVi)
+                            }
+                            let workerKeyPool = rotatedKeyString(forWorker: workerSlot)
+                            let wSlot = workerSlot
+                            group.addTask {
+                                try Task.checkCancellation()
+                                let map = await Self.translateBatchCapCutAI(
+                                    batch: batchSlice,
+                                    baseIndex: nextLo,
+                                    previousContext: prevCtx,
+                                    storyGlossary: storyGlossary,
+                                    apiKey: workerKeyPool,
+                                    sourceLang: sourceLang,
+                                    aiStyle: aiStyle,
+                                    aiPronouns: aiPronouns,
+                                    tightDuration: tightDuration,
+                                    antiRepeat: antiRepeat,
+                                    isGuZhenRen: isGuZhenRenContext
+                                )
+                                return (wSlot, nextLo, nextHi, map)
                             }
                         }
                     }
                 }
-                onProgress(Double(b + 1) / Double(totalBatches) * 0.90)
             }
 
             // BƯỚC 7 (Hậu kiểm tự động): Đo CPS > 20, quét lặp 2 từ mở đầu (bigram) & từ đệm dịch máy -> rút gọn / viết lại

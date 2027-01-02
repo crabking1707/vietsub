@@ -1892,6 +1892,11 @@ struct DouyinBrowserView: View {
     @State private var isLoadingPreviewPlayer: Bool = false
     @State private var isTranslatingSearch: Bool = false
     @State private var isDownloading: Bool = false
+    @State private var activeDownloadTask: Task<Void, Never>? = nil
+    @State private var verifiedPreviewStreamURL: String = ""
+    @State private var verifiedPreviewPageURL: String = ""
+    @State private var verifiedPreviewTitle: String = ""
+    @State private var verifiedPreviewAt: Date = .distantPast
     @State private var downloadMessage: String = ""
     @State private var queue: [DouyinQueueItem] = []
     @State private var showQueueSheet: Bool = false
@@ -2351,26 +2356,52 @@ struct DouyinBrowserView: View {
                         }
                         .disabled(isLoadingPreviewPlayer || isDownloading)
 
-                        Button {
-                            web.scanActiveVideoNow()
-                            downloadCurrentDetectedVideo()
-                        } label: {
+                        if isDownloading {
                             HStack(spacing: 6) {
-                                if isDownloading {
+                                HStack(spacing: 6) {
                                     ProgressView().tint(.black)
-                                } else {
-                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("Đang tải...")
+                                        .font(.subheadline.weight(.bold))
+                                        .lineLimit(1)
                                 }
-                                Text(isDownloading ? "Đang tải..." : "Tải & Chọn (#\(queue.count + 1))")
-                                    .font(.subheadline.weight(.bold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.green.opacity(0.75))
+                                .foregroundColor(.black)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                Button {
+                                    cancelActiveDownload()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "xmark.circle.fill")
+                                        Text("Hủy tải")
+                                            .font(.subheadline.weight(.bold))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 11)
+                                    .background(Color.red)
+                                    .foregroundColor(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(hasPlayableVideo ? Color.green : Color.gray.opacity(0.35))
-                            .foregroundColor(hasPlayableVideo ? .black : .white)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else {
+                            Button {
+                                downloadCurrentDetectedVideo()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("Tải & Chọn (#\(queue.count + 1))")
+                                        .font(.subheadline.weight(.bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(hasPlayableVideo ? Color.green : Color.gray.opacity(0.35))
+                                .foregroundColor(hasPlayableVideo ? .black : .white)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
                         }
-                        .disabled(isDownloading)
 
                         Button {
                             pastedDouyinLink = UIPasteboard.general.string ?? ""
@@ -3860,6 +3891,7 @@ struct DouyinBrowserView: View {
         Task {
             let cookieHeader = await web.fetchCookieHeader(for: pageURL.isEmpty ? streamURL : pageURL)
             var resolvedTitle = web.detectedTitle
+            var resolvedDirectStreamURL = ""
             var readyItem: AVPlayerItem? = nil
 
             if pageURL.contains("bilibili.com") || pageURL.contains("b23.tv") {
@@ -3898,6 +3930,7 @@ struct DouyinBrowserView: View {
                     }
                 }
                 if let u = URL(string: resolvedURLStr), !resolvedURLStr.isEmpty {
+                    resolvedDirectStreamURL = resolvedURLStr
                     var headers: [String: String] = [
                         "Referer": referer,
                         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -3919,6 +3952,10 @@ struct DouyinBrowserView: View {
                 self.nativePreviewPlayer?.pause()
                 self.nativePreviewPlayer?.replaceCurrentItem(with: nil)
                 self.nativePreviewPlayer = AVPlayer(playerItem: item)
+                self.verifiedPreviewStreamURL = resolvedDirectStreamURL
+                self.verifiedPreviewPageURL = pageURL
+                self.verifiedPreviewTitle = resolvedTitle
+                self.verifiedPreviewAt = Date()
                 self.nativePreviewTitle = resolvedTitle.isEmpty ? "Xem nhanh Video" : resolvedTitle
                 self.showNativePreviewPlayer = true
                 self.nativePreviewPlayer?.play()
@@ -4039,8 +4076,34 @@ struct DouyinBrowserView: View {
         return finalQuery.isEmpty ? (style.zhSuffix.isEmpty ? text : style.zhSuffix) : finalQuery
     }
 
+    private func cancelActiveDownload() {
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        isDownloading = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        downloadMessage = "⏹️ Đã hủy tải video."
+        if let items = try? FileManager.default.contentsOfDirectory(at: FileStorageManager.shared.tempFolderURL, includingPropertiesForKeys: nil) {
+            for f in items where f.lastPathComponent.hasPrefix("dlpart_") {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+    }
+
     // MARK: - Download Current Sniffed Video Stream OR Page Link (Douyin + Bilibili!)
     private func downloadCurrentDetectedVideo() {
+        let currentPageNow = web.currentPageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        // PRIORITY #1: Nếu user vừa bấm nút "Xem" để kiểm tra video trên đúng trang này trong vòng 2 phút -> khóa cứng đúng luồng video đó, TUYỆT ĐỐI không quét lại DOM để tránh tải nhầm video preload phía dưới!
+        if !verifiedPreviewStreamURL.isEmpty,
+           verifiedPreviewPageURL == currentPageNow,
+           Date().timeIntervalSince(verifiedPreviewAt) <= 120 {
+            let lockedStream = verifiedPreviewStreamURL
+            let lockedPage = verifiedPreviewPageURL
+            verifiedPreviewStreamURL = ""
+            downloadMessage = "🎯 Đang tải đúng video vừa kiểm tra trong Xem..."
+            startDirectStreamDownload(streamURL: lockedStream, pageURL: lockedPage)
+            return
+        }
+
         Task { @MainActor in
             let scanned = await web.scanActiveVideoAsync()
             let streamURL = scanned.videoUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4076,10 +4139,11 @@ struct DouyinBrowserView: View {
         isDownloading = true
         downloadMessage = "Đang tải video #\(queue.count + 1)..."
 
-        let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let geminiKey = settings.allGeminiAPIKeys
         UIApplication.shared.isIdleTimerDisabled = true
-        Task {
-            defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = false } }
+        activeDownloadTask?.cancel()
+        activeDownloadTask = Task {
+            defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = false; self.activeDownloadTask = nil } }
             let cookieHeader = await web.fetchCookieHeader(for: streamURL)
             let referer = pageURL.contains("bilibili") ? "https://www.bilibili.com/" : (pageURL.hasPrefix("http") ? pageURL : "https://www.douyin.com/")
             do {
@@ -4099,6 +4163,13 @@ struct DouyinBrowserView: View {
                     FileStorageManager.shared.refresh()
                 }
             } catch {
+                if Task.isCancelled || (error is CancellationError) || (error as NSError).code == NSURLErrorCancelled {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.downloadMessage = "⏹️ Đã hủy tải video."
+                    }
+                    return
+                }
                 // Automatic fallback to native Douyin / Bilibili page API resolver!
                 if pageURL.contains("douyin.com") || pageURL.contains("iesdouyin.com") || pageURL.contains("bilibili.com") || pageURL.contains("b23.tv") {
                     await MainActor.run {
@@ -4122,10 +4193,11 @@ struct DouyinBrowserView: View {
         isDownloading = true
         downloadMessage = "Đang phân tích link video..."
 
-        let geminiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let geminiKey = settings.allGeminiAPIKeys
         UIApplication.shared.isIdleTimerDisabled = true
-        Task {
-            defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = false } }
+        activeDownloadTask?.cancel()
+        activeDownloadTask = Task {
+            defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = false; self.activeDownloadTask = nil } }
             do {
                 // 1. Check for Bilibili Trung Quốc (URL, b23.tv, BV ID, av ID, ?p=N, or Base64 Bilibili kouling!)
                 if let biliID = await resolveBilibiliVideoID(from: trimmed) {
@@ -4236,6 +4308,13 @@ struct DouyinBrowserView: View {
                     FileStorageManager.shared.refresh()
                 }
             } catch {
+                if Task.isCancelled || (error is CancellationError) || (error as NSError).code == NSURLErrorCancelled {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.downloadMessage = "⏹️ Đã hủy tải video."
+                    }
+                    return
+                }
                 await MainActor.run {
                     self.isDownloading = false
                     self.downloadMessage = "Lỗi tải video: \(error.localizedDescription)"
@@ -4877,8 +4956,15 @@ struct DouyinBrowserView: View {
         guard !validURLs.isEmpty else {
             throw NSError(domain: "Downloader", code: 10, userInfo: [NSLocalizedDescriptionKey: "URL video không hợp lệ."])
         }
+        try Task.checkCancellation()
         let session = makeDownloadSession()
-        defer { session.finishTasksAndInvalidate() }
+        defer {
+            if Task.isCancelled {
+                session.invalidateAndCancel()
+            } else {
+                session.finishTasksAndInvalidate()
+            }
+        }
 
         let dest = FileStorageManager.shared.douyinFolderURL
             .appendingPathComponent("Video_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999)).mp4")
