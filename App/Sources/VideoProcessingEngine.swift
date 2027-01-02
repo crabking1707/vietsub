@@ -65,6 +65,118 @@ private final class LazySubtitleFrameCache: @unchecked Sendable {
     }
 }
 
+/// Zero-RAM disk-streaming WAV reader: reads only 4096-frame slices (~32 KB) on demand
+/// instead of loading 300+ MB Float arrays into RAM during 2–3 hour renders!
+private final class StreamingWAVReader {
+    private let handle: FileHandle
+    private let dataStart: UInt64
+    private let srcFrames: Int
+    private let srcChannels: Int
+    private let srcRate: Double
+    private let targetRate: Double
+
+    init?(url: URL?, targetSampleRate: Double = 44100.0) {
+        guard let url = url,
+              let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        let header = (try? fh.read(upToCount: 4096)) ?? Data()
+        guard header.count > 44 else {
+            try? fh.close()
+            return nil
+        }
+        var pos = 12
+        var ch = 1
+        var sr = 24000.0
+        var dStart = 44
+        var dLen = 0
+        while pos + 8 <= header.count {
+            let chunkID = String(bytes: header[pos..<(pos + 4)], encoding: .ascii) ?? ""
+            let sz = Int(header.subdata(in: (pos + 4)..<(pos + 8)).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
+            let payloadStart = pos + 8
+            if chunkID == "fmt " && payloadStart + 16 <= header.count {
+                ch = max(1, Int(header.subdata(in: (payloadStart + 2)..<(payloadStart + 4)).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian }))
+                let rateVal = header.subdata(in: (payloadStart + 4)..<(payloadStart + 8)).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+                if rateVal >= 8000 && rateVal <= 192000 { sr = Double(rateVal) }
+            } else if chunkID == "data" {
+                dStart = payloadStart
+                dLen = max(0, sz)
+                break
+            }
+            pos = payloadStart + max(0, sz) + (sz % 2)
+        }
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? header.count
+        let availLen = max(0, fileSize - dStart)
+        let effectiveLen = (dLen > 0) ? min(dLen, availLen) : availLen
+        let totalSrcFrames = effectiveLen / (2 * ch)
+        guard totalSrcFrames > 0 else {
+            try? fh.close()
+            return nil
+        }
+        self.handle = fh
+        self.dataStart = UInt64(dStart)
+        self.srcFrames = totalSrcFrames
+        self.srcChannels = ch
+        self.srcRate = sr
+        self.targetRate = targetSampleRate
+    }
+
+    func readStereoFloat(atOutFrame outStart: Int, count: Int) -> [Float] {
+        guard count > 0 else { return [] }
+        let ratio = srcRate / targetRate
+        let srcFirst = Int(floor(Double(outStart) * ratio))
+        let srcLast = min(srcFrames - 1, Int(ceil(Double(outStart + count) * ratio)) + 1)
+        guard srcFirst < srcFrames, srcLast >= srcFirst else {
+            return [Float](repeating: 0, count: count * 2)
+        }
+        let srcCount = srcLast - srcFirst + 1
+        let bytesPerSrcFrame = 2 * srcChannels
+        let byteOffset = dataStart + UInt64(srcFirst * bytesPerSrcFrame)
+        let bytesToRead = srcCount * bytesPerSrcFrame
+        do {
+            try handle.seek(toOffset: byteOffset)
+            guard let rawData = try handle.read(upToCount: bytesToRead), rawData.count >= bytesPerSrcFrame else {
+                return [Float](repeating: 0, count: count * 2)
+            }
+            let actualSrcCount = rawData.count / bytesPerSrcFrame
+            var out = [Float](repeating: 0, count: count * 2)
+            rawData.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+                for f in 0..<count {
+                    let sPos = Double(outStart + f) * ratio - Double(srcFirst)
+                    let i0 = max(0, min(actualSrcCount - 1, Int(sPos)))
+                    let i1 = max(0, min(actualSrcCount - 1, i0 + 1))
+                    let frac = Float(max(0.0, min(1.0, sPos - Double(i0))))
+                    if srcChannels == 1 {
+                        let v0 = Float(Int16(littleEndian: base[i0])) / 32768.0
+                        let v1 = Float(Int16(littleEndian: base[i1])) / 32768.0
+                        let v = v0 + (v1 - v0) * frac
+                        out[f * 2] = v
+                        out[f * 2 + 1] = v
+                    } else {
+                        let l0 = Float(Int16(littleEndian: base[i0 * srcChannels])) / 32768.0
+                        let r0 = Float(Int16(littleEndian: base[i0 * srcChannels + 1])) / 32768.0
+                        let l1 = Float(Int16(littleEndian: base[i1 * srcChannels])) / 32768.0
+                        let r1 = Float(Int16(littleEndian: base[i1 * srcChannels + 1])) / 32768.0
+                        out[f * 2] = l0 + (l1 - l0) * frac
+                        out[f * 2 + 1] = r0 + (r1 - r0) * frac
+                    }
+                }
+            }
+            return out
+        } catch {
+            return [Float](repeating: 0, count: count * 2)
+        }
+    }
+
+    func close() {
+        try? handle.close()
+    }
+
+    deinit {
+        try? handle.close()
+    }
+}
+
+
 @MainActor
 final class VideoProcessingEngine: ObservableObject {
     @Published var isProcessing: Bool = false
@@ -6640,14 +6752,136 @@ final class VideoProcessingEngine: ObservableObject {
                 }
                 writer.startSession(atSourceTime: .zero)
 
+                // Zero-RAM streaming WAV readers + live audio/video interleaving so AVAssetWriter NEVER deadlocks on 2–3 hour videos!
+                let dubReader = StreamingWAVReader(url: dubWAVURL)
+                let musReader = StreamingWAVReader(url: customMusicWAVURL)
+                defer {
+                    dubReader?.close()
+                    musReader?.close()
+                }
+                let totalAudioFrames = Int(ceil(finalChunkDuration * 44100.0))
+                let audioBlockFrames = 4096
+                let musGain = Double(customMusicVolume)
+                var audioOffsetFrames = 0
+                var audioFormatDesc: CMAudioFormatDescription?
+                if audioIn != nil {
+                    var asbd = AudioStreamBasicDescription(
+                        mSampleRate: 44100.0,
+                        mFormatID: kAudioFormatLinearPCM,
+                        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                        mBytesPerPacket: 4,
+                        mFramesPerPacket: 1,
+                        mBytesPerFrame: 4,
+                        mChannelsPerFrame: 2,
+                        mBitsPerChannel: 16,
+                        mReserved: 0
+                    )
+                    CMAudioFormatDescriptionCreate(
+                        allocator: kCFAllocatorDefault,
+                        asbd: &asbd,
+                        layoutSize: 0,
+                        layout: nil,
+                        magicCookieSize: 0,
+                        magicCookie: nil,
+                        extensions: nil,
+                        formatDescriptionOut: &audioFormatDesc
+                    )
+                }
+
+                func pumpAudio(upToOutFrame targetFrame: Int) {
+                    guard let aIn = audioIn, let fDesc = audioFormatDesc else { return }
+                    let limit = min(totalAudioFrames, targetFrame)
+                    while audioOffsetFrames < limit && writer.status == .writing {
+                        if Task.isCancelled { break }
+                        let count = min(audioBlockFrames, limit - audioOffsetFrames)
+                        var pcm16 = [Int16](repeating: 0, count: count * 2)
+                        let dubSlice = dubReader?.readStereoFloat(atOutFrame: audioOffsetFrames, count: count)
+                        let musSlice = musReader?.readStereoFloat(atOutFrame: audioOffsetFrames, count: count)
+                        for f in 0..<count {
+                            let iL = f * 2
+                            let iR = iL + 1
+                            var sL = 0.0
+                            var sR = 0.0
+                            if let ds = dubSlice, iR < ds.count {
+                                sL += Double(ds[iL])
+                                sR += Double(ds[iR])
+                            }
+                            if let ms = musSlice, iR < ms.count {
+                                sL += Double(ms[iL]) * musGain
+                                sR += Double(ms[iR]) * musGain
+                            }
+                            pcm16[iL] = Int16(max(-32767.0, min(32767.0, sL * 32767.0)))
+                            pcm16[iR] = Int16(max(-32767.0, min(32767.0, sR * 32767.0)))
+                        }
+                        let byteCount = pcm16.count * MemoryLayout<Int16>.size
+                        var blockBuf: CMBlockBuffer?
+                        CMBlockBufferCreateWithMemoryBlock(
+                            allocator: kCFAllocatorDefault,
+                            memoryBlock: nil,
+                            blockLength: byteCount,
+                            blockAllocator: kCFAllocatorDefault,
+                            customBlockSource: nil,
+                            offsetToData: 0,
+                            dataLength: byteCount,
+                            flags: 0,
+                            blockBufferOut: &blockBuf
+                        )
+                        if let bb = blockBuf {
+                            pcm16.withUnsafeBytes { raw in
+                                if let base = raw.baseAddress {
+                                    CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: byteCount)
+                                }
+                            }
+                            var sbuf: CMSampleBuffer?
+                            var timing = CMSampleTimingInfo(
+                                duration: CMTime(value: 1, timescale: 44100),
+                                presentationTimeStamp: CMTime(value: CMTimeValue(audioOffsetFrames), timescale: 44100),
+                                decodeTimeStamp: .invalid
+                            )
+                            var sampleSize: Int = 4
+                            CMSampleBufferCreateReady(
+                                allocator: kCFAllocatorDefault,
+                                dataBuffer: bb,
+                                formatDescription: fDesc,
+                                sampleCount: count,
+                                sampleTimingEntryCount: 1,
+                                sampleTimingArray: &timing,
+                                sampleSizeEntryCount: 1,
+                                sampleSizeArray: &sampleSize,
+                                sampleBufferOut: &sbuf
+                            )
+                            if let sb = sbuf {
+                                var wC = 0
+                                while !aIn.isReadyForMoreMediaData && writer.status == .writing && wC < 400 {
+                                    Thread.sleep(forTimeInterval: 0.004)
+                                    wC += 1
+                                }
+                                if aIn.isReadyForMoreMediaData && writer.status == .writing {
+                                    _ = aIn.append(sb)
+                                }
+                            }
+                        }
+                        audioOffsetFrames += count
+                    }
+                }
+
                 var framesWritten = 0
                 var lastOutPTS: Double = -1.0
                 var lastReport = Date.distantPast
                 let chunkEnd = chunkStart + chunkDuration
 
                 func appendCI(_ ciImg: CIImage, atOutSeconds outSec: Double) -> Bool {
+                    let safePTS = max(lastOutPTS + 0.002, max(0.0, outSec))
+                    // Interleave audio in lockstep with video so AVAssetWriter never stalls waiting for audio!
+                    let desiredAudioFrame = Int(ceil((safePTS + 0.35) * 44100.0))
+                    if desiredAudioFrame > audioOffsetFrames + audioBlockFrames {
+                        pumpAudio(upToOutFrame: desiredAudioFrame)
+                    }
                     var waitC = 0
-                    while !videoIn.isReadyForMoreMediaData && writer.status == .writing && waitC < 500 {
+                    while !videoIn.isReadyForMoreMediaData && writer.status == .writing && waitC < 600 {
+                        if audioIn != nil && audioOffsetFrames < desiredAudioFrame {
+                            pumpAudio(upToOutFrame: desiredAudioFrame)
+                        }
                         Thread.sleep(forTimeInterval: 0.004)
                         waitC += 1
                     }
@@ -6657,11 +6891,13 @@ final class VideoProcessingEngine: ObservableObject {
                     CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt)
                     guard let pb = pbOpt else { return false }
                     ciContext.render(ciImg, to: pb, bounds: targetRect, colorSpace: CGColorSpaceCreateDeviceRGB())
-                    let safePTS = max(lastOutPTS + 0.002, max(0.0, outSec))
                     lastOutPTS = safePTS
                     let ok = adaptor.append(pb, withPresentationTime: CMTime(seconds: safePTS, preferredTimescale: 600))
                     if ok {
                         framesWritten += 1
+                        if framesWritten % 240 == 0 {
+                            ciContext.clearCaches()
+                        }
                         let now = Date()
                         if now.timeIntervalSince(lastReport) >= 0.25 && finalChunkDuration > 0 {
                             lastReport = now
@@ -6676,12 +6912,23 @@ final class VideoProcessingEngine: ObservableObject {
                     if mode == 1 {
                         reader.timeRange = CMTimeRange(
                             start: CMTime(seconds: max(0.0, chunkStart), preferredTimescale: 600),
-                            duration: CMTime(seconds: max(0.5, chunkDuration), preferredTimescale: 600)
+                            duration: CMTime(seconds: max(0.5, chunkDuration + 0.5), preferredTimescale: 600)
+                        )
+                    } else {
+                        // Mode 2: 15-second keyframe pre-roll instead of decoding 2+ hours from t=0!
+                        let preRollStart = max(0.0, chunkStart - 15.0)
+                        let preRollDur = (chunkEnd - preRollStart) + 1.0
+                        reader.timeRange = CMTimeRange(
+                            start: CMTime(seconds: preRollStart, preferredTimescale: 600),
+                            duration: CMTime(seconds: max(1.0, preRollDur), preferredTimescale: 600)
                         )
                     }
+                    let pixFmt = (mode == 1)
+                        ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                        : kCVPixelFormatType_32BGRA
                     let vOut = AVAssetReaderTrackOutput(
                         track: vTrack,
-                        outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                        outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: pixFmt]
                     )
                     vOut.alwaysCopiesSampleData = false
                     guard reader.canAdd(vOut) else {
@@ -6736,14 +6983,15 @@ final class VideoProcessingEngine: ObservableObject {
                     }
                     reader.cancelReading()
                 } else {
-                    // Mode 3: Indestructible AVAssetImageGenerator sequential extraction (24fps)
+                    // Mode 3: Indestructible AVAssetImageGenerator sequential extraction (24fps) with wider keyframe tolerance + last-good-frame hold
                     let gen = AVAssetImageGenerator(asset: asset)
                     gen.appliesPreferredTrackTransform = true
-                    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
-                    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+                    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+                    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
                     gen.maximumSize = renderSize
                     let fps = 24.0
                     let totalFrames = max(1, Int(ceil(chunkDuration * fps)))
+                    var lastGoodCG: CGImage? = nil
                     for i in 0..<totalFrames {
                         if Task.isCancelled {
                             writer.cancelWriting()
@@ -6752,7 +7000,9 @@ final class VideoProcessingEngine: ObservableObject {
                         autoreleasepool {
                             let srcT = chunkStart + Double(i) / fps
                             let cmT = CMTime(seconds: srcT, preferredTimescale: 600)
-                            if let cg = try? gen.copyCGImage(at: cmT, actualTime: nil) {
+                            let cgOpt = (try? gen.copyCGImage(at: cmT, actualTime: nil)) ?? lastGoodCG
+                            if let cg = cgOpt {
+                                lastGoodCG = cg
                                 let outT = (Double(i) / fps) * stretchMult
                                 let finalCI = compositeFrame(CIImage(cgImage: cg), atOutSeconds: outT)
                                 _ = appendCI(finalCI, atOutSeconds: outT)
@@ -6762,111 +7012,9 @@ final class VideoProcessingEngine: ObservableObject {
                 }
 
                 videoIn.markAsFinished()
-
-                // Write mixed audio (dub_master.wav + optional customMusicWAVURL) as clean 44.1kHz Stereo PCM -> AAC
-                if let aIn = audioIn {
-                    let dubSamples = Self.readStereoFloatPCM(from: dubWAVURL)
-                    let musSamples = Self.readStereoFloatPCM(from: customMusicWAVURL)
-                    let totalAudioFrames = Int(ceil(finalChunkDuration * 44100.0))
-                    let blockFrames = 4096
-                    var formatDesc: CMAudioFormatDescription?
-                    var asbd = AudioStreamBasicDescription(
-                        mSampleRate: 44100.0,
-                        mFormatID: kAudioFormatLinearPCM,
-                        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-                        mBytesPerPacket: 4,
-                        mFramesPerPacket: 1,
-                        mBytesPerFrame: 4,
-                        mChannelsPerFrame: 2,
-                        mBitsPerChannel: 16,
-                        mReserved: 0
-                    )
-                    CMAudioFormatDescriptionCreate(
-                        allocator: kCFAllocatorDefault,
-                        asbd: &asbd,
-                        layoutSize: 0,
-                        layout: nil,
-                        magicCookieSize: 0,
-                        magicCookie: nil,
-                        extensions: nil,
-                        formatDescriptionOut: &formatDesc
-                    )
-                    if let fDesc = formatDesc {
-                        let musGain = Double(customMusicVolume)
-                        var offsetFrames = 0
-                        while offsetFrames < totalAudioFrames && writer.status == .writing {
-                            if Task.isCancelled { break }
-                            let count = min(blockFrames, totalAudioFrames - offsetFrames)
-                            var pcm16 = [Int16](repeating: 0, count: count * 2)
-                            for f in 0..<count {
-                                let idxL = (offsetFrames + f) * 2
-                                let idxR = idxL + 1
-                                var sL = 0.0
-                                var sR = 0.0
-                                if idxR < dubSamples.count {
-                                    sL += Double(dubSamples[idxL])
-                                    sR += Double(dubSamples[idxR])
-                                }
-                                if idxR < musSamples.count {
-                                    sL += Double(musSamples[idxL]) * musGain
-                                    sR += Double(musSamples[idxR]) * musGain
-                                }
-                                pcm16[f * 2] = Int16(max(-32767.0, min(32767.0, sL * 32767.0)))
-                                pcm16[f * 2 + 1] = Int16(max(-32767.0, min(32767.0, sR * 32767.0)))
-                            }
-                            let byteCount = pcm16.count * MemoryLayout<Int16>.size
-                            var blockBuf: CMBlockBuffer?
-                            CMBlockBufferCreateWithMemoryBlock(
-                                allocator: kCFAllocatorDefault,
-                                memoryBlock: nil,
-                                blockLength: byteCount,
-                                blockAllocator: kCFAllocatorDefault,
-                                customBlockSource: nil,
-                                offsetToData: 0,
-                                dataLength: byteCount,
-                                flags: 0,
-                                blockBufferOut: &blockBuf
-                            )
-                            if let bb = blockBuf {
-                                pcm16.withUnsafeBytes { raw in
-                                    if let base = raw.baseAddress {
-                                        CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: byteCount)
-                                    }
-                                }
-                                var sbuf: CMSampleBuffer?
-                                var timing = CMSampleTimingInfo(
-                                    duration: CMTime(value: 1, timescale: 44100),
-                                    presentationTimeStamp: CMTime(value: CMTimeValue(offsetFrames), timescale: 44100),
-                                    decodeTimeStamp: .invalid
-                                )
-                                var sampleSize: Int = 4
-                                CMSampleBufferCreateReady(
-                                    allocator: kCFAllocatorDefault,
-                                    dataBuffer: bb,
-                                    formatDescription: fDesc,
-                                    sampleCount: count,
-                                    sampleTimingEntryCount: 1,
-                                    sampleTimingArray: &timing,
-                                    sampleSizeEntryCount: 1,
-                                    sampleSizeArray: &sampleSize,
-                                    sampleBufferOut: &sbuf
-                                )
-                                if let sb = sbuf {
-                                    var wC = 0
-                                    while !aIn.isReadyForMoreMediaData && writer.status == .writing && wC < 400 {
-                                        Thread.sleep(forTimeInterval: 0.005)
-                                        wC += 1
-                                    }
-                                    if aIn.isReadyForMoreMediaData && writer.status == .writing {
-                                        _ = aIn.append(sb)
-                                    }
-                                }
-                            }
-                            offsetFrames += count
-                        }
-                    }
-                    aIn.markAsFinished()
-                }
+                // Flush remaining audio tail cleanly
+                pumpAudio(upToOutFrame: totalAudioFrames)
+                audioIn?.markAsFinished()
 
                 let sem = DispatchSemaphore(value: 0)
                 writer.finishWriting { sem.signal() }

@@ -5021,13 +5021,16 @@ struct DouyinBrowserView: View {
                                 try? FileManager.default.removeItem(at: partDest)
                                 try FileManager.default.moveItem(at: tmpURL, to: partDest)
 
-                                progressLock.lock()
-                                completedBytes += fSize
-                                let done = completedBytes
-                                let now = Date()
-                                let shouldUpdate = now.timeIntervalSince(lastUIUpdate) >= 0.35 || done >= totalSize
-                                if shouldUpdate { lastUIUpdate = now }
-                                progressLock.unlock()
+                                let (done, now, shouldUpdate): (Int64, Date, Bool) = {
+                                    progressLock.lock()
+                                    defer { progressLock.unlock() }
+                                    completedBytes += fSize
+                                    let d = completedBytes
+                                    let t = Date()
+                                    let upd = t.timeIntervalSince(lastUIUpdate) >= 0.35 || d >= totalSize
+                                    if upd { lastUIUpdate = t }
+                                    return (d, t, upd)
+                                }()
 
                                 if shouldUpdate {
                                     let pct = min(99, Int((Double(done) / Double(totalSize)) * 100.0))
