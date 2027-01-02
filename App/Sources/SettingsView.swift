@@ -1063,7 +1063,7 @@ struct SettingsView: View {
                 }
             }
 
-            Toggle("Siết độ dài theo thời lượng gốc (~15–20 kt/s)", isOn: $settings.aiTightDuration)
+            Toggle("Tự động rút gọn câu >20 CPS (giữ đủ ý)", isOn: $settings.aiTightDuration)
                 .tint(.indigo)
             Toggle("Chống lặp từ & câu cực mạnh (ngữ cảnh 4 câu)", isOn: $settings.aiAntiRepeat)
                 .tint(.indigo)

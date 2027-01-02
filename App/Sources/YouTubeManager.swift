@@ -805,6 +805,7 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         let isAIRedraw = (styleRaw == ThumbnailStyle.aiAnimePro.rawValue)
         let isEmerald = (styleRaw == ThumbnailStyle.neonEmerald.rawValue)
         let isGolden = (styleRaw == ThumbnailStyle.goldenFlame.rawValue)
+        let isViralBrush = (styleRaw == ThumbnailStyle.viralBrushRedYellow.rawValue)
 
         // Normalize UIImage orientation so portrait/rotated iPhone Photos never render sideways
         var bestCG: CGImage? = nil
@@ -879,6 +880,14 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         }
         guard let rawCG = bestCG else { return ThumbnailGenerationResult(url: nil, usedAI: false, statusMessage: "Không trích xuất được khung hình video.") }
 
+        // For Viral Brush style, grab 1 extra Polaroid photo frame from the video!
+        if isViralBrush {
+            let pFrac = min(0.92, max(0.08, 0.62 + Double(frameOffsetSeed % 4) * 0.06))
+            if let pcg = try? gen.copyCGImage(at: CMTime(seconds: dur * pFrac, preferredTimescale: 600), actualTime: nil) {
+                let cleaned = Self.cropBottomSubtitles(pcg, cropBottomFraction: 0.14)
+                extraPanelCGs.append(Self.enhanceFrameAISharp(cleaned) ?? cleaned)
+            }
+        }
         // For Manga Split-Panel style, grab 3 extra dramatic side-panel frames from the video!
         if isMangaMulti || isNeonAnime3D {
             let panelFracs: [Double] = [0.17, 0.51, 0.81]
@@ -995,6 +1004,34 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     drawComicPanel(extraPanelCGs[2], in: CGRect(x: 982, y: rightY, width: 302, height: rightH), angleDeg: 3.5 + angleBoost, neonGlow: rightGlow)
                 }
             }
+            if isViralBrush, let polaroidCG = extraPanelCGs.first {
+                // Polaroid photo card tilted on bottom-right (above red brush banner)
+                cg.saveGState()
+                let cardRect = CGRect(x: 958, y: 248, width: 288, height: 274)
+                cg.translateBy(x: cardRect.midX, y: cardRect.midY)
+                cg.rotate(by: 7.5 * .pi / 180.0)
+                let local = CGRect(x: -cardRect.width / 2, y: -cardRect.height / 2, width: cardRect.width, height: cardRect.height)
+                let cardPath = UIBezierPath(roundedRect: local, cornerRadius: 4)
+                cg.setShadow(offset: CGSize(width: 0, height: 8), blur: 18, color: UIColor.black.withAlphaComponent(0.75).cgColor)
+                UIColor.white.setFill()
+                cardPath.fill()
+                cg.setShadow(offset: .zero, blur: 0, color: nil)
+
+                let photoRect = CGRect(x: local.minX + 11, y: local.minY + 11, width: local.width - 22, height: local.height - 34)
+                cg.saveGState()
+                UIBezierPath(rect: photoRect).addClip()
+                let pw = CGFloat(polaroidCG.width)
+                let ph = CGFloat(polaroidCG.height)
+                let ps = max(photoRect.width / max(1, pw), photoRect.height / max(1, ph)) * 1.06
+                UIImage(cgImage: polaroidCG).draw(in: CGRect(
+                    x: photoRect.midX - (pw * ps) / 2,
+                    y: photoRect.midY - (ph * ps) / 2,
+                    width: pw * ps,
+                    height: ph * ps
+                ))
+                cg.restoreGState()
+                cg.restoreGState()
+            }
         }
 
         var cfUsedAI = false
@@ -1040,8 +1077,8 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             ))
 
             // 2. Subtle luminous top/bottom contrast vignette (keeps anime bright & vivid, never muddy!)
-            let topAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti || isNeonAnime3D) ? 0.36 : 0.72
-            let botAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti || isNeonAnime3D) ? 0.58 : 0.80
+            let topAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti || isNeonAnime3D || isViralBrush) ? 0.34 : 0.72
+            let botAlpha: CGFloat = (isTuTienRed || isAIRedraw || isMangaMulti || isNeonAnime3D || isViralBrush) ? 0.62 : 0.80
             let topGrad = [UIColor.black.withAlphaComponent(topAlpha).cgColor, UIColor.clear.cgColor] as CFArray
             if let gTop = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: topGrad, locations: [0.0, 0.28]) {
                 cg.drawLinearGradient(gTop, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size.height), options: [])
@@ -1059,7 +1096,42 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 } ?? base
             }
 
-            // Helper: Triple-Pass Viral Typography (Outer Neon Aura -> Thick Solid Black Outline -> Crisp Fill)
+            // Helper: Split a long title cleanly into 2 balanced lines at word boundaries (never mid-word)
+            func splitBalancedTwoLines(_ raw: String) -> (String, String) {
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let words = cleaned.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                guard words.count >= 2 else { return (cleaned, "") }
+                let totalChars = words.reduce(0) { $0 + $1.count } + max(0, words.count - 1)
+                let target = totalChars / 2
+                var bestIdx = 1
+                var bestDiff = Int.max
+                var acc = 0
+                for i in 0..<(words.count - 1) {
+                    acc += words[i].count + (i > 0 ? 1 : 0)
+                    let rem = totalChars - acc - 1
+                    let diff = abs(acc - rem)
+                    // Slight preference for punctuation break (comma/dash/colon) near midpoint
+                    let punctBonus = (words[i].hasSuffix(",") || words[i].hasSuffix(":") || words[i].hasSuffix("-")) ? -4 : 0
+                    if diff + punctBonus < bestDiff {
+                        bestDiff = diff + punctBonus
+                        bestIdx = i + 1
+                    }
+                }
+                return (words[0..<bestIdx].joined(separator: " "), words[bestIdx...].joined(separator: " "))
+            }
+
+            // Helper: Condensed bold display font (crisp impact for Viral Brush style)
+            func heavyCondensedFont(_ pt: CGFloat, italic: Bool = false) -> UIFont {
+                let base = UIFont.systemFont(ofSize: pt, weight: .black)
+                var traits: UIFontDescriptor.SymbolicTraits = [.traitBold, .traitCondensed]
+                if italic { traits.insert(.traitItalic) }
+                if let desc = base.fontDescriptor.withSymbolicTraits(traits) {
+                    return UIFont(descriptor: desc, size: pt)
+                }
+                return italic ? heavyItalicFont(pt) : base
+            }
+
+            // Helper: Triple-Pass Viral Typography with Smart Auto-Fit & Word-Wrap (ZERO '...' truncation, ZERO edge clipping!)
             func drawViralText(
                 _ text: String,
                 in rect: CGRect,
@@ -1070,51 +1142,105 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                 glowColor: UIColor,
                 glowBlur: CGFloat,
                 alignment: NSTextAlignment,
-                extraSlant: Bool = false
+                extraSlant: Bool = false,
+                singleLine: Bool = false,
+                minFontSize: CGFloat = 22.0
             ) {
-                cg.saveGState()
-                if extraSlant {
-                    // Subtle dynamic anime poster slant around rect center
-                    let cx = rect.midX
-                    let cy = rect.midY
-                    cg.translateBy(x: cx, y: cy)
-                    cg.concatenate(CGAffineTransform(a: 1, b: 0, c: -0.10, d: 1, tx: 0, ty: 0))
-                    cg.translateBy(x: -cx, y: -cy)
-                }
+                let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanText.isEmpty else { return }
+
+                // Account for slant horizontal lean + stroke padding so outer glyphs never touch/clip edges
+                let safeW = max(20.0, rect.width - (extraSlant ? 26.0 : 12.0))
+                let safeH = max(20.0, rect.height)
+                let origPt = font.pointSize
+                var fittedPt = origPt
+                var fittedFont = font
+
                 let para = NSMutableParagraphStyle()
                 para.alignment = alignment
-                para.lineBreakMode = .byTruncatingTail
+                para.lineBreakMode = .byWordWrapping
+                para.lineSpacing = 2.0
+
+                let ns = NSString(string: cleanText)
+                while fittedPt > minFontSize {
+                    fittedFont = font.withSize(fittedPt)
+                    if singleLine {
+                        let sz = ns.size(withAttributes: [.font: fittedFont])
+                        if sz.width <= safeW && sz.height <= safeH + 6.0 {
+                            break
+                        }
+                    } else {
+                        let bbox = ns.boundingRect(
+                            with: CGSize(width: safeW, height: CGFloat.greatestFiniteMagnitude),
+                            options: [.usesLineFragmentOrigin, .usesFontLeading],
+                            attributes: [.font: fittedFont, .paragraphStyle: para],
+                            context: nil
+                        )
+                        if bbox.width <= safeW + 2.0 && bbox.height <= safeH + 4.0 {
+                            break
+                        }
+                    }
+                    fittedPt -= 2.0
+                }
+                fittedFont = font.withSize(max(minFontSize, fittedPt))
+
+                // Measure final fitted height so text is vertically centered inside rect
+                let finalBox = singleLine
+                    ? CGRect(origin: .zero, size: ns.size(withAttributes: [.font: fittedFont]))
+                    : ns.boundingRect(
+                        with: CGSize(width: safeW, height: CGFloat.greatestFiniteMagnitude),
+                        options: [.usesLineFragmentOrigin, .usesFontLeading],
+                        attributes: [.font: fittedFont, .paragraphStyle: para],
+                        context: nil
+                    )
+                let drawRect = CGRect(
+                    x: rect.minX + (rect.width - safeW) / 2.0,
+                    y: rect.minY + max(0.0, (rect.height - finalBox.height) / 2.0),
+                    width: safeW,
+                    height: min(rect.height + 10.0, ceil(finalBox.height) + 8.0)
+                )
+                let scaleRatio = min(1.0, fittedFont.pointSize / max(1.0, origPt))
+                let effStroke = max(5.0, strokeWidth * scaleRatio)
+
+                cg.saveGState()
+                if extraSlant {
+                    let cx = drawRect.midX
+                    let cy = drawRect.midY
+                    cg.translateBy(x: cx, y: cy)
+                    cg.concatenate(CGAffineTransform(a: 1, b: 0, c: -0.09, d: 1, tx: 0, ty: 0))
+                    cg.translateBy(x: -cx, y: -cy)
+                }
 
                 // Pass 1: Intense Outer Neon Glow Aura
                 let aura = NSShadow()
                 aura.shadowColor = glowColor
                 aura.shadowOffset = .zero
-                aura.shadowBlurRadius = glowBlur
+                aura.shadowBlurRadius = glowBlur * max(0.6, scaleRatio)
                 let auraAttrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
+                    .font: fittedFont,
                     .strokeColor: glowColor,
-                    .strokeWidth: strokeWidth + 6.0,
+                    .strokeWidth: effStroke + 5.0,
                     .paragraphStyle: para,
                     .shadow: aura
                 ]
-                NSString(string: text).draw(in: rect, withAttributes: auraAttrs)
+                ns.draw(in: drawRect, withAttributes: auraAttrs)
 
                 // Pass 2: Thick Razor-Sharp Black Outline
                 let strokeAttrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
+                    .font: fittedFont,
                     .strokeColor: strokeColor,
-                    .strokeWidth: strokeWidth,
+                    .strokeWidth: effStroke,
                     .paragraphStyle: para
                 ]
-                NSString(string: text).draw(in: rect, withAttributes: strokeAttrs)
+                ns.draw(in: drawRect, withAttributes: strokeAttrs)
 
                 // Pass 3: Pure Crisp Fill on top
                 let fillAttrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
+                    .font: fittedFont,
                     .foregroundColor: fillColor,
                     .paragraphStyle: para
                 ]
-                NSString(string: text).draw(in: rect, withAttributes: fillAttrs)
+                ns.draw(in: drawRect, withAttributes: fillAttrs)
                 cg.restoreGState()
             }
 
@@ -1524,62 +1650,63 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     cg.restoreGState()
                 }
 
-                // 5. Tiêu đề 3D 3 Màu tự động phối chuẩn theo phong cách của ảnh
-                var botSize: CGFloat = 94
-                if displayHeadline.count > 18 { botSize = 78 }
-                if displayHeadline.count > 28 { botSize = 62 }
-                if displayHeadline.count > 38 { botSize = 52 }
-                let botRect = CGRect(x: 28, y: 508, width: size.width - 56, height: 132)
+                // 5. Tiêu đề 3D 3 Màu tự động tách 2 dòng cân đối nếu mô tả dài (KHÔNG cắt chữ, KHÔNG tràn mép!)
+                let maxAllowedW = size.width - 72.0
+                func draw3DMultiColorLine(_ lineText: String, y: CGFloat, maxH: CGFloat, startSize: CGFloat, c1Fill: UIColor, c1Rim: UIColor, c2Fill: UIColor, c2Rim: UIColor) {
+                    let lw = lineText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    var pt = startSize
+                    var f = heavyItalicFont(pt)
+                    while pt > 22.0 && NSString(string: lineText).size(withAttributes: [.font: f]).width > maxAllowedW {
+                        pt -= 2.0
+                        f = heavyItalicFont(pt)
+                    }
+                    if lw.count >= 2 {
+                        let mid = max(1, lw.count / 2)
+                        let p1 = lw[0..<mid].joined(separator: " ") + " "
+                        let p2 = lw[mid...].joined(separator: " ")
+                        let w1 = NSString(string: p1).size(withAttributes: [.font: f]).width
+                        let w2 = NSString(string: p2).size(withAttributes: [.font: f]).width
+                        let totalW = w1 + w2
+                        let startX = max(24.0, (size.width - totalW) / 2.0)
+                        draw3DNeonText(p1, in: CGRect(x: startX, y: y, width: w1 + 24, height: maxH), font: f, fillColor: c1Fill, neonRimColor: c1Rim, alignment: .left)
+                        draw3DNeonText(p2, in: CGRect(x: startX + w1, y: y, width: w2 + 24, height: maxH), font: f, fillColor: c2Fill, neonRimColor: c2Rim, alignment: .left)
+                    } else {
+                        draw3DNeonText(lineText, in: CGRect(x: 28, y: y, width: size.width - 56, height: maxH), font: f, fillColor: c1Fill, neonRimColor: c1Rim, alignment: .center)
+                    }
+                }
 
-                if words.count >= 3 {
+                let testSingleW = NSString(string: displayHeadline).size(withAttributes: [.font: heavyItalicFont(52)]).width
+                if testSingleW > maxAllowedW && words.count >= 4 {
+                    let (line1, line2) = splitBalancedTwoLines(displayHeadline)
+                    draw3DMultiColorLine(line1, y: 526, maxH: 88, startSize: 64, c1Fill: mood.textFill1, c1Rim: mood.textRim1, c2Fill: mood.textFill2, c2Rim: mood.textRim2)
+                    draw3DMultiColorLine(line2, y: 608, maxH: 88, startSize: 64, c1Fill: mood.textFill2, c1Rim: mood.textRim2, c2Fill: mood.textFill3, c2Rim: mood.textRim3)
+                } else if words.count >= 3 {
                     let c1 = max(1, Int((Double(words.count) * 0.38).rounded()))
                     let c2 = max(c1 + 1, min(words.count - 1, Int((Double(words.count) * 0.76).rounded())))
                     let seg1 = words[0..<c1].joined(separator: " ")
                     let seg2 = words[c1..<c2].joined(separator: " ")
                     let seg3 = words[c2...].joined(separator: " ")
-
                     let parts: [(text: String, fill: UIColor, rim: UIColor)] = [
                         (seg1 + " ", mood.textFill1, mood.textRim1),
                         (seg2 + " ", mood.textFill2, mood.textRim2),
                         (seg3, mood.textFill3, mood.textRim3)
                     ]
-
-                    var fittedFontSize = botSize
-                    var fittedFont = heavyItalicFont(fittedFontSize)
-                    var totalW = parts.reduce(CGFloat(0)) { acc, p in
-                        acc + NSString(string: p.text).size(withAttributes: [.font: fittedFont]).width
+                    var pt: CGFloat = 88
+                    var fittedFont = heavyItalicFont(pt)
+                    var totalW = parts.reduce(CGFloat(0)) { $0 + NSString(string: $1.text).size(withAttributes: [.font: fittedFont]).width }
+                    while pt > 24.0 && totalW > maxAllowedW {
+                        pt -= 2.0
+                        fittedFont = heavyItalicFont(pt)
+                        totalW = parts.reduce(CGFloat(0)) { $0 + NSString(string: $1.text).size(withAttributes: [.font: fittedFont]).width }
                     }
-                    let maxAllowedW = size.width - 64.0
-                    if totalW > maxAllowedW && totalW > 1 {
-                        fittedFontSize = max(34.0, (botSize * (maxAllowedW / totalW)).rounded(.down))
-                        fittedFont = heavyItalicFont(fittedFontSize)
-                        totalW = parts.reduce(CGFloat(0)) { acc, p in
-                            acc + NSString(string: p.text).size(withAttributes: [.font: fittedFont]).width
-                        }
-                    }
-
                     var cursorX = max(24.0, (size.width - totalW) / 2.0)
                     for part in parts {
                         let w = NSString(string: part.text).size(withAttributes: [.font: fittedFont]).width + 20
-                        draw3DNeonText(
-                            part.text,
-                            in: CGRect(x: cursorX, y: botRect.minY, width: w, height: botRect.height),
-                            font: fittedFont,
-                            fillColor: part.fill,
-                            neonRimColor: part.rim,
-                            alignment: .left
-                        )
+                        draw3DNeonText(part.text, in: CGRect(x: cursorX, y: 556, width: w, height: 120), font: fittedFont, fillColor: part.fill, neonRimColor: part.rim, alignment: .left)
                         cursorX += w - 20
                     }
                 } else {
-                    draw3DNeonText(
-                        displayHeadline,
-                        in: botRect,
-                        font: heavyItalicFont(botSize),
-                        fillColor: mood.textFill2,
-                        neonRimColor: mood.textRim1,
-                        alignment: .center
-                    )
+                    draw3DMultiColorLine(displayHeadline, y: 556, maxH: 120, startSize: 88, c1Fill: mood.textFill2, c1Rim: mood.textRim1, c2Fill: mood.textFill3, c2Rim: mood.textRim3)
                 }
             } else if isMangaMulti {
                 // STYLE B: Manga Chia Khung + Multi-Color Rainbow Neon Glow (Gold -> Purple -> Red like TÔI "ĂN" LUÔN CẢ BỆNH NHÂN!)
@@ -1603,67 +1730,249 @@ final class YouTubeManager: NSObject, ObservableObject, ASWebAuthenticationPrese
                     extraSlant: true
                 )
 
-                // Bottom HUGE 3-Color Neon Glow Headline (Vàng -> Tím -> Đỏ)
-                var botSize: CGFloat = 96
-                if displayHeadline.count > 18 { botSize = 78 }
-                if displayHeadline.count > 28 { botSize = 62 }
-                if displayHeadline.count > 38 { botSize = 52 }
-                let mFont = heavyItalicFont(botSize)
-                let botRect = CGRect(x: 24, y: 562, width: size.width - 48, height: 145)
+                // Bottom HUGE 3-Color Neon Glow Headline (Vàng -> Tím -> Đỏ), tự tách 2 dòng cân đối khi mô tả dài!
+                let maxAllowedW = size.width - 72.0
+                let cGoldGlow = UIColor(red: 1.0, green: 0.88, blue: 0.05, alpha: 1.0)
+                let cPurpleGlow = UIColor(red: 0.72, green: 0.15, blue: 1.0, alpha: 1.0)
+                let cRedGlow = UIColor(red: 1.0, green: 0.08, blue: 0.12, alpha: 1.0)
 
-                if words.count >= 3 {
+                func drawMangaRainbowLine(_ lineText: String, y: CGFloat, maxH: CGFloat, startSize: CGFloat, g1: UIColor, g2: UIColor) {
+                    let lw = lineText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    var pt = startSize
+                    var f = heavyItalicFont(pt)
+                    while pt > 22.0 && NSString(string: lineText).size(withAttributes: [.font: f]).width > maxAllowedW {
+                        pt -= 2.0
+                        f = heavyItalicFont(pt)
+                    }
+                    if lw.count >= 2 {
+                        let mid = max(1, lw.count / 2)
+                        let p1 = lw[0..<mid].joined(separator: " ") + " "
+                        let p2 = lw[mid...].joined(separator: " ")
+                        let w1 = NSString(string: p1).size(withAttributes: [.font: f]).width
+                        let w2 = NSString(string: p2).size(withAttributes: [.font: f]).width
+                        let startX = max(24.0, (size.width - (w1 + w2)) / 2.0)
+                        drawViralText(p1, in: CGRect(x: startX, y: y, width: w1 + 28, height: maxH), font: f, fillColor: .white, strokeColor: .black, strokeWidth: 15.0, glowColor: g1, glowBlur: 26, alignment: .left, extraSlant: true, singleLine: true)
+                        drawViralText(p2, in: CGRect(x: startX + w1, y: y, width: w2 + 28, height: maxH), font: f, fillColor: .white, strokeColor: .black, strokeWidth: 15.0, glowColor: g2, glowBlur: 26, alignment: .left, extraSlant: true, singleLine: true)
+                    } else {
+                        drawViralText(lineText, in: CGRect(x: 24, y: y, width: size.width - 48, height: maxH), font: f, fillColor: .white, strokeColor: .black, strokeWidth: 15.0, glowColor: g1, glowBlur: 26, alignment: .center, extraSlant: true, singleLine: true)
+                    }
+                }
+
+                let testW = NSString(string: displayHeadline).size(withAttributes: [.font: heavyItalicFont(52)]).width
+                if testW > maxAllowedW && words.count >= 4 {
+                    let (line1, line2) = splitBalancedTwoLines(displayHeadline)
+                    drawMangaRainbowLine(line1, y: 534, maxH: 84, startSize: 64, g1: cGoldGlow, g2: cPurpleGlow)
+                    drawMangaRainbowLine(line2, y: 616, maxH: 84, startSize: 64, g1: cPurpleGlow, g2: cRedGlow)
+                } else if words.count >= 3 {
                     let c1 = max(1, words.count / 3)
                     let c2 = max(c1 + 1, (words.count * 2) / 3)
                     let seg1 = words[0..<c1].joined(separator: " ")
                     let seg2 = words[c1..<c2].joined(separator: " ")
                     let seg3 = words[c2...].joined(separator: " ")
                     let parts: [(String, UIColor)] = [
-                        (seg1 + " ", UIColor(red: 1.0, green: 0.88, blue: 0.05, alpha: 1.0)),
-                        (seg2 + " ", UIColor(red: 0.72, green: 0.15, blue: 1.0, alpha: 1.0)),
-                        (seg3, UIColor(red: 1.0, green: 0.08, blue: 0.12, alpha: 1.0))
+                        (seg1 + " ", cGoldGlow),
+                        (seg2 + " ", cPurpleGlow),
+                        (seg3, cRedGlow)
                     ]
-                    var fittedFontSize = botSize
-                    var fittedFont = mFont
-                    var totalW = parts.reduce(CGFloat(0)) { acc, p in
-                        acc + NSString(string: p.0).size(withAttributes: [.font: fittedFont]).width
-                    }
-                    let maxAllowedW = size.width - 56.0
-                    if totalW > maxAllowedW && totalW > 1 {
-                        fittedFontSize = max(34.0, (botSize * (maxAllowedW / totalW)).rounded(.down))
-                        fittedFont = heavyItalicFont(fittedFontSize)
-                        totalW = parts.reduce(CGFloat(0)) { acc, p in
-                            acc + NSString(string: p.0).size(withAttributes: [.font: fittedFont]).width
-                        }
+                    var pt: CGFloat = 92
+                    var fittedFont = heavyItalicFont(pt)
+                    var totalW = parts.reduce(CGFloat(0)) { $0 + NSString(string: $1.0).size(withAttributes: [.font: fittedFont]).width }
+                    while pt > 24.0 && totalW > maxAllowedW {
+                        pt -= 2.0
+                        fittedFont = heavyItalicFont(pt)
+                        totalW = parts.reduce(CGFloat(0)) { $0 + NSString(string: $1.0).size(withAttributes: [.font: fittedFont]).width }
                     }
                     var cursorX = max(24.0, (size.width - totalW) / 2.0)
                     for (txt, gCol) in parts {
-                        let w = NSString(string: txt).size(withAttributes: [.font: fittedFont]).width + 18
-                        drawViralText(
-                            txt,
-                            in: CGRect(x: cursorX, y: botRect.minY, width: w, height: botRect.height),
-                            font: fittedFont,
-                            fillColor: .white,
-                            strokeColor: .black,
-                            strokeWidth: 16.0,
-                            glowColor: gCol,
-                            glowBlur: 30,
-                            alignment: .left,
-                            extraSlant: true
-                        )
-                        cursorX += w - 18
+                        let w = NSString(string: txt).size(withAttributes: [.font: fittedFont]).width + 26
+                        drawViralText(txt, in: CGRect(x: cursorX, y: 562, width: w, height: 138), font: fittedFont, fillColor: .white, strokeColor: .black, strokeWidth: 16.0, glowColor: gCol, glowBlur: 28, alignment: .left, extraSlant: true, singleLine: true)
+                        cursorX += w - 26
                     }
                 } else {
+                    drawViralText(displayHeadline, in: CGRect(x: 24, y: 562, width: size.width - 48, height: 145), font: heavyItalicFont(88), fillColor: .white, strokeColor: .black, strokeWidth: 16.0, glowColor: cPurpleGlow, glowBlur: 30, alignment: .center, extraSlant: true)
+                }
+            } else if isViralBrush {
+                // STYLE F: Viral Brush Đỏ-Vàng (Nhãn xanh lá góc trên-trái + Polaroid góc phải + 2 dòng cọ quẹt đỏ rực: Trắng & Vàng)
+                // 1. Nhãn góc trên-trái: FULL VERSION (hoặc TẬP ...) màu xanh lá nổi bật
+                let epClean = epSpaced.trimmingCharacters(in: .whitespacesAndNewlines)
+                let topBadgeLabel: String = {
+                    let up = epClean.uppercased()
+                    if up.isEmpty || up == "FULL" || up == "FULL VERSION" || up == "TRỌN BỘ" {
+                        return "FULL VERSION"
+                    }
+                    return "TẬP \(epClean)"
+                }()
+                let badgeFont = heavyCondensedFont(48, italic: true)
+                let badgeTextW = NSString(string: topBadgeLabel).size(withAttributes: [.font: badgeFont]).width
+                let badgeW = min(440, max(260, badgeTextW + 52))
+                let badgeRect = CGRect(x: 20, y: 18, width: badgeW, height: 68)
+
+                cg.saveGState()
+                cg.translateBy(x: badgeRect.midX, y: badgeRect.midY)
+                cg.rotate(by: -4.2 * .pi / 180.0)
+                let br = CGRect(x: -badgeRect.width / 2, y: -badgeRect.height / 2, width: badgeRect.width, height: badgeRect.height)
+                let greenBrush = UIBezierPath()
+                greenBrush.move(to: CGPoint(x: br.minX + 6, y: br.minY + 4))
+                greenBrush.addLine(to: CGPoint(x: br.maxX - 4, y: br.minY))
+                greenBrush.addLine(to: CGPoint(x: br.maxX + 6, y: br.midY - 6))
+                greenBrush.addLine(to: CGPoint(x: br.maxX - 8, y: br.midY + 6))
+                greenBrush.addLine(to: CGPoint(x: br.maxX - 2, y: br.maxY - 2))
+                greenBrush.addLine(to: CGPoint(x: br.minX - 4, y: br.maxY + 2))
+                greenBrush.addLine(to: CGPoint(x: br.minX + 8, y: br.midY + 4))
+                greenBrush.addLine(to: CGPoint(x: br.minX - 6, y: br.midY - 8))
+                greenBrush.close()
+                cg.setShadow(offset: CGSize(width: 0, height: 4), blur: 16, color: UIColor(red: 0.25, green: 0.95, blue: 0.08, alpha: 0.9).cgColor)
+                UIColor(red: 0.32, green: 0.88, blue: 0.06, alpha: 1.0).setFill()
+                greenBrush.fill()
+                cg.setShadow(offset: .zero, blur: 0, color: nil)
+                UIColor.black.setStroke()
+                greenBrush.lineWidth = 4.0
+                greenBrush.stroke()
+                cg.restoreGState()
+
+                cg.saveGState()
+                cg.translateBy(x: badgeRect.midX, y: badgeRect.midY)
+                cg.rotate(by: -4.2 * .pi / 180.0)
+                let localBadgeTextRect = CGRect(x: -badgeRect.width / 2 + 8, y: -badgeRect.height / 2 + 2, width: badgeRect.width - 16, height: badgeRect.height - 4)
+                drawViralText(
+                    topBadgeLabel,
+                    in: localBadgeTextRect,
+                    font: badgeFont,
+                    fillColor: .white,
+                    strokeColor: .black,
+                    strokeWidth: 11.0,
+                    glowColor: UIColor(red: 0.10, green: 0.45, blue: 0.0, alpha: 0.9),
+                    glowBlur: 6,
+                    alignment: .center,
+                    extraSlant: false,
+                    singleLine: true
+                )
+                cg.restoreGState()
+
+                // 2. Helper vẽ vệt cọ quẹt màu đỏ rực (jagged red brush stroke) phía sau từng dòng chữ
+                func drawRedBrushStroke(in bRect: CGRect) {
+                    cg.saveGState()
+                    let path = UIBezierPath()
+                    let l = bRect.minX
+                    let r = bRect.maxX
+                    let t = bRect.minY
+                    let b = bRect.maxY
+                    let h = bRect.height
+                    // Top jagged edge
+                    path.move(to: CGPoint(x: l + 16, y: t + 4))
+                    path.addLine(to: CGPoint(x: l + 80, y: t))
+                    path.addLine(to: CGPoint(x: r - 70, y: t + 2))
+                    path.addLine(to: CGPoint(x: r - 12, y: t + 5))
+                    // Right spiky paint bristles
+                    path.addLine(to: CGPoint(x: r + 18, y: t + h * 0.20))
+                    path.addLine(to: CGPoint(x: r - 4, y: t + h * 0.34))
+                    path.addLine(to: CGPoint(x: r + 26, y: t + h * 0.50))
+                    path.addLine(to: CGPoint(x: r - 2, y: t + h * 0.68))
+                    path.addLine(to: CGPoint(x: r + 16, y: t + h * 0.84))
+                    path.addLine(to: CGPoint(x: r - 14, y: b - 3))
+                    // Bottom edge
+                    path.addLine(to: CGPoint(x: r - 90, y: b))
+                    path.addLine(to: CGPoint(x: l + 75, y: b - 2))
+                    path.addLine(to: CGPoint(x: l + 12, y: b - 4))
+                    // Left spiky paint bristles
+                    path.addLine(to: CGPoint(x: l - 18, y: t + h * 0.82))
+                    path.addLine(to: CGPoint(x: l + 4, y: t + h * 0.66))
+                    path.addLine(to: CGPoint(x: l - 24, y: t + h * 0.48))
+                    path.addLine(to: CGPoint(x: l + 2, y: t + h * 0.32))
+                    path.addLine(to: CGPoint(x: l - 16, y: t + h * 0.16))
+                    path.close()
+
+                    cg.setShadow(offset: CGSize(width: 0, height: 6), blur: 18, color: UIColor.black.withAlphaComponent(0.85).cgColor)
+                    UIColor(red: 0.88, green: 0.04, blue: 0.08, alpha: 0.96).setFill()
+                    path.fill()
+                    // Inner brighter crimson highlight slash
+                    cg.setShadow(offset: .zero, blur: 0, color: nil)
+                    let innerSlash = UIBezierPath(roundedRect: bRect.insetBy(dx: 14, dy: 12), cornerRadius: 8)
+                    UIColor(red: 0.96, green: 0.10, blue: 0.12, alpha: 0.55).setFill()
+                    innerSlash.fill()
+                    cg.restoreGState()
+                }
+
+                // 3. Tiêu đề 2 dòng đáy ảnh (giữ nguyên hoa/thường dễ đọc, tự co chữ vừa khít 100%)
+                let rawTitle = headline.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanTitle = rawTitle.isEmpty ? (split.top + " " + split.bottom) : rawTitle
+                let (bLine1, bLine2) = splitBalancedTwoLines(cleanTitle)
+                let maxLineW = size.width - 76.0
+
+                func fittedBrushLine(_ txt: String, maxStartPt: CGFloat) -> (font: UIFont, width: CGFloat) {
+                    var pt = maxStartPt
+                    var f = heavyCondensedFont(pt, italic: false)
+                    while pt > 24.0 && NSString(string: txt).size(withAttributes: [.font: f]).width > maxLineW {
+                        pt -= 2.0
+                        f = heavyCondensedFont(pt, italic: false)
+                    }
+                    let w = min(maxLineW, NSString(string: txt).size(withAttributes: [.font: f]).width)
+                    return (f, w)
+                }
+
+                if !bLine2.isEmpty {
+                    let (f1, w1) = fittedBrushLine(bLine1, maxStartPt: 76)
+                    let (f2, w2) = fittedBrushLine(bLine2, maxStartPt: 76)
+                    // Match visual weight slightly so lines look balanced
+                    let unifiedPt = min(f1.pointSize, f2.pointSize + 6.0)
+                    let finalF1 = heavyCondensedFont(unifiedPt, italic: false)
+                    let finalF2 = heavyCondensedFont(min(f2.pointSize, unifiedPt), italic: false)
+                    let finalW1 = min(maxLineW, NSString(string: bLine1).size(withAttributes: [.font: finalF1]).width)
+                    let finalW2 = min(maxLineW, NSString(string: bLine2).size(withAttributes: [.font: finalF2]).width)
+
+                    let brush1W = min(size.width - 44.0, finalW1 + 78.0)
+                    let brush2W = min(size.width - 44.0, finalW2 + 78.0)
+                    let row1Y: CGFloat = 524
+                    let row2Y: CGFloat = 614
+                    let rowH: CGFloat = 86
+
+                    drawRedBrushStroke(in: CGRect(x: (size.width - brush1W) / 2.0, y: row1Y + 4, width: brush1W, height: rowH - 8))
+                    drawRedBrushStroke(in: CGRect(x: (size.width - brush2W) / 2.0, y: row2Y + 4, width: brush2W, height: rowH - 8))
+
+                    // Dòng 1: Chữ trắng viền đen sắc nét
                     drawViralText(
-                        displayHeadline,
-                        in: botRect,
-                        font: mFont,
+                        bLine1,
+                        in: CGRect(x: 34, y: row1Y, width: size.width - 68, height: rowH),
+                        font: finalF1,
                         fillColor: .white,
                         strokeColor: .black,
-                        strokeWidth: 16.0,
-                        glowColor: UIColor(red: 0.78, green: 0.16, blue: 1.0, alpha: 1.0),
-                        glowBlur: 30,
+                        strokeWidth: 15.0,
+                        glowColor: UIColor.black.withAlphaComponent(0.9),
+                        glowBlur: 8,
                         alignment: .center,
-                        extraSlant: true
+                        extraSlant: false,
+                        singleLine: true
+                    )
+                    // Dòng 2: Chữ vàng rực viền đen sắc nét
+                    drawViralText(
+                        bLine2,
+                        in: CGRect(x: 34, y: row2Y, width: size.width - 68, height: rowH),
+                        font: finalF2,
+                        fillColor: UIColor(red: 1.0, green: 0.90, blue: 0.08, alpha: 1.0),
+                        strokeColor: .black,
+                        strokeWidth: 15.0,
+                        glowColor: UIColor.black.withAlphaComponent(0.9),
+                        glowBlur: 8,
+                        alignment: .center,
+                        extraSlant: false,
+                        singleLine: true
+                    )
+                } else {
+                    let (f1, w1) = fittedBrushLine(bLine1, maxStartPt: 86)
+                    let brushW = min(size.width - 44.0, w1 + 88.0)
+                    drawRedBrushStroke(in: CGRect(x: (size.width - brushW) / 2.0, y: 586, width: brushW, height: 96))
+                    drawViralText(
+                        bLine1,
+                        in: CGRect(x: 34, y: 580, width: size.width - 68, height: 108),
+                        font: f1,
+                        fillColor: UIColor(red: 1.0, green: 0.90, blue: 0.08, alpha: 1.0),
+                        strokeColor: .black,
+                        strokeWidth: 16.0,
+                        glowColor: UIColor.black.withAlphaComponent(0.9),
+                        glowBlur: 10,
+                        alignment: .center,
+                        extraSlant: false,
+                        singleLine: true
                     )
                 }
             } else if isEmerald {

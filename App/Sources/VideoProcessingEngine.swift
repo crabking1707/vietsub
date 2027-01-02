@@ -2672,17 +2672,46 @@ final class VideoProcessingEngine: ObservableObject {
             || fullRawScript.contains("古月")
             || fullRawScript.contains("春秋蝉")
 
-        // When Gemini API key is configured: run exact h.html sliding-context engine (batch=25, contextWindow=4, duration-aware JSON schema)
+        // When Gemini API key is configured: Pass 0 locks shared Hán-Việt glossary + main subject + pronoun map for ALL keys,
+        // then translates in 40-line batches (with 6-line prev + 4-line next sliding context) + Gemini recovery pass (no premature Google Free fallback!)
         if !geminiAPIKey.isEmpty {
+            let allKeys = GeminiEndpointRouter.splitKeys(geminiAPIKey)
+            // Lọc sạch watermark kênh hay bị OCR dính ở đầu câu (VD: 小泉动漫) trước khi lập sơ đồ & dịch
+            for i in output.indices {
+                let raw = output[i].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                var cleanedSrc = raw
+                for wm in ["小泉动漫", "小泉动画", "动漫解说"] {
+                    if cleanedSrc.hasPrefix(wm) && cleanedSrc.count > wm.count + 1 {
+                        cleanedSrc = String(cleanedSrc.dropFirst(wm.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if cleanedSrc.hasSuffix(wm) && cleanedSrc.count > wm.count + 1 {
+                        cleanedSrc = String(cleanedSrc.dropLast(wm.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                if !cleanedSrc.isEmpty {
+                    output[i].sourceText = cleanedSrc
+                }
+            }
+
+            onBatchStatus?("🧠 AI đang lập sơ đồ ngữ cảnh, tên Hán-Việt & chủ ngữ chung (\(allKeys.count) Key)...")
             let storyGlossary = await Self.extractStoryGlossaryWithGemini(
-                allLines: segments.map(\.sourceText),
+                allLines: output.map(\.sourceText),
                 apiKey: geminiAPIKey
             )
-            let batchSize = 60
-            let contextWindow = 4
+            let batchSize = 40
+            let prevWindow = 6
+            let nextWindow = 4
             let totalBatches = max(1, Int(ceil(Double(output.count) / Double(batchSize))))
-            let allKeys = GeminiEndpointRouter.splitKeys(geminiAPIKey)
             let workerCount = max(1, min(allKeys.count, totalBatches))
+
+            func cleanGeminiLine(_ vi: String) -> String {
+                var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
+                cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
+                    cleaned.removeLast()
+                    cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return cleaned
+            }
 
             if workerCount <= 1 {
                 for b in 0..<totalBatches {
@@ -2692,17 +2721,18 @@ final class VideoProcessingEngine: ObservableObject {
                     let batchSlice = Array(output[lo..<hi])
                     onBatchStatus?("✨ AI đang dịch lô \(b + 1)/\(totalBatches) (\(hi)/\(output.count) câu)...")
 
-                    let ctxStart = max(0, lo - contextWindow)
-                    let prevTranslated: [(orig: String, vi: String)] = (ctxStart..<lo).compactMap { idx in
-                        let vi = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !vi.isEmpty else { return nil }
-                        return (orig: output[idx].sourceText, vi: vi)
+                    let ctxStart = max(0, lo - prevWindow)
+                    let prevTranslated: [(orig: String, vi: String)] = (ctxStart..<lo).map { idx in
+                        (orig: output[idx].sourceText, vi: output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines))
                     }
+                    let nextEnd = min(output.count, hi + nextWindow)
+                    let nextOrig: [String] = (hi..<nextEnd).map { output[$0].sourceText }
 
                     let translatedMap = await Self.translateBatchCapCutAI(
                         batch: batchSlice,
                         baseIndex: lo,
                         previousContext: prevTranslated,
+                        nextContext: nextOrig,
                         storyGlossary: storyGlossary,
                         apiKey: geminiAPIKey,
                         sourceLang: sourceLang,
@@ -2715,60 +2745,17 @@ final class VideoProcessingEngine: ObservableObject {
 
                     for localIdx in 0..<batchSlice.count {
                         let globalIdx = lo + localIdx
-                        let rawVi = translatedMap[globalIdx]
-                        if let vi = rawVi, !vi.isEmpty {
-                            var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
-                            cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
-                                cleaned.removeLast()
-                            }
-                            output[globalIdx].vietnameseText = cleaned
-                        } else {
-                            let norm = Self.normalizeChineseCharacterNames(batchSlice[localIdx].sourceText, isGuZhenRen: isGuZhenRenContext)
-                            let fallback = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
-                            output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
+                        if let vi = translatedMap[globalIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
+                            output[globalIdx].vietnameseText = cleanGeminiLine(vi)
                         }
                     }
-                    let missingLocal = (0..<batchSlice.count).filter { localIdx in
-                        let t = output[lo + localIdx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return t.isEmpty || Self.containsHanCharacters(t)
-                    }
-                    if !missingLocal.isEmpty {
-                        if missingLocal.count == batchSlice.count {
-                            try? await Task.sleep(nanoseconds: 1_200_000_000)
-                        }
-                        let chunkStep = missingLocal.count > 12 ? 12 : missingLocal.count
-                        for startOffset in stride(from: 0, to: missingLocal.count, by: chunkStep) {
-                            let subMissing = Array(missingLocal[startOffset..<min(missingLocal.count, startOffset + chunkStep)])
-                            let retrySlice = subMissing.map { batchSlice[$0] }
-                            let retryMap = await Self.translateBatchCapCutAI(
-                                batch: retrySlice,
-                                baseIndex: 0,
-                                previousContext: prevTranslated,
-                                storyGlossary: storyGlossary,
-                                apiKey: geminiAPIKey,
-                                sourceLang: sourceLang,
-                                aiStyle: aiStyle,
-                                aiPronouns: aiPronouns,
-                                tightDuration: tightDuration,
-                                antiRepeat: antiRepeat,
-                                isGuZhenRen: isGuZhenRenContext
-                            )
-                            for (rIdx, localIdx) in subMissing.enumerated() {
-                                if let vi = retryMap[rIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
-                                    var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
-                                    cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") { cleaned.removeLast() }
-                                    output[lo + localIdx].vietnameseText = cleaned
-                                }
-                            }
-                        }
-                    }
-                    onProgress(Double(b + 1) / Double(totalBatches) * 0.90)
+                    onProgress(Double(b + 1) / Double(totalBatches) * 0.85)
                 }
             } else {
-                // Song song N luồng = N API Key! Mọi luồng dùng chung storyGlossary (tên nhân vật, xưng hô, bối cảnh đã khóa ở Pass 0) + aiStyle + aiPronouns + 4 câu ngữ cảnh liền trước.
-                onBatchStatus?("⚡ AI đang dịch song song \(workerCount) luồng (\(allKeys.count) Key) • 0/\(totalBatches) lô...")
+                // Song song N luồng = N API Key!
+                // TẤT CẢ các Key dùng chung 100% storyGlossary (sơ đồ ngữ cảnh, tên Hán-Việt, chủ ngữ chính & xưng hô đã khóa ở Pass 0)
+                // + 6 câu ngữ cảnh liền trước + 4 câu ngữ cảnh liền sau để giữ mạch logic liên tục giữa các lô!
+                onBatchStatus?("⚡ AI dịch song song \(workerCount) luồng (\(allKeys.count) Key • dùng chung sơ đồ ngữ cảnh) • 0/\(totalBatches) lô...")
                 let frozenSource = output
                 var completedBatches = 0
                 var nextBatchIdx = 0
@@ -2787,10 +2774,12 @@ final class VideoProcessingEngine: ObservableObject {
                         let lo = bIdx * batchSize
                         let hi = min(frozenSource.count, lo + batchSize)
                         let batchSlice = Array(frozenSource[lo..<hi])
-                        let ctxStart = max(0, lo - contextWindow)
+                        let ctxStart = max(0, lo - prevWindow)
                         let prevCtx: [(orig: String, vi: String)] = (ctxStart..<lo).map { idx in
                             (orig: frozenSource[idx].sourceText, vi: "")
                         }
+                        let nextEnd = min(frozenSource.count, hi + nextWindow)
+                        let nextOrig: [String] = (hi..<nextEnd).map { frozenSource[$0].sourceText }
                         let workerKeyPool = rotatedKeyString(forWorker: w)
                         group.addTask {
                             try Task.checkCancellation()
@@ -2798,6 +2787,7 @@ final class VideoProcessingEngine: ObservableObject {
                                 batch: batchSlice,
                                 baseIndex: lo,
                                 previousContext: prevCtx,
+                                nextContext: nextOrig,
                                 storyGlossary: storyGlossary,
                                 apiKey: workerKeyPool,
                                 sourceLang: sourceLang,
@@ -2814,23 +2804,14 @@ final class VideoProcessingEngine: ObservableObject {
                     for try await (workerSlot, lo, hi, translatedMap) in group {
                         try Task.checkCancellation()
                         for globalIdx in lo..<hi {
-                            if let vi = translatedMap[globalIdx], !vi.isEmpty {
-                                var cleaned = Self.polishVietnameseSubtitle(vi, isGuZhenRen: isGuZhenRenContext)
-                                cleaned = cleaned.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                if cleaned.hasSuffix(".") && !cleaned.hasSuffix("...") {
-                                    cleaned.removeLast()
-                                }
-                                output[globalIdx].vietnameseText = cleaned
-                            } else {
-                                let norm = Self.normalizeChineseCharacterNames(output[globalIdx].sourceText, isGuZhenRen: isGuZhenRenContext)
-                                let fallback = await Self.translateSingleFree(text: norm, sourceLang: sourceLang)
-                                output[globalIdx].vietnameseText = Self.polishVietnameseSubtitle(fallback, isGuZhenRen: isGuZhenRenContext)
+                            if let vi = translatedMap[globalIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
+                                output[globalIdx].vietnameseText = cleanGeminiLine(vi)
                             }
                         }
                         completedBatches += 1
                         let doneLines = min(output.count, completedBatches * batchSize)
                         onBatchStatus?("⚡ AI dịch song song \(workerCount) luồng (\(allKeys.count) Key) • xong \(completedBatches)/\(totalBatches) lô (\(doneLines)/\(output.count) câu)...")
-                        onProgress(Double(completedBatches) / Double(totalBatches) * 0.90)
+                        onProgress(Double(completedBatches) / Double(totalBatches) * 0.85)
 
                         if nextBatchIdx < totalBatches {
                             let bIdx = nextBatchIdx
@@ -2838,11 +2819,13 @@ final class VideoProcessingEngine: ObservableObject {
                             let nextLo = bIdx * batchSize
                             let nextHi = min(frozenSource.count, nextLo + batchSize)
                             let batchSlice = Array(frozenSource[nextLo..<nextHi])
-                            let ctxStart = max(0, nextLo - contextWindow)
+                            let ctxStart = max(0, nextLo - prevWindow)
                             let prevCtx: [(orig: String, vi: String)] = (ctxStart..<nextLo).map { idx in
                                 let existingVi = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
                                 return (orig: frozenSource[idx].sourceText, vi: existingVi)
                             }
+                            let nextEnd = min(frozenSource.count, nextHi + nextWindow)
+                            let nextOrig: [String] = (nextHi..<nextEnd).map { frozenSource[$0].sourceText }
                             let workerKeyPool = rotatedKeyString(forWorker: workerSlot)
                             let wSlot = workerSlot
                             group.addTask {
@@ -2851,6 +2834,7 @@ final class VideoProcessingEngine: ObservableObject {
                                     batch: batchSlice,
                                     baseIndex: nextLo,
                                     previousContext: prevCtx,
+                                    nextContext: nextOrig,
                                     storyGlossary: storyGlossary,
                                     apiKey: workerKeyPool,
                                     sourceLang: sourceLang,
@@ -2867,7 +2851,47 @@ final class VideoProcessingEngine: ObservableObject {
                 }
             }
 
-            // BƯỚC 7 (Hậu kiểm tự động): Đo CPS > 20, quét lặp 2 từ mở đầu (bigram) & từ đệm dịch máy -> rút gọn / viết lại
+            // BƯỚC 6B (Cứu hộ Gemini cho các câu bị thiếu / lỗi mạng — TUYỆT ĐỐI không vội rơi sang Google Dịch Free làm hỏng tên Hán-Việt!)
+            let missingIndices = output.indices.filter { idx in
+                let t = output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty || Self.containsHanCharacters(t)
+            }
+            if !missingIndices.isEmpty {
+                onBatchStatus?("🔁 AI đang dịch bổ sung \(missingIndices.count) câu còn thiếu theo sơ đồ ngữ cảnh...")
+                let retryChunkSize = 20
+                for startOffset in stride(from: 0, to: missingIndices.count, by: retryChunkSize) {
+                    try Task.checkCancellation()
+                    let subIndices = Array(missingIndices[startOffset..<min(missingIndices.count, startOffset + retryChunkSize)])
+                    let retrySlice = subIndices.map { output[$0] }
+                    let firstIdx = subIndices.first ?? 0
+                    let lastIdx = subIndices.last ?? firstIdx
+                    let prevCtx: [(orig: String, vi: String)] = (max(0, firstIdx - prevWindow)..<firstIdx).map { idx in
+                        (orig: output[idx].sourceText, vi: output[idx].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    let nextOrig: [String] = (min(output.count, lastIdx + 1)..<min(output.count, lastIdx + 1 + nextWindow)).map { output[$0].sourceText }
+                    let retryMap = await Self.translateBatchCapCutAI(
+                        batch: retrySlice,
+                        baseIndex: 0,
+                        previousContext: prevCtx,
+                        nextContext: nextOrig,
+                        storyGlossary: storyGlossary,
+                        apiKey: geminiAPIKey,
+                        sourceLang: sourceLang,
+                        aiStyle: aiStyle,
+                        aiPronouns: aiPronouns,
+                        tightDuration: tightDuration,
+                        antiRepeat: antiRepeat,
+                        isGuZhenRen: isGuZhenRenContext
+                    )
+                    for (rIdx, globalIdx) in subIndices.enumerated() {
+                        if let vi = retryMap[rIdx], !vi.isEmpty, !Self.containsHanCharacters(vi) {
+                            output[globalIdx].vietnameseText = cleanGeminiLine(vi)
+                        }
+                    }
+                }
+            }
+
+            // BƯỚC 7 (Hậu kiểm tự động): Quét lặp 2 từ mở đầu, tên Pinyin/dịch máy, từ đệm & đồng bộ tên riêng/xưng hô toàn tập
             if tightDuration || antiRepeat {
                 output = await Self.postEditTranslatedSegmentsWithGemini(
                     output,
@@ -2876,10 +2900,23 @@ final class VideoProcessingEngine: ObservableObject {
                     isGuZhenRen: isGuZhenRenContext
                 )
             }
+            // BƯỚC 7B (Tự động rút gọn CPS > 20 toàn bộ video, tối đa 2 vòng, chạy song song N Key, giữ trọn ý)
+            if tightDuration {
+                output = try await Self.autoShortenHighCPSSegmentsWithGemini(
+                    output,
+                    contextSheet: storyGlossary,
+                    apiKey: geminiAPIKey,
+                    aiStyle: aiStyle,
+                    aiPronouns: aiPronouns,
+                    isGuZhenRen: isGuZhenRenContext,
+                    onBatchStatus: onBatchStatus
+                )
+            }
             output = await Self.sweepRemainingChineseSegments(
                 output,
                 sourceLang: sourceLang,
                 geminiAPIKey: geminiAPIKey,
+                storyGlossary: storyGlossary,
                 aiStyle: aiStyle,
                 aiPronouns: aiPronouns,
                 tightDuration: tightDuration,
@@ -2946,6 +2983,7 @@ final class VideoProcessingEngine: ObservableObject {
         _ segments: [SubtitleSegment],
         sourceLang: String,
         geminiAPIKey: String,
+        storyGlossary: String = "",
         aiStyle: AITranslationStyle,
         aiPronouns: String,
         tightDuration: Bool,
@@ -2969,7 +3007,7 @@ final class VideoProcessingEngine: ObservableObject {
                     batch: sliceSegs,
                     baseIndex: 0,
                     previousContext: [],
-                    storyGlossary: "",
+                    storyGlossary: storyGlossary,
                     apiKey: geminiAPIKey,
                     sourceLang: sourceLang,
                     aiStyle: aiStyle,
@@ -3010,6 +3048,7 @@ final class VideoProcessingEngine: ObservableObject {
         batch: [SubtitleSegment],
         baseIndex: Int,
         previousContext: [(orig: String, vi: String)],
+        nextContext: [String] = [],
         storyGlossary: String,
         apiKey: String,
         sourceLang: String,
@@ -3056,11 +3095,13 @@ final class VideoProcessingEngine: ObservableObject {
         2. \(pronounRule)
         3. \(antiRepeatRule)
         4. \(durationRule)
-        5. BẢO TOÀN CẤU TRÚC 1-1 (KHÓA TIMELINE) & KHÔNG ĐỂ SÓT CHỮ HÁN:
-           - Trả về đúng định dạng JSON là mảng các đối tượng [{"id": number, "vi": string}].
-           - PHẢI khớp chính xác 1-1 với TẤT CẢ các "id" trong mảng "batch".
-           - KHÔNG được gộp 2 id thành 1, KHÔNG bỏ sót bất kỳ id nào, KHÔNG thêm id mới, KHÔNG dịch lại phần "previousContext".
-           - Tên nhân vật/tông môn/chiêu thức tiếng Trung phiên âm Hán-Việt chuẩn (VD: 汉北塔/韩贝塔 -> Hàn Bối Tháp, 方源 -> Phương Nguyên, 白凝冰 -> Bạch Ngưng Băng); KHÔNG để sót ký tự tiếng Trung trong "vi".\(glossaryRule)
+        5. TÊN HÁN-VIỆT CHUẨN, LIÊN KẾT LOGIC CÂU TRƯỚC-SAU & CHỦ NGỮ CHUNG (BẮT BUỘC):
+           - TUYỆT ĐỐI KHÔNG dùng Pinyin hay dịch qua tiếng Anh cho tên nhân vật/địa danh (CẤM các dạng như Liu Ruyuan, Yan Xiao xi, Xiaoquan, Lai Shui, Moonlight, Animation, đóng khung, lò hỏa táng!).
+           - MỌI tên nhân vật, địa danh, tông môn, chiêu thức tiếng Trung PHẢI phiên âm Hán-Việt chuẩn theo "context_sheet" (VD: 柳如烟 -> Liễu Như Yên, 颜小溪 -> Nhan Tiểu Khê, 小泉 -> Tiểu Tuyền, 汉北塔/韩贝塔 -> Hàn Bối Tháp, 方源 -> Phương Nguyên, 白凝冰 -> Bạch Ngưng Băng).
+           - Thuật ngữ truyện/anime Trung dịch đúng sắc thái tiếng Việt (VD: 白月光 -> bạch nguyệt quang, 黑心莲 -> bạch liên hoa tâm cơ, 追妻火葬场 -> truy thê hỏa táng tràng / hối hận theo đuổi lại vợ, 陷害 -> hãm hại).
+           - Đọc kỹ "previous_context_do_not_translate" (6 câu liền trước) và "next_context_do_not_translate" (4 câu liền sau) cùng "context_sheet" để giữ CHỦ NGỮ CHÍNH & mạch logic liền mạch khi một câu tiếng Trung bị ngắt làm 2–3 dòng phụ đề liên tiếp.
+           - Nếu câu gốc bị OCR dính watermark kênh (VD: 小泉动漫, 动画, 动漫) thì tự bỏ phần watermark, chỉ dịch đúng lời thoại.
+           - Trả về đúng JSON mảng [{"id": number, "vi": string}] khớp 1-1 TẤT CẢ "id" trong "batch"; KHÔNG gộp id, KHÔNG bỏ sót id, KHÔNG dịch lại previous_context/next_context, KHÔNG để sót chữ Hán.\(glossaryRule)
         """
 
         let prevArr: [[String: Any]] = previousContext.map { ["orig": $0.orig, "vi": $0.vi] }
@@ -3077,6 +3118,7 @@ final class VideoProcessingEngine: ObservableObject {
         let payloadInput: [String: Any] = [
             "context_sheet": storyGlossary,
             "previous_context_do_not_translate": prevArr,
+            "next_context_do_not_translate": nextContext,
             "batch": batchArr
         ]
         guard let inputData = try? JSONSerialization.data(withJSONObject: payloadInput),
@@ -3121,7 +3163,7 @@ final class VideoProcessingEngine: ObservableObject {
                 for attempt in 0..<maxAttempts {
                     var req = URLRequest(url: url)
                     req.httpMethod = "POST"
-                    req.timeoutInterval = 24
+                    req.timeoutInterval = 45
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.httpBody = bodyData
 
@@ -3176,7 +3218,7 @@ final class VideoProcessingEngine: ObservableObject {
                                     }
                                 }
                             }
-                            if resultMap.count == expectedIds.count || (attempt + 1 == maxAttempts && resultMap.count >= max(1, expectedIds.count * 4 / 5)) {
+                            if resultMap.count == expectedIds.count || (attempt + 1 == maxAttempts && resultMap.count >= max(1, expectedIds.count * 3 / 5)) {
                                 return resultMap
                             }
                         }
@@ -3195,14 +3237,14 @@ final class VideoProcessingEngine: ObservableObject {
         return [:]
     }
 
-    /// Pass 0: Fast full-script analysis to lock story genre, Hán-Việt character names (even OCR/ASR typos), and consistent pronoun pairs
+    /// Pass 0: Phân tích toàn kịch bản (dùng GeminiEndpointRouter xoay mọi Key & Model) để khóa cứng
+    /// Sơ đồ Ngữ cảnh, Bảng tên Hán-Việt chuẩn, Chủ ngữ chính & Quy tắc xưng hô dùng chung cho TẤT CẢ các luồng/Key.
     nonisolated private static func extractStoryGlossaryWithGemini(allLines: [String], apiKey: String) async -> String {
-        guard !allLines.isEmpty,
-              let url = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: apiKey).first else {
+        guard !allLines.isEmpty, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return ""
         }
-        // Sample up to 90 evenly spaced lines covering start, middle, and end
-        let maxSample = 90
+        // Sample up to 120 evenly spaced lines covering start, middle, and end so every character & subplot is captured
+        let maxSample = 120
         var sampled: [String] = []
         if allLines.count <= maxSample {
             sampled = allLines
@@ -3215,26 +3257,29 @@ final class VideoProcessingEngine: ObservableObject {
         }
         let sampleText = sampled.joined(separator: "\n")
         let prompt = """
-        Phân tích toàn cảnh kịch bản phụ đề dưới đây và khóa "Bản đồ Ngữ cảnh & Xưng hô" dạng JSON ngắn gọn (dưới 15 dòng) gồm đủ 5 mục:
-        1. "genre" & "tone": Thể loại & giọng điệu (VD: Anime đối kháng / Tu tiên / Học đường / Vlog / Review).
-        2. "characters": Danh sách nhân vật, địa danh, tông môn sang Hán-Việt CHUẨN (sửa lỗi OCR/ASR, KHÔNG dịch nghĩa đen tên người).
-        3. "relationships": Vai vế & quan hệ (ngang hàng, trên-dưới, thân mật hay trang trọng).
-        4. "pronoun_rules": Bảng gán chủ ngữ & xưng hô CỐ ĐỊNH xuyên suốt cho từng cặp nhân vật và ngôi thứ 3 (VD: ta - ngươi, tôi - cậu, anh - em, hắn/gã).
-        5. "pro_drop": Quy tắc lược bỏ chủ ngữ ẩn tự nhiên khi cùng 1 nhân vật hành động qua nhiều câu liền kề.
+        Phân tích toàn cảnh kịch bản phụ đề dưới đây và lập "SƠ ĐỒ NGỮ CẢNH, TÊN HÁN-VIỆT & CHỦ NGỮ CHUNG" dạng JSON ngắn gọn để TẤT CẢ các luồng dịch song song dùng chung 100% thống nhất:
+        1. "genre_and_tone": Thể loại & giọng kể (VD: Xuyên sách / Ngôn tình ngược / Tu tiên / Hài hước).
+        2. "main_subject": CHỦ NGỮ CHÍNH & NGÔI KỂ cố định xuyên suốt toàn tập (VD: "Nhân vật chính Tiểu Tuyền xưng 'tôi', kể theo ngôi thứ nhất 'tôi' / hoặc ngôi thứ 3 'cậu ấy' — tuyệt đối không đổi ngôi giữa chừng").
+        3. "han_viet_names": Bảng ánh xạ ĐẦY ĐỦ mọi tên nhân vật, địa danh, tông môn từ chữ Hán (kể cả lỗi OCR) sang TÊN HÁN-VIỆT CHUẨN (VD: {"柳如烟": "Liễu Như Yên", "颜小溪": "Nhan Tiểu Khê", "小泉": "Tiểu Tuyền"}). TUYỆT ĐỐI KHÔNG dùng Pinyin tiếng Anh!
+        4. "pronoun_rules": Quy tắc xưng hô cố định giữa từng cặp nhân vật (VD: "Tiểu Tuyền - Nhan Tiểu Khê: tôi - cô ấy / anh - em").
+        5. "key_terms": Cách dịch thống nhất cho các thuật ngữ mạng/truyện lặp lại (VD: 白月光 -> bạch nguyệt quang, 黑心莲 -> bạch liên hoa tâm cơ, 追妻火葬场 -> truy thê hỏa táng tràng).
+        6. "story_logic": Tóm tắt ngắn 2–3 câu về bối cảnh & quan hệ cốt lõi để mọi lô dịch giữ đúng mạch logic câu trước – câu sau.
 
         Kịch bản mẫu:
-        \(sampleText.prefix(4500))
+        \(sampleText.prefix(6500))
         """
         let body: [String: Any] = [
             "contents": [["parts": [["text": prompt]]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 420]
+            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 950]
         ]
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 18
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        let bodyData = try? JSONSerialization.data(withJSONObject: body)
+        let apiRes = await GeminiEndpointRouter.postGenerateContent(
+            models: GeminiEndpointRouter.preferredTextModels,
+            apiKey: apiKey,
+            bodyData: bodyData,
+            timeoutInterval: 30
+        )
+        guard let data = apiRes.data, (200...299).contains(apiRes.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cands = json["candidates"] as? [[String: Any]],
               let content = cands.first?["content"] as? [String: Any],
@@ -3254,12 +3299,11 @@ final class VideoProcessingEngine: ObservableObject {
         apiKey: String,
         isGuZhenRen: Bool
     ) async -> [SubtitleSegment] {
-        guard !segments.isEmpty, !apiKey.isEmpty,
-              let url = GeminiEndpointRouter.generateContentURLs(model: GeminiEndpointRouter.primaryTextModel, apiKey: apiKey).first else {
+        guard !segments.isEmpty, !apiKey.isEmpty else {
             return segments
         }
 
-        let fillerWords = ["thực sự", "thật sự", "vô cùng", "cực kỳ", "rất là", "bạn thấy đấy", "bạn biết đấy", "về cơ bản", "một cách nhanh chóng"]
+        let fillerWords = ["thực sự", "thật sự", "vô cùng", "cực kỳ", "rất là", "bạn thấy đấy", "bạn biết đấy", "về cơ bản", "một cách nhanh chóng", "animation", "moonlight", "đóng khung", "lò hỏa táng", "izumi", "xiaoquan", "xiao xi"]
         var flagged: [(idx: Int, reason: String, maxChars: Int)] = []
         var prevBigram = ""
 
@@ -3386,14 +3430,14 @@ final class VideoProcessingEngine: ObservableObject {
                 ]
             ]
         ]
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 30
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+        let bodyData = try? JSONSerialization.data(withJSONObject: body)
+        let apiRes = await GeminiEndpointRouter.postGenerateContent(
+            models: GeminiEndpointRouter.preferredTextModels,
+            apiKey: apiKey,
+            bodyData: bodyData,
+            timeoutInterval: 35
+        )
+        guard let data = apiRes.data, (200...299).contains(apiRes.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cands = json["candidates"] as? [[String: Any]],
               let content = cands.first?["content"] as? [String: Any],
@@ -3439,6 +3483,243 @@ final class VideoProcessingEngine: ObservableObject {
                         result[i].vietnameseText = result[i].vietnameseText.replacingOccurrences(of: findStr, with: replaceStr)
                     }
                 }
+            }
+        }
+
+        return result
+    }
+
+    /// BƯỚC 7B: Quét 100% câu vượt > 20 CPS (không giới hạn 40 câu) và tự động rút gọn xuống <= 20 CPS nhưng vẫn giữ trọn ý chính,
+    /// chạy song song theo số lượng API Key, tối đa 2 vòng để xử lý triệt để các câu quá dài.
+    nonisolated private static func shortenCPSBatchWithGemini(
+        batchItems: [(idx: Int, dur: Double, cps: Double, maxChars: Int)],
+        snapshot: [SubtitleSegment],
+        contextSheet: String,
+        aiStyleDescription: String,
+        pronounHint: String,
+        strictNote: String,
+        workerKey: String
+    ) async -> [(Int, String)] {
+        let itemsPayload: [[String: Any]] = batchItems.map { item in
+            let prevText = item.idx > 0 ? snapshot[item.idx - 1].vietnameseText : ""
+            let nextText = (item.idx + 1) < snapshot.count ? snapshot[item.idx + 1].vietnameseText : ""
+            return [
+                "id": item.idx,
+                "dur": (item.dur * 100.0).rounded() / 100.0,
+                "cps": (item.cps * 10.0).rounded() / 10.0,
+                "maxChars": item.maxChars,
+                "orig": snapshot[item.idx].sourceText,
+                "vi": snapshot[item.idx].vietnameseText,
+                "prev": prevText,
+                "next": nextText
+            ]
+        }
+        guard let itemData = try? JSONSerialization.data(withJSONObject: itemsPayload),
+              let itemStr = String(data: itemData, encoding: .utf8) else {
+            return []
+        }
+
+        let prompt = """
+        Bạn là biên tập viên phụ đề CapCut chuyên rút gọn câu vượt tốc độ đọc (>20 CPS) để lồng tiếng & đọc phụ đề mượt mà.
+        Phong cách: \(aiStyleDescription)
+        \(pronounHint)
+        Bản đồ nhân vật & bối cảnh bắt buộc:
+        \(contextSheet.prefix(1200))
+
+        NHIỆM VỤ:
+        \(strictNote)
+        QUY TẮC BẮT BUỘC:
+        1. Mỗi phần tử phải có độ dài "vi" <= "maxChars" ký tự (tính cả khoảng trắng) nhưng KHÔNG làm mất ý chính so với "orig" và "vi" hiện tại.
+        2. Cắt bỏ từ thừa, trạng từ đệm ("thực sự", "rất là", "một cách", "đột nhiên thấy", "nhanh chóng tiến hành"...), gộp cụm từ dài thành khẩu ngữ Việt gọn sắc.
+        3. TUYỆT ĐỐI KHÔNG để sót bất kỳ chữ Hán/ký tự tiếng Trung nào trong "vi"; tên riêng/tông môn giữ đúng Hán-Việt chuẩn.
+        4. Khớp mạch văn với "prev" và "next", trả về JSON mảng [{"id": number, "vi": string}] đủ tất cả id.
+
+        Danh sách câu vượt >20 CPS cần rút gọn:
+        \(itemStr)
+        """
+
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": prompt]]]],
+            "generationConfig": [
+                "temperature": 0.15,
+                "responseMimeType": "application/json",
+                "responseSchema": [
+                    "type": "ARRAY",
+                    "items": [
+                        "type": "OBJECT",
+                        "properties": [
+                            "id": ["type": "INTEGER"],
+                            "vi": ["type": "STRING"]
+                        ],
+                        "required": ["id", "vi"]
+                    ]
+                ]
+            ]
+        ]
+        let bodyData = try? JSONSerialization.data(withJSONObject: body)
+        let apiRes = await GeminiEndpointRouter.postGenerateContent(
+            models: GeminiEndpointRouter.preferredTextModels,
+            apiKey: workerKey,
+            bodyData: bodyData,
+            timeoutInterval: 40
+        )
+        guard let data = apiRes.data, (200...299).contains(apiRes.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cands = json["candidates"] as? [[String: Any]],
+              let content = cands.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let rawTxt = parts.first?["text"] as? String else {
+            return []
+        }
+        let cleaned = rawTxt
+            .replacingOccurrences(of: "```json", with: "")
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let arrData = cleaned.data(using: .utf8),
+              let rows = try? JSONSerialization.jsonObject(with: arrData) as? [[String: Any]] else {
+            return []
+        }
+        var parsed: [(Int, String)] = []
+        for row in rows {
+            let rowId: Int? = (row["id"] as? Int) ?? (row["id"] as? NSNumber)?.intValue
+            if let id = rowId, let vi = row["vi"] as? String {
+                parsed.append((id, vi))
+            }
+        }
+        return parsed
+    }
+
+    nonisolated private static func autoShortenHighCPSSegmentsWithGemini(
+        _ segments: [SubtitleSegment],
+        contextSheet: String,
+        apiKey: String,
+        aiStyle: AITranslationStyle,
+        aiPronouns: String,
+        isGuZhenRen: Bool,
+        onBatchStatus: ((String) -> Void)? = nil
+    ) async throws -> [SubtitleSegment] {
+        guard !segments.isEmpty, !apiKey.isEmpty else { return segments }
+        var result = segments
+        let allKeys = GeminiEndpointRouter.splitKeys(apiKey)
+        let batchSize = 35
+        let styleDesc = aiStyle.promptDescription
+
+        for pass in 1...2 {
+            try Task.checkCancellation()
+            var overCPS: [(idx: Int, dur: Double, cps: Double, maxChars: Int)] = []
+            for (i, seg) in result.enumerated() {
+                let vi = seg.vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard vi.count >= 8 else { continue }
+                let dur = max(0.3, seg.end - seg.start)
+                let cps = Double(vi.count) / dur
+                if cps > 20.0 {
+                    let targetRate = (pass == 1) ? 19.0 : 18.0
+                    let rawTarget = Int(floor(dur * targetRate))
+                    let maxChars = max(6, min(vi.count - 2, rawTarget))
+                    overCPS.append((idx: i, dur: dur, cps: cps, maxChars: maxChars))
+                }
+            }
+            guard !overCPS.isEmpty else { break }
+
+            onBatchStatus?("✂️ Rút gọn \(overCPS.count) câu >20 CPS (vòng \(pass)/2)...")
+
+            let batches: [[(idx: Int, dur: Double, cps: Double, maxChars: Int)]] = stride(from: 0, to: overCPS.count, by: batchSize).map { lo in
+                Array(overCPS[lo..<min(overCPS.count, lo + batchSize)])
+            }
+            let workerCount = max(1, min(allKeys.count, batches.count))
+            let snapshot = result
+
+            let pronounHint = aiPronouns.isEmpty
+                ? "Giữ nguyên xưng hô tự nhiên và nhất quán theo ngữ cảnh."
+                : "Bắt buộc giữ đúng xưng hô: \(aiPronouns)."
+            let strictNote = (pass == 2)
+                ? "VÒNG 2 SIẾT CHẶT: Các câu dưới đây vẫn đang vượt 20 CPS. Hãy cô đọng tối đa xuống <= maxChars ký tự, loại bỏ hết từ đệm và giải thích dài dòng nhưng vẫn giữ trọn ý chính, hành động và tên nhân vật."
+                : "Rút gọn mỗi câu xuống <= maxChars ký tự (tốc độ đọc <= 20 CPS) nhưng PHẢI giữ trọn ý chính, cảm xúc, tên nhân vật và đúng xưng hô."
+
+            var improvedCount = 0
+            let allowedIDs = Set(overCPS.map(\.idx))
+            var allUpdates: [(Int, String)] = []
+
+            if workerCount <= 1 {
+                for b in batches {
+                    try Task.checkCancellation()
+                    let res = await Self.shortenCPSBatchWithGemini(
+                        batchItems: b,
+                        snapshot: snapshot,
+                        contextSheet: contextSheet,
+                        aiStyleDescription: styleDesc,
+                        pronounHint: pronounHint,
+                        strictNote: strictNote,
+                        workerKey: apiKey
+                    )
+                    allUpdates.append(contentsOf: res)
+                }
+            } else {
+                var nextB = 0
+                try await withThrowingTaskGroup(of: (Int, [(Int, String)]).self) { group in
+                    for w in 0..<workerCount {
+                        let b = batches[nextB]
+                        nextB += 1
+                        let kIdx = w % allKeys.count
+                        let wk = (Array(allKeys[kIdx...]) + Array(allKeys[..<kIdx])).joined(separator: "\n")
+                        group.addTask {
+                            try Task.checkCancellation()
+                            let res = await Self.shortenCPSBatchWithGemini(
+                                batchItems: b,
+                                snapshot: snapshot,
+                                contextSheet: contextSheet,
+                                aiStyleDescription: styleDesc,
+                                pronounHint: pronounHint,
+                                strictNote: strictNote,
+                                workerKey: wk
+                            )
+                            return (w, res)
+                        }
+                    }
+                    for try await (wSlot, res) in group {
+                        try Task.checkCancellation()
+                        allUpdates.append(contentsOf: res)
+                        if nextB < batches.count {
+                            let b = batches[nextB]
+                            nextB += 1
+                            let kIdx = wSlot % allKeys.count
+                            let wk = (Array(allKeys[kIdx...]) + Array(allKeys[..<kIdx])).joined(separator: "\n")
+                            group.addTask {
+                                try Task.checkCancellation()
+                                let nextRes = await Self.shortenCPSBatchWithGemini(
+                                    batchItems: b,
+                                    snapshot: snapshot,
+                                    contextSheet: contextSheet,
+                                    aiStyleDescription: styleDesc,
+                                    pronounHint: pronounHint,
+                                    strictNote: strictNote,
+                                    workerKey: wk
+                                )
+                                return (wSlot, nextRes)
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (id, rawVi) in allUpdates {
+                guard allowedIDs.contains(id), id >= 0, id < result.count else { continue }
+                var t = Self.polishVietnameseSubtitle(rawVi, isGuZhenRen: isGuZhenRen)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.hasSuffix(".") && !t.hasSuffix("...") {
+                    t.removeLast()
+                    t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let oldText = result[id].vietnameseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasCJK = t.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+                if t.count >= 3 && !hasCJK && t.count < oldText.count {
+                    result[id].vietnameseText = t
+                    improvedCount += 1
+                }
+            }
+
+            if improvedCount == 0 {
+                break
             }
         }
 
